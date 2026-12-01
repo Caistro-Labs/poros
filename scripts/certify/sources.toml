@@ -85,7 +85,7 @@ reason = "lint only: line breaks, comments and noqa markers after the certificat
 [[exempt]]
 path = "poros/core/linear_attention.py"
 strings_only = true
-reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+reason = "lint and Python 3.11 only: line breaks, comments, noqa markers and the spaces inside one f-string field after the certification commit; code with its text blanked is the pin's"
 
 [[exempt]]
 path = "poros/moe/inkling2/attention_kernels.py"

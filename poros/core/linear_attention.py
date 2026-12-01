@@ -4022,7 +4022,7 @@ def _probe_subprocess(dev_idx: int, chunk_size: int, timeout: int = 180) -> dict
         "import json, torch; "
         "from poros.core.linear_attention import _probe_in_process; "
         f"rec = _probe_in_process(torch.device('cuda', {dev_idx}), {chunk_size}); "
-        f"print({ _PROBE_PREFIX!r } + json.dumps(rec), flush=True)"
+        f"print({_PROBE_PREFIX!r} + json.dumps(rec), flush=True)"
     )
     try:
         proc = subprocess.run(
