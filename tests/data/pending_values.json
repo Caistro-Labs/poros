@@ -1,0 +1,4 @@
+{
+ "about": "Values a release may not ship without: each is filled from the run named, on the release commit, then taken out of this list. tests/test_catalog.py::test_no_value_ships_pending and scripts/release.py check-pending fail while one is here; check-pending also reads the records poros/catalog.toml's [model.requires] names from the tree itself, and tests/test_catalog.py checks the evidence behind them. A lab's mark is not one of them.",
+ "pending": []
+}

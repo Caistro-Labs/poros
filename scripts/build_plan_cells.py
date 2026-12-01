@@ -120,6 +120,9 @@ def build() -> list[dict]:
             "fields": fields,
             # a certification's measurement: its own machine's fit, never another's estimate
             **({"only_its_machine": True} if src.get("only_its_machine") else {}),
+            # measured with part of its card held back: it plans only a card with at least the
+            # VRAM its run could hold (poros.plan.cells.HELD_BACK)
+            **({"memory_held_back": True} if src.get("memory_held_back") else {}),
         })
     return cells
 

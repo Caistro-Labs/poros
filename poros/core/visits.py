@@ -18,7 +18,8 @@ poros.core.blockwise are what they run, unchanged.
 
 The host (``VisitHost``) loads and releases what a visit needs (it may keep a block loaded across
 consecutive visits of that block: loading is idempotent, and the numbers never depend on it),
-runs the visit, and lists its trainable parameters.
+runs the visit, and lists its trainable parameters. A host may also give a ``backward_scope(key)``
+context manager, entered around a visit's recompute and its ``autograd.grad``.
 """
 
 from __future__ import annotations
@@ -102,8 +103,13 @@ class JITVisitFunction(torch.autograd.Function):
                     f"lost requires_grad or its data ({key})"
                 )
         host.load_visit(key, device)
+        # the host may hold state for the whole backward of a visit (its recompute, then the
+        # gradient), e.g. weights decoded once for both
+        scope = getattr(host, "backward_scope", None)
         try:
-            with _restored_rng(device, ctx.rng):
+            with _restored_rng(device, ctx.rng), (
+                scope(key) if scope is not None else contextlib.nullcontext()
+            ):
                 with torch.enable_grad():
                     inputs = [t.detach().requires_grad_(t.is_floating_point()) for t in saved]
                     outs = tuple(host.run_visit(key, inputs))

@@ -23,6 +23,83 @@ from torch.autograd.function import once_differentiable
 from poros.core import backend
 
 
+def _arena(trainer: Any, device: torch.device) -> Optional[Any]:
+    """The trainer's pooled host slabs (poros.core.boundary_offload.BoundaryOffload) for saved
+    block inputs on a GPU, made at first use and kept on it (the efficient path's own pool: the two
+    loops never run in one update); None where it cannot keep one."""
+    offl = getattr(trainer, "_boundary_offload", None)
+    if offl is None:
+        from poros.core.boundary_offload import make_boundary_offload
+
+        offl = make_boundary_offload(True, device)
+        try:
+            trainer._boundary_offload = offl
+        except AttributeError:
+            return None
+    return offl
+
+
+def _ledger(trainer: Any, name: str) -> Dict[int, Any]:
+    """A dict the trainer keeps for parked inputs (by block id), made at first use."""
+    book = getattr(trainer, name, None)
+    if book is None:
+        book = {}
+        setattr(trainer, name, book)
+    return book
+
+
+def _park_input(ctx: Any, trainer: Any, block_id: int, hidden: torch.Tensor) -> Any:
+    """``hidden`` (a block's input) into the host slabs, its copy started on a side stream: the
+    parked record, kept on ``ctx`` and on the trainer for the next backward's fetch ahead. A
+    micro-batch's first block starts the slabs over (the last one's inputs are all read)."""
+    offl = _arena(trainer, hidden.device)
+    if offl is None:
+        return hidden.cpu()  # no pool here: the blocking copy, as before
+    if getattr(trainer, "_boundary_offload_stats", None) is None:
+        # where the inputs went (parked, copied blocking), for the run's receipt (block_inputs),
+        # as block-major publishes its own: the pool's counters, kept current
+        try:
+            trainer._boundary_offload_stats = offl.stats
+        except AttributeError:
+            pass
+    if block_id == 0:
+        offl.begin_update()
+        _ledger(trainer, "_seq_fetched").clear()
+        _ledger(trainer, "_seq_parked").clear()
+    parked = offl.offload(hidden)
+    if isinstance(parked, torch.Tensor):
+        # the pool granted no host room (a pin budget used up or set to 0, ordinary RAM capped,
+        # a non-contiguous input): the blocking copy the setting always made, so the input
+        # never stays on the GPU, and nothing of it kept on the trainer
+        offl.stats["kept_on_device"] -= 1
+        offl.stats["copied_blocking"] = offl.stats.get("copied_blocking", 0) + 1
+        _ledger(trainer, "_seq_parked").pop(block_id, None)
+        return hidden.cpu()
+    _ledger(trainer, "_seq_parked")[block_id] = parked
+    return parked
+
+
+def _restore_input(ctx: Any, trainer: Any, block_id: int, device: torch.device) -> torch.Tensor:
+    """The block's saved input back on ``device``: the copy the backward after started for it,
+    else one now; then the next block down's input starts on its way (one block ahead)."""
+    parked = ctx.saved_hidden_states
+    if isinstance(parked, torch.Tensor):
+        if parked.device != device:  # a blocking host copy (no pool)
+            return parked.to(device, non_blocking=bool(ctx.pin_memory_enabled
+                                                       and device.type == "cuda"))
+        return parked
+    offl = _arena(trainer, device)
+    fetched = _ledger(trainer, "_seq_fetched")
+    ahead = fetched.pop(block_id, None)
+    t = ahead[1] if ahead is not None and ahead[0] is parked else offl.fetch(parked)
+    hidden = offl.ready(t)
+    _ledger(trainer, "_seq_parked").pop(block_id, None)  # read: nothing of it kept
+    below = _ledger(trainer, "_seq_parked").get(block_id - 1)
+    if below is not None and not isinstance(below, torch.Tensor):
+        fetched[block_id - 1] = (below, offl.fetch(below))
+    return hidden
+
+
 class BlockHost(Protocol):
     """What these autograd Functions call on the ``trainer`` they are given. Two classes provide
     it: ``poros.train.trainer.PorosTrainer`` and ``poros.patch.hf.forward._BlockwiseContext``
@@ -101,7 +178,8 @@ class JITFrozenBlockFunction(torch.autograd.Function):
         )
 
         if ctx.offload_saved_input:
-            saved_hidden = saved_hidden.cpu()
+            # pooled host slabs, the copy on a side stream (exact bytes)
+            saved_hidden = _park_input(ctx, trainer, ctx.block_id, saved_hidden)
             if saved_attention is not None:
                 saved_attention = saved_attention.cpu()
             if saved_position is not None:
@@ -140,9 +218,12 @@ class JITFrozenBlockFunction(torch.autograd.Function):
         non_blocking = bool(ctx.pin_memory_enabled and device.type == "cuda")
 
         # Restore saved tensors
-        hidden_states = ctx.saved_hidden_states
-        if hidden_states.device != device:
-            hidden_states = hidden_states.to(device, non_blocking=non_blocking)
+        if ctx.offload_saved_input:
+            hidden_states = _restore_input(ctx, trainer, block_id, device)
+        else:
+            hidden_states = ctx.saved_hidden_states
+            if hidden_states.device != device:
+                hidden_states = hidden_states.to(device, non_blocking=non_blocking)
 
         attention_mask = ctx.saved_attention_mask
         if isinstance(attention_mask, torch.Tensor) and attention_mask.device != device:
@@ -263,7 +344,8 @@ class JITAdapterBlockFunction(torch.autograd.Function):
         )
 
         if ctx.offload_saved_input:
-            saved_hidden = saved_hidden.cpu()
+            # pooled host slabs, the copy on a side stream (exact bytes)
+            saved_hidden = _park_input(ctx, trainer, ctx.block_id, saved_hidden)
             if saved_attention is not None:
                 saved_attention = saved_attention.cpu()
             if saved_position is not None:
@@ -303,9 +385,12 @@ class JITAdapterBlockFunction(torch.autograd.Function):
         non_blocking = bool(ctx.pin_memory_enabled and device.type == "cuda")
 
         # Restore saved tensors
-        hidden_states = ctx.saved_hidden_states
-        if hidden_states.device != device:
-            hidden_states = hidden_states.to(device, non_blocking=non_blocking)
+        if ctx.offload_saved_input:
+            hidden_states = _restore_input(ctx, trainer, block_id, device)
+        else:
+            hidden_states = ctx.saved_hidden_states
+            if hidden_states.device != device:
+                hidden_states = hidden_states.to(device, non_blocking=non_blocking)
 
         attention_mask = ctx.saved_attention_mask
         if isinstance(attention_mask, torch.Tensor) and attention_mask.device != device:

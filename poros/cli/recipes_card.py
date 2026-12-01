@@ -64,14 +64,14 @@ def plan_of(r, ctx: Context):
         where = str(sss_dir())
     kw = dict(seq_len=int(st.get("max_seq_length", 512)), rank=int(st.get("lora_rank", 16)),
               dropout=float(st.get("lora_dropout", 0.0)), model_type=e.arch, store=store,
-              store_path=where if store == "ssd" else None)
+              store_path=where if store == "ssd" else None, loop=r.loop)
     p = shared.plan_for(r.model, ctx, path_settings=said or None, **kw)
     if st.get("path"):
         return p
     # a path left to the run: the one its start takes (train's own auto_path), so the list and
     # show read the plan the train card reads
-    return shared.auto_path(p, lambda path: shared.plan_for(
-        r.model, ctx, path_settings={**said, "path": path}, **kw))
+    return shared.auto_path(p, lambda path, released=False: shared.plan_for(
+        r.model, ctx, path_settings={**said, "path": path}, released=released, **kw))
 
 
 def certified_here(r, ctx: Context):
@@ -113,7 +113,8 @@ def _fit(r, ctx: Context) -> Tuple[Line, str]:
     hit = certified_here(r, ctx)
     if hit is not None and hit[1] != "certified":
         # certified on another machine or class: where is the facts' line; no figure here, as
-        # that run was not run on this one (the owner's rule: a figure only on its own class)
+        # that run was not run on this one (a certified figure is shown only on the class of
+        # machine that measured it)
         return c.chips(None, METER) + [("certified".rjust(13), "rl"),
                                        (" elsewhere".ljust(10), "rl")], "elsewhere"
     if hit is not None and card:

@@ -44,6 +44,8 @@ DATA_FIELDS = {name: {"description": said} for name, said in {
     "offload_embeddings_and_head": "setup: whether the embedding table and LM head were in host "
                                    "RAM (as set, or decided for the run)",
     "offload_reason": "setup: why offload_embeddings_and_head, left unset, was turned on",
+    "inputs_reason": "setup: why offload_suffix_inputs_to_cpu, left unset, was turned on",
+    "block_size_reason": "setup: why block_size, left unset, was lowered, and from what",
     "fused_compute": "setup: whether the fused compute ran (Triton kernels for the adapter "
                      "layers, attention, norms and loss; the config's ran_compute)",
     "moe_expert_compute": "setup, MoE: the expert compute that ran: fused or reference",

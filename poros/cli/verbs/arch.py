@@ -137,14 +137,16 @@ def _from_folder(model: str) -> _Seen:
     return _Seen(raw, counts or None)
 
 
-def _from_hub(model: str) -> _Seen:
-    """What the Hub tells anyone: no token is read or sent, and only config.json comes down."""
+def _from_hub(model: str, revision: Optional[str] = None) -> _Seen:
+    """What the Hub tells anyone: no token is read or sent, and only config.json comes down.
+    ``revision``: read there (a run's pinned one); None: the default branch, as always."""
     from huggingface_hub import HfApi, hf_hub_download
     from huggingface_hub.utils import GatedRepoError
 
+    at = {} if revision is None else {"revision": revision}
     counts, download, sized, gated = None, None, None, False
     try:
-        info = HfApi(token=False).model_info(model, files_metadata=True, token=False)
+        info = HfApi(token=False).model_info(model, files_metadata=True, token=False, **at)
         counts = dict(info.safetensors.parameters) if info.safetensors else None
         files = [s.size or 0 for s in info.siblings if s.rfilename.endswith(".safetensors")]
         download = round(sum(files) / GIB, 2) if files else None
@@ -157,7 +159,7 @@ def _from_hub(model: str) -> _Seen:
     if gated or (sized or 0) > CONFIG_CAP:
         return _Seen(None, counts, download, gated)
     try:
-        path = Path(hf_hub_download(model, "config.json", token=False))
+        path = Path(hf_hub_download(model, "config.json", token=False, **at))
     except GatedRepoError:
         return _Seen(None, counts, download, True)
     except Exception:
@@ -178,7 +180,7 @@ def _weights(counts: Optional[dict]) -> Weights:
 
 def _named(kind: Any) -> tuple[str, str]:
     """(its type, its status), in words someone else's config cannot have written."""
-    from poros.core.arch_registry import architectures, validated_arch_types
+    from poros.core.arch_registry import architectures, status_here, validated_arch_types
 
     known = isinstance(kind, str) and kind in architectures()
     try:
@@ -195,7 +197,7 @@ def _named(kind: Any) -> tuple[str, str]:
     if kind in validated_arch_types() | validated_arch_types("moe"):
         return kind, "validated"
     spec = architectures().get(kind)
-    return kind, spec.status if spec else "not-in-registry"
+    return kind, status_here(spec) if spec else "not-in-registry"
 
 
 def _listed(model: str) -> Optional[dict]:
@@ -274,7 +276,8 @@ def see(action: ArchAction, seen: _Seen, ctx: Context, fits: bool = True) -> Arc
 
     if (fits and action.do != "try" and ctx.unified and by_id(action.model) is None
             and out.status in _NEW):  # a family no one
-        why = (out.weights.why if out.weights.usable is False else "") or _not_on_a_mac(
+        weights = out.weights.usable is False and not _release_read_on_a_mac(seen.raw, out)
+        why = (out.weights.why if weights else "") or _not_on_a_mac(
             seen.raw, out)  # validated this family: why no flag trains it on this Mac
         if why:
             out.cannot_place.append(f"no flag trains it on a Mac: {why}")
@@ -403,11 +406,21 @@ EXPERTS_ON_MAC = ("its config names experts, and the Mac's path finds none in it
 
 
 def _looped(raw: Optional[dict], model_type: Optional[str]) -> bool:
-    """A decoder that declares visits (poros.moe.carried.declares_visits): the Mac's path, which
-    runs each layer once a forward, does not train it."""
-    from poros.moe.carried import declares_visits
+    """A decoder that declares visits (poros.moe.carried.declares_visits) whose visits the Mac's
+    path does not run (``poros.metal.refuses_looped``): no flag trains it on a Mac."""
+    from poros.metal import refuses_looped
 
-    return declares_visits(raw or model_type)
+    return refuses_looped(raw or model_type)
+
+
+def _release_read_on_a_mac(raw: Optional[dict], out: "ArchOutput") -> bool:
+    """A checkpoint of a looped family whose visits the Mac's path runs, in a layout and dtype
+    its pack reads (``poros.metal.reads_release``: the family's release, or a bf16 save): the
+    release's weights' format is not a reason to refuse it there. Any other format of the
+    family (an F16 conversion, another quantizer's) is refused as any family's is."""
+    from poros.metal import reads_release
+
+    return reads_release(raw, out.weights.format)
 
 
 def _not_on_a_mac(raw: dict, out: "ArchOutput") -> str:
@@ -416,7 +429,7 @@ def _not_on_a_mac(raw: dict, out: "ArchOutput") -> str:
     from poros.metal import names_experts
 
     said = out.weights.format
-    if said and said != "unknown" and said != "BF16":
+    if said and said != "unknown" and said != "BF16" and not _release_read_on_a_mac(raw, out):
         return (f"this release ships {said}, and a Mac makes NF4 from bf16 alone: look for a "
                 "bf16 repo of this model")
     return EXPERTS_ON_MAC if names_experts(raw) and out.experts is None else ""
@@ -431,14 +444,17 @@ class Reading(NamedTuple):
     moe: bool = False
 
 
-def reading(model: str, ctx: Context) -> Reading:
+def reading(model: str, ctx: Context, revision: Optional[str] = None) -> Reading:
     """``arch``'s reading, as `train` takes it: config, weights' format and layout, read as `arch`
-    reads them, with no token and nothing of the repo's run. Sizes are not computed."""
+    reads them, with no token and nothing of the repo's run. Sizes are not computed.
+    ``revision``: a Hub repo read at it (`train --unvalidated` at a pinned revision); None: the
+    default branch, as always. A folder has no revisions."""
     from poros.core.arch_registry import registry_type
 
     shared.refuse_planted(model)
     with _memory_held():
-        seen = _from_folder(model) if Path(model).exists() else _from_hub(model)
+        seen = (_from_folder(model) if Path(model).exists()
+                else _from_hub(model) if revision is None else _from_hub(model, revision))
         if seen.raw is not None and seen.raw.get("model_type"):
             kind, status = _named(registry_type(seen.raw))
             if ctx.unified and _looped(seen.raw, kind):  # validated or not: not on a Mac
@@ -473,7 +489,9 @@ def refusal(out: "ArchOutput", raw: Optional[dict], ctx: Context) -> str:
         return mac_looped(raw or out.model_type)
     why = (no_flag_trains(out.model_type, raw, unified=False, moe=False)
            if not ctx.unified else "")  # what the registry refuses comes first
-    why = why or (out.weights.why if out.weights.usable is False else "")
+    weights = out.weights.usable is False and not (
+        ctx.unified and _release_read_on_a_mac(raw, out))
+    why = why or (out.weights.why if weights else "")
     why = why or (out.cannot_place[0] if out.cannot_place else "")
     if not why and not ctx.unified:
         why = no_flag_trains(out.model_type, raw, unified=False, moe=out.experts is not None)

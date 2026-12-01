@@ -62,13 +62,35 @@ def trains_here(recipe, ctx: "Context") -> bool:
     return True
 
 
+def on_assertion(e: model_words.Entry, ctx: "Context") -> bool:
+    """On a Mac, a catalog model this Mac has no row for whose family it trains on its user's
+    assertion alone (``--unvalidated``): one validated off a Mac only (``ArchSpec.mac`` False),
+    whose decoder the Mac's path runs. Its row is derived from its config
+    when asserted (``poros.metal.table.derived``); a Mac too small for that row is told so by
+    train, as for any model derived there. Read from the registry alone: no config is fetched."""
+    if not ctx.unified or mac_row(e.id, ctx) is not None:
+        return False
+    from poros.core.arch_registry import validated_arch_types, validated_status
+    from poros.metal import refuses_looped
+
+    return (validated_status(e.arch) == "validated" and e.arch not in validated_arch_types(e.entry)
+            and not refuses_looped(e.arch))
+
+
+#: What ``poros models --json`` says on a Mac of a model ``on_assertion``: it trains here with
+#: --unvalidated, on a row no run measured.
+ON_ASSERTION = "unvalidated"
+
+
 def evidence_of(e: model_words.Entry, ctx: "Context") -> str:
-    """The catalog's evidence, or on a Mac what this class of Mac holds for the model."""
+    """The catalog's evidence, or on a Mac what this class of Mac holds for the model (a model it
+    trains on its user's assertion alone: ``ON_ASSERTION``)."""
     if not ctx.unified:
         return e.evidence
     from poros.metal.table import evidence
 
-    return evidence(e.id, _class(ctx))
+    held = evidence(e.id, _class(ctx))
+    return ON_ASSERTION if held == "absent" and on_assertion(e, ctx) else held
 
 
 def unread(model_id: str, revision: Optional[str] = None):
@@ -96,12 +118,12 @@ def mac_gate(model_id: str, ctx: "Context") -> None:
         return
     from poros.core.errors import PorosGuaranteeUnavailableError
     from poros.core.refusal import Refusal
+    from poros.metal import refuses_looped
     from poros.metal.table import require_row
-    from poros.moe.carried import declares_visits
     from poros.plan.configs import read_model_config
 
     raw = read_model_config(model_id) or {}
-    if declares_visits(raw):  # a looped decoder: not on a Mac
+    if refuses_looped(raw):  # a looped decoder whose visits this Mac's path does not run
         from poros.preflight.arch import mac_looped
 
         raise Refusal("E_ARCH_UNSUPPORTED", "Not on a Mac", f"{model_id}: {mac_looped(raw)}",

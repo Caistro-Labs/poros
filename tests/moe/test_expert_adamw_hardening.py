@@ -823,6 +823,29 @@ def test_a_run_on_expert_adamw_saved_at_its_start_resumes_at_step_0_as_a_fresh_r
     assert again["loss_history"] == fresh["loss_history"]
 
 
+def test_a_resume_counts_the_optimizer_state_for_the_cache_s_sizing_only_where_it_holds_any(
+        tmp_path):
+    """poros.train.compute RunCompute.state_restored: a checkpoint saved before the first step
+    (run.save("start")) holds no moments, so its resume counts none and sizes as a fresh run
+    does (its second update); one saved after a step holds them, so its first resumed update
+    already sizes the next."""
+    pytest.importorskip("peft")
+    pytest.importorskip("transformers")
+    from poros.recipes import sft
+    from tests.test_run_api import _chats
+
+    start = _run_on_expert_adamw(torch, tmp_path / "a").save("start")
+    resumed = _run_on_expert_adamw(torch, tmp_path / "b")
+    resumed.load(start)
+    assert resumed._engine.compute._steps == 0
+    stepped = _run_on_expert_adamw(torch, tmp_path / "c")
+    sft.main(stepped, _chats(), steps=1)
+    kept = stepped.save("kept")
+    resumed = _run_on_expert_adamw(torch, tmp_path / "d")
+    resumed.load(kept)
+    assert resumed._engine.compute._steps == 1
+
+
 @pytest.mark.parametrize("steps, said", [(1, "says 1 update was taken"),
                                          (2, "says 2 updates were taken")])
 def test_a_checkpoint_that_took_updates_with_an_empty_state_is_refused_by_the_loader(
@@ -845,6 +868,26 @@ def test_a_checkpoint_that_took_updates_with_an_empty_state_is_refused_by_the_lo
     other = _run_on_expert_adamw(torch, tmp_path / "b")
     with pytest.raises(PorosConfigError, match=said + r", and its optimizer state is empty"):
         other.load(saved)
+
+
+def test_a_damaged_state_entry_is_the_loader_s_refusal_not_an_ambiguous_tensor(tmp_path):
+    """A tensor of several elements where a parameter's state dict belongs: the checkpoint load
+    reaches ExpertAdamW's own refusal, with its remedy, before anything asks whether the state
+    holds moments (poros.train.checkpointing reads that from the optimizer once it loaded)."""
+    pytest.importorskip("peft")
+    pytest.importorskip("transformers")
+    from poros.recipes import sft
+    from tests.test_run_api import _chats
+
+    run = _run_on_expert_adamw(torch, tmp_path / "a")
+    sft.main(run, _chats(), steps=1)
+    saved = Path(run.save("kept"))
+    state = torch.load(saved / "optimizer_state.pt", weights_only=True)
+    state["state"][0] = torch.ones(3)
+    torch.save(state, saved / "optimizer_state.pt")
+    other = _run_on_expert_adamw(torch, tmp_path / "b")
+    with pytest.raises(PorosConfigError, match="has no entry for 1 of its"):
+        other.load(str(saved))
 
 
 # ---- betas that are not a pair, refused as every bad setting is --------------

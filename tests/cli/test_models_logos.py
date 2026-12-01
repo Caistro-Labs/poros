@@ -20,10 +20,13 @@ def test_png_is_a_png():
     assert logos.png("nvidia", 32, (200, 200, 200)).startswith(b"\x89PNG\r\n\x1a\n")
 
 
-def test_every_catalog_lab_has_a_mark():
+def test_every_catalog_lab_has_a_name_and_a_mark_that_exists():
+    """A lab's mark is optional: with none yet (LABS[org] = (name, ""), Inkling 2 Mini's lab for
+    now) /models names the lab in words, and a release ships (scripts/release.py check-pending
+    reads no mark). A mark that is named must exist."""
     for e in catalog():
         name, mark = logos.lab(e.id)
-        assert name and mark in logos.names(), e.id
+        assert name and (not mark or mark in logos.names()), e.id
 
 
 def test_on_mac_is_a_subset_of_the_catalog():
@@ -99,3 +102,31 @@ def test_sixel_and_iterm_marks(monkeypatch):
 def test_without_images_the_mac_is_apples_glyph():
     assert logos.cells("apple", "tx", image=False, apple_glyph=True) == [("\uf8ff ", "tx")]
     assert logos.cells("nvidia", "tx", image=False) == [("  ", None)]
+
+
+def test_a_lab_without_a_mark_is_named_in_words_and_reads_no_asset(monkeypatch, tmp_path):
+    """Inkling 2 Mini's lab has no mark yet (LABS: ("Inkling", "")). Where the terminal shows
+    images, /models draws its group with the name alone: no mark placeholder, so no image is
+    made and no ".svg" is read (every caller of logos.lab draws a mark only when there is one:
+    poros/cli/sheets/listings.py, poros/cli/recipes_card.py)."""
+    from poros.cli.context import Context
+    from poros.cli.sheets.listings import models_listing
+    from poros.cli.ui.text import MARK
+
+    assert logos.lab("thinkingmachines/Inkling-2-Mini") == ("Inkling", "")
+    read = []
+    real = logos.path.__wrapped__
+
+    def path(mark):
+        read.append(mark)
+        return real(mark)
+
+    monkeypatch.setattr(logos, "images", lambda stream=None: True)
+    monkeypatch.setattr(logos, "path", path)
+    ctx = Context(cwd=tmp_path, fixed_cached=frozenset(), fixed_interactive=False)
+    listing = models_listing(ctx)
+    groups = dict(listing.groups)
+    assert groups["Inkling"] == [("Inkling", None)]  # the name, no image
+    assert all(MARK not in text for name, cells in listing.groups if name == "Inkling"
+               for text, _ in cells)
+    assert "" not in read

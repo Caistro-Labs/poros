@@ -30,19 +30,59 @@ RNG discipline.
 
 from __future__ import annotations
 
-from collections import OrderedDict
+import os
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 
 import torch
 
 from poros.moe.contracts import ExpertKey, ExpertResidency, ExpertStore
 
-__all__ = ["ExpertBlockManager"]
+__all__ = ["COPY_AHEAD_ENV", "COPY_AHEAD_LOOPED", "ExpertBlockManager", "copy_ahead_bound"]
 
 
 # host_runs answers kept: a pass asks for each layer's slabs (and the subsets a layer lacked), so a
 # few hundred cover a model; older ones are recomputed when asked again.
 _RUNS_KEPT = 512
+
+#: The bound a looped decoder's residency runs with (``ExpertBlockManager(copy_ahead=...)``, set by
+#: ``poros.moe.prepare.prepare_moe``): bulk copies (one device buffer each, a layer's slabs) the
+#: host may queue ahead of the compute stream. An evicted slab the compute stream has still to read
+#: is freed with ``record_stream`` and its memory is reused only once that work has run; the copy
+#: stream has its own allocator pool, so a host running N layers ahead holds about N freed layer
+#: buffers there, reserved and unusable by the compute stream, and the expert cache's sizing
+#: (``poros.sss.tune.grow_expert_cache``) reads them as the run's peak. Inkling 2 Mini's fused
+#: experts with a one-layer cache, 16 GB free on an RTX 4090: 5.74 GiB reserved on the copy stream
+#: for 0.98 GiB allocated, the cache left at its floor, 27.0 s an update; bounded at 2: 2.17 GiB,
+#: a 2.91 GiB cache, 19.3 s, the same adapter bytes. Other families run unbounded (0). Only a
+#: residency with a CUDA copy stream is bounded: elsewhere every copy completes on return.
+COPY_AHEAD_LOOPED = 2
+#: Read only where a bound was asked for (the looped decoder's): N >= 1 bounds it at N, 0 turns it
+#: off (for measurements). A residency asked for none runs unbounded, the variable set or not, as
+#: released.
+COPY_AHEAD_ENV = "POROS_MOE_COPY_AHEAD"
+
+
+def copy_ahead_bound(asked: int) -> int:
+    """The bound a residency asked for ``asked`` runs with: 0 where none was asked for, whatever
+    ``COPY_AHEAD_ENV`` says; else the variable where it is set to a whole number (0: off), else
+    ``asked``."""
+    asked = max(int(asked), 0)
+    if asked == 0:
+        return 0
+    said = os.environ.get(COPY_AHEAD_ENV, "").strip()
+    if said:
+        try:
+            return max(int(said), 0)
+        except ValueError:
+            pass
+    return asked
+
+
+def _capturing(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is capturing a CUDA graph."""
+    with torch.cuda.device(device):
+        return bool(torch.cuda.is_current_stream_capturing())
 
 
 def runs_from_source(source, on_device_stream: bool) -> bool:
@@ -71,10 +111,11 @@ class _TransferEngine:
     rule (poros/core/residency.py).
     """
 
-    def __init__(self, store: ExpertStore, device: torch.device) -> None:
+    def __init__(self, store: ExpertStore, device: torch.device, copy_ahead: int = 0) -> None:
         self._store = store
         self._device = device
         self._events: dict[ExpertKey, torch.cuda.Event] = {}
+        self._marks: deque = deque()  # the compute stream's progress at each bulk copy
         # host_runs per key list (the slabs never move), the most recent _RUNS_KEPT of them
         self._runs: OrderedDict[tuple, list | None] = OrderedDict()
         self._waited: tuple | None = None  # (event, stream) the last wait ordered
@@ -84,6 +125,33 @@ class _TransferEngine:
         #: slabs come through a streaming source's reads, copied a request at a time
         #: (source_runs; runs_from_source says when)
         self.streaming = runs_from_source(getattr(store, "source", None), self._stream is not None)
+        #: bulk copies the host may queue ahead of the compute stream (0: no bound; ``_bound``)
+        self.copy_ahead = 0
+        self.set_copy_ahead(copy_ahead)
+
+    def set_copy_ahead(self, copy_ahead: int) -> None:
+        """The bound, decided once here: ``copy_ahead_bound(copy_ahead)`` on a device with a
+        copy stream, 0 without one (the CPU, a Mac: every copy completes on return)."""
+        self.copy_ahead = copy_ahead_bound(copy_ahead) if self._stream is not None else 0
+        self._marks.clear()
+
+    def _bound(self) -> None:
+        """Before a bulk copy's buffer is allocated: with a bound (``copy_ahead``), wait until
+        the compute stream has reached where it was ``copy_ahead`` bulk copies ago, so the
+        buffers evicted since then are reused instead of growing the copy stream's pool
+        (``COPY_AHEAD_LOOPED``). Within the bound, and without one, it returns at once. When
+        bytes move, never which: no value changes. While the device's current stream captures a
+        CUDA graph it records and waits for nothing (a captured event cannot be waited on)."""
+        if self.copy_ahead <= 0 or self._stream is None:
+            self._marks.clear()
+            return
+        if _capturing(self._device):
+            return
+        mark = torch.cuda.Event()
+        mark.record(torch.cuda.current_stream(self._device))
+        self._marks.append(mark)
+        while len(self._marks) > self.copy_ahead:
+            self._marks.popleft().synchronize()
 
     def transfer(self, key: ExpertKey, nbytes: int) -> torch.Tensor:
         """Start moving ``key``'s slab to the device and return the slab.
@@ -174,6 +242,7 @@ class _TransferEngine:
         first = run[0][1]
         host = torch.empty(0, dtype=torch.uint8).set_(
             first.untyped_storage(), first.storage_offset(), (total,))
+        self._bound()
         with torch.cuda.stream(self._stream):
             buf = torch.empty(total, dtype=torch.uint8, device=self._device)
             buf.copy_(host, non_blocking=True)
@@ -195,6 +264,7 @@ class _TransferEngine:
         """``transfer_run`` for a streaming source: one device buffer, each key's view filled by
         ``load_slice`` (the source's ``read_into``, which copies on the current stream), one
         event for the run."""
+        self._bound()
         with torch.cuda.stream(self._stream):
             buf = torch.empty(sum(nbytes), dtype=torch.uint8, device=self._device)
             views, start = [], 0
@@ -244,6 +314,10 @@ class ExpertBlockManager(ExpertResidency):
         look_ahead: How many slices beyond a requested slice to keep in
             flight per layer, in static schedule order.
         device: Compute device. CPU is fully supported (synchronous copies).
+        copy_ahead: Bulk copies the host may queue ahead of the compute
+            stream on CUDA (``COPY_AHEAD_LOOPED``); 0, the default, no bound.
+            ``COPY_AHEAD_ENV`` overrides a bound asked for; without a CUDA copy
+            stream there is none. Decides when bytes move, never which.
 
     Eviction discipline: an ensure call never evicts slices of the layers
     it touches, so within a layer's forward an ensured slice cannot be
@@ -263,6 +337,7 @@ class ExpertBlockManager(ExpertResidency):
         capacity_bytes: int,
         look_ahead: int,
         device: str | torch.device = "cpu",
+        copy_ahead: int = 0,
     ) -> None:
         if look_ahead < 0:
             raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
@@ -272,7 +347,7 @@ class ExpertBlockManager(ExpertResidency):
         self._floor = self._capacity  # never shrink below the configured budget
         self._look_ahead = int(look_ahead)
         self._device = torch.device(device)
-        self._engine = _TransferEngine(store, self._device)
+        self._engine = _TransferEngine(store, self._device, copy_ahead)
         # Resident slabs in LRU order (least recently ensured first).
         self._resident: OrderedDict[ExpertKey, torch.Tensor] = OrderedDict()
         self._resident_bytes = 0
@@ -299,6 +374,17 @@ class ExpertBlockManager(ExpertResidency):
                     f"{self._resident_bytes} B needed > capacity_bytes="
                     f"{self._capacity}. Raise capacity_bytes or use streamed=True."
                 )
+
+    @property
+    def copy_ahead(self) -> int:
+        """The bulk copies the host may queue ahead of the compute stream (0: no bound)."""
+        return self._engine.copy_ahead
+
+    def set_copy_ahead(self, copy_ahead: int) -> None:
+        """Bound the bulk copies queued ahead of the compute stream at ``copy_ahead`` (0: none),
+        as the constructor's ``copy_ahead``: ``COPY_AHEAD_ENV`` overrides a bound asked for, and
+        a residency without a CUDA copy stream runs unbounded (``copy_ahead`` reads 0)."""
+        self._engine.set_copy_ahead(copy_ahead)
 
     def ensure(self, keys: Sequence[ExpertKey]) -> None:
         """Block until every requested key is resident on the compute device.

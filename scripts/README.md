@@ -35,6 +35,7 @@ part of the installed package. Each file's first lines say how to run it.
 | `build_plan_cells.py` | writes `poros/plan/cells.json`, the measured figures the pre-run check reads, from the logs `docs/validation/plan_sources.yaml` names |
 | `build_plan_configs.py`, `build_plan_shapes.py` | write the model configs and shapes that check reads, so it needs no download |
 | `gen_cli_words.py` | writes the command table in `docs/cli.md` from `tests/cli/sentences.yaml` |
+| `docs_tables.py` | writes the measured-runs tables in `docs/models.md` and `docs/moe.md` from `poros/plan/cells.json`, `poros/recipes/certified.json` and the runs it names in the benchmark logs (found as `build_plan_cells.py` finds them) |
 | `release.py` | the release helper: the version, the tag and the signing key's file |
 | `smoke_wheel.sh` | installs the built wheel in a fresh environment and runs it from outside the repository |
 | `repo_rules.sh` | applies the public repository's settings and branch rules with `gh` |

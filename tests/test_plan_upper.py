@@ -13,7 +13,7 @@ from poros.core import card
 from poros.core.card import _norm
 from poros.core.config import PorosConfig
 from poros.plan import cells, configs
-from poros.plan.cells import SHAPE_KEYS, prequantized, shape_signature
+from poros.plan.cells import LOOPED_SHAPE_KEYS, SHAPE_KEYS, prequantized, shape_signature
 from poros.plan.estimate import _nf4_host_floor, _same_shapes, _sizes
 from poros.plan.make import make_plan, over_card
 from poros.plan.receipts import (
@@ -373,8 +373,346 @@ def test_the_shape_table_is_keyed_as_the_plan_reads_it():
     table rebuilt (scripts/build_plan_shapes.py), or no model would match its twin."""
     assert cells.SHAPES["models"]
     for model, entry in cells.SHAPES["models"].items():
-        assert set(entry["signature"]) == {"model_type", *SHAPE_KEYS}, model
+        looped = entry["signature"].get("loop") is not None
+        assert set(entry["signature"]) == {"model_type", *SHAPE_KEYS,
+                                           *(LOOPED_SHAPE_KEYS if looped else ())}, model
         assert any(c["key"]["model"] == model for c in cells.CELLS), model
+
+
+def test_a_looped_decoder_s_signature_holds_its_loop():
+    """A looped decoder's signature (Inkling 2 Mini's real config.json) also holds its loop and
+    its attention by layer (LOOPED_SHAPE_KEYS): one that reruns its layers another number of
+    times, or over other layers, is not its twin. Any other config's holds SHAPE_KEYS alone."""
+    import copy
+    import json
+    from pathlib import Path
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    sig = shape_signature(released)
+    assert set(sig) == {"model_type", *SHAPE_KEYS, *LOOPED_SHAPE_KEYS}
+    assert sig["model_type"] == "inkling2_loop"
+    assert sig["loop"] == {"start": 6, "end": 18, "passes": 3, "gate_rank": 64}
+    for change in ({"num_passes": 2}, {"core_end": 12}, {"gate_rank": 32}):
+        other = copy.deepcopy(released)
+        other["text_config"]["loop_config"].update(change)
+        assert shape_signature(other) != sig, change
+    other = copy.deepcopy(released)
+    other["text_config"]["sliding_window_size"] = 512
+    assert shape_signature(other) != sig
+    plain = shape_signature(CONFIGS["Qwen/Qwen2.5-72B"])
+    assert set(plain) == {"model_type", *SHAPE_KEYS}
+
+
+def test_the_official_class_s_flat_loop_fields_sign_as_the_loop_they_run():
+    """The official class's config writes the loop flat (loop_layer_index_start, _end,
+    loop_num_passes, loop_gate_rank; the planner reads both: estimate._visits): two such configs
+    with 2 and 3 passes run 36 and 48 visits and sign differently; the same loop written nested
+    or flat signs alike; a missing flat field is the class's default."""
+    import copy
+    import json
+    from pathlib import Path
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    text = dict(released["text_config"])
+    loop = text.pop("loop_config")
+    flat = {**text, "loop_layer_index_start": loop["core_start"],
+            "loop_layer_index_end": loop["core_end"], "loop_num_passes": loop["num_passes"],
+            "loop_gate_rank": loop["gate_rank"]}
+    def wrapped(t: dict) -> dict:
+        return {**copy.deepcopy(released), "text_config": t}
+
+    three = shape_signature(wrapped(flat))
+    two = shape_signature(wrapped({**flat, "loop_num_passes": 2}))
+    assert three["loop"]["passes"] == 3 and two["loop"]["passes"] == 2 and two != three
+    assert three == shape_signature(released)  # nested or flat: the same loop
+    defaults = {k: v for k, v in flat.items() if k not in ("loop_layer_index_end",
+                                                           "loop_gate_rank")}
+    assert shape_signature(wrapped(defaults))["loop"] == {"start": 6, "end": 18, "passes": 3,
+                                                          "gate_rank": 64}
+    # no loop written: the family's decoder loops at the class's defaults, and signs them
+    assert shape_signature(wrapped(text))["loop"] == {"start": 6, "end": 18, "passes": 3,
+                                                      "gate_rank": 64}
+
+
+def test_a_looped_decoder_s_cell_is_reused_only_at_the_attention_it_was_taken_with(monkeypatch):
+    """A looped decoder's plan request says the attention mode its run trains on, as the plan was
+    given it ("undecided" without one). A cell keyed with one matches only a request of the same
+    mode (eager and fused hold other memory), in matches and in the bound's ordering; a cell
+    without one, or an undecided request, matches no looped request; other models' requests and
+    cells are as before."""
+    from poros.plan.receipts import Request, _holds_no_more
+
+    cfg = PorosConfig(model_name_or_path="thinkingmachines/Inkling-2-Mini", dataset="synthetic",
+                      max_seq_length=1024, lora_dropout=0.0)
+    fused = Request.of(cfg, "moe", looped=True, looped_attention="fused")
+    eager = Request.of(cfg, "moe", looped=True, looped_attention="eager")
+    undecided = Request.of(cfg, "moe", looped=True)
+    assert (fused.looped_attention, eager.looped_attention, undecided.looped_attention) == (
+        "fused", "eager", "undecided")
+    assert Request.of(cfg, "moe").looped_attention is None
+    key = {k: v for k, v in vars(fused).items() if k != "released"}  # a cell of a fused run
+    assert fused.matches(key) and not eager.matches(key) and not undecided.matches(key)
+    assert not fused.matches({k: v for k, v in key.items() if k != "looped_attention"})
+    assert _holds_no_more(key, vars(fused), "sequential", "moe")
+    assert not _holds_no_more(key, vars(eager), "sequential", "moe")
+    plain = Request.of(PorosConfig(model_name_or_path="Qwen/Qwen3-30B-A3B-Instruct-2507",
+                                   dataset="synthetic", lora_dropout=0.0), "moe")
+    assert plain.looped_attention is None
+    assert plain.matches({k: v for k, v in vars(plain).items() if k != "looped_attention"})
+
+
+@pytest.mark.parametrize("loop_config, flat", [
+    ({}, {"loop_num_passes": 2}),  # an empty nested loop beside a flat pass count
+    ({"core_start": 6, "core_end": 18, "num_passes": 3}, {"loop_gate_rank": 32}),  # no rank nested
+    ({"core_start": 6, "core_end": 12, "num_passes": 2, "gate_rank": 16},
+     {"loop_num_passes": 4, "loop_gate_rank": 8}),  # nested wins over flat
+    (None, {"loop_layer_index_end": 12}),  # flat alone, the rest the defaults
+], ids=["empty-nested", "rank-flat", "nested-wins", "flat-only"])
+def test_a_looped_signature_is_the_loop_the_decoder_runs(loop_config, flat):
+    """Each loop field resolved as the decoder resolves it (nested, then flat, then the class's
+    default): the signature equals the decoder's own resolved config, field by field."""
+    pytest.importorskip("transformers")
+    import json
+    from pathlib import Path
+
+    from poros.moe.inkling2.config import text_config_of
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    text = {k: v for k, v in released["text_config"].items() if k != "loop_config"}
+    text.update(flat)
+    if loop_config is not None:
+        text["loop_config"] = loop_config
+    raw = {**released, "text_config": text}
+    runs = text_config_of(raw)
+    assert shape_signature(raw)["loop"] == {
+        "start": runs.loop_layer_index_start, "end": runs.loop_layer_index_end,
+        "passes": runs.loop_num_passes, "gate_rank": runs.loop_gate_rank}
+
+
+@pytest.mark.parametrize("case", ["nested-null", "nested-rank-null", "flat-null",
+                                  "flat-rank-null", "both-absent"])
+def test_a_null_loop_field_signs_nothing_where_the_decoder_cannot_build(case):
+    """The decoder reads a nested loop field with int() and a flat one as given: a null in either
+    place is a config it cannot build (int(None), or None where the loop needs an int), and the
+    signature is then none at all, never a value made up. With no loop field anywhere the decoder
+    runs the class's defaults, and so does the signature. Each case against the decoder's own
+    construction (text_config_of)."""
+    pytest.importorskip("transformers")
+    import json
+    from pathlib import Path
+
+    from poros.moe.inkling2.config import text_config_of
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    text = {k: v for k, v in released["text_config"].items() if k != "loop_config"}
+    nested = dict(released["text_config"]["loop_config"])
+    if case == "nested-null":
+        text["loop_config"] = {**nested, "num_passes": None}
+    elif case == "nested-rank-null":
+        text["loop_config"] = {**nested, "gate_rank": None}
+    elif case == "flat-null":
+        text["loop_num_passes"] = None
+    elif case == "flat-rank-null":
+        text["loop_gate_rank"] = None
+    raw = {**released, "text_config": text}
+    signed = shape_signature(raw)
+    try:
+        runs = text_config_of(raw)
+        built = None not in (runs.loop_layer_index_start, runs.loop_layer_index_end,
+                             runs.loop_num_passes, runs.loop_gate_rank)
+    except (TypeError, ValueError):
+        built = False
+    if built:
+        assert signed["loop"] == {"start": runs.loop_layer_index_start,
+                                  "end": runs.loop_layer_index_end,
+                                  "passes": runs.loop_num_passes,
+                                  "gate_rank": runs.loop_gate_rank}
+    else:
+        assert signed is None
+    assert built is (case == "both-absent")
+
+
+def test_a_looped_signature_holds_its_attention_and_convolution_widths():
+    """rel_extent, d_rel and the convolution's width are a looped decoder's too (the eager global
+    attention's logits grow with rel_extent): a local variant that changes one is no twin."""
+    import copy
+    import json
+    from pathlib import Path
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    sig = shape_signature(released)
+    assert (sig["rel_extent"], sig["d_rel"], sig["sconv_kernel_size"]) == (1024, 16, 4)
+    for key, value in (("rel_extent", 4096), ("d_rel", 32), ("sconv_kernel_size", 8),
+                       ("conv_kernel_size", 8)):
+        other = copy.deepcopy(released)
+        other["text_config"][key] = value
+        assert shape_signature(other) != sig, key
+
+
+def test_every_stored_signature_of_another_model_regenerates_byte_for_byte():
+    """A looped decoder's keys never touch another model's signature: each stored signature in
+    poros/plan/shapes.json, read back as the config it came from, signs exactly as stored."""
+    import json
+
+    for model, entry in cells.SHAPES["models"].items():
+        stored = entry["signature"]
+        if stored.get("loop") is not None:
+            continue
+        raw = {k: v for k, v in stored.items() if v is not None}
+        again = shape_signature(raw)
+        assert json.dumps(again, sort_keys=True) == json.dumps(stored, sort_keys=True), model
+
+
+def test_a_loop_config_that_is_no_table_signs_nothing():
+    """The decoder reads loop_config with .get(): a list (or any non-null non-table) cannot be
+    built, so nothing is signed for it."""
+    pytest.importorskip("transformers")
+    import json
+    from pathlib import Path
+
+    from poros.moe.inkling2.config import text_config_of
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    raw = {**released, "text_config": {**released["text_config"], "loop_config": []}}
+    with pytest.raises((AttributeError, TypeError, ValueError)):
+        text_config_of(raw)
+    assert shape_signature(raw) is None
+
+
+def test_a_null_flat_loop_field_does_not_make_another_model_looped():
+    """A config of another family with a stray null loop field is no looped decoder."""
+    signed = shape_signature({**CONFIGS["Qwen/Qwen2.5-72B"], "loop_num_passes": None})
+    assert signed is not None and "loop" not in signed
+
+
+def _fresh_attention_setting(monkeypatch) -> None:
+    """The looped decoder's attention switch is read once per process
+    (poros.moe.inkling2.modeling.attention_setting, cached in ``_attention_setting``): where an
+    earlier test in the session loaded that module, its cached read is cleared, so the
+    environment this test sets is the one read (the test's end restores it)."""
+    import sys
+
+    mod = sys.modules.get("poros.moe.inkling2.modeling")
+    if mod is not None:
+        monkeypatch.setattr(mod, "_attention_setting", mod._UNREAD)
+
+
+def test_a_looped_cell_bounds_a_plan_only_at_its_own_attention(monkeypatch):
+    """Through make_plan: an Inkling 2 Mini RTX 4090 cell of a fused run (1 x 8, 1,024 tokens)
+    planted below the measured ones gives a shorter fused run its upper bound, and gives none to a run the trainer decides eager
+    for, or to one with POROS_INKLING_ATTENTION set to eager (_upper checks the looped attention,
+    as matches and _holds_no_more do)."""
+    import json
+    import os
+    from pathlib import Path
+
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    model = "thinkingmachines/Inkling-2-Mini"
+    monkeypatch.delenv("POROS_INKLING_ATTENTION", raising=False)
+    _fresh_attention_setting(monkeypatch)
+
+    def cfg(seq: int) -> PorosConfig:
+        return PorosConfig(model_name_or_path=model, dataset="synthetic", max_seq_length=seq,
+                           lora_dropout=0.0)
+
+    key = {**vars(Request.of(cfg(1024), "moe", looped=True, loss="chunked",
+                             looped_attention="fused")), "gpu": "RTX 4090"}
+    key.pop("released")
+    cell = {"id": "test-inkling-default", "key": key, "host": {},
+            # below the calibrated looped estimate (about 8.3 GiB at 1,024), so a bound from it
+            # is what the plan shows
+            "fields": {"peak_vram_allocated": {"value": 5.0, "unit": "GiB",
+                                               "receipt": "test-inkling-default.json"}}}
+    monkeypatch.setattr(cells, "CELLS", [*cells.CELLS, cell])
+
+    def cited(seq: int, mode=None) -> bool:
+        """Whether a figure or verdict of the plan stands on the cell (the nearest receipt,
+        which decides nothing, aside: it must then say the attention differs)."""
+        p = make_plan(cfg(seq), model_type="inkling2_loop", support="validated", entry="moe",
+                      gpu=RTX4090, model_config=released,
+                      looped_attention=mode).model_dump(mode="json")
+        near = p.pop("nearest", None) or {}
+        if near.get("receipt") == "test-inkling-default" and "eager" in (
+                mode, os.environ.get("POROS_INKLING_ATTENTION")):
+            assert near["differs"]["looped_attention"] == ["eager", "fused"], near
+        return "test-inkling-default" in json.dumps(p)
+
+    # 256 tokens: shorter than every measured Inkling cell (512 and 1,024), so the planted one,
+    # the lowest, gives the bound
+    assert cited(256, "fused")  # a fused run's cell bounds a shorter fused run
+    assert not cited(256, "eager") and not cited(1024, "eager")
+    monkeypatch.setenv("POROS_INKLING_ATTENTION", "eager")
+    _fresh_attention_setting(monkeypatch)
+    assert not cited(256) and not cited(1024)
+
+
+def test_a_plan_request_takes_the_attention_the_trainer_decides_for_its_start(monkeypatch,
+                                                                             tmp_path):
+    """poros train decides a looped decoder's attention before its plan with the trainer's own
+    function (decide_looped_attention_before_the_plan, then _run_attention: the setting, the
+    checkpoint the run opens, the folder's newest checkpoint unless the run replaces the folder,
+    else the card's default) and gives make_plan the mode, which its request keys: a resume in a
+    folder of eager checkpoints asks eager, the same folder replaced (--overwrite) asks the fresh
+    run's fused default, a --resume-from of a fused checkpoint asks fused, and a fused run's cell
+    stands for the fused starts alone."""
+    import json
+    from pathlib import Path
+
+    from poros.plan import make
+    from poros.plan.receipts import Request
+    from poros.train.trainer import _run_attention
+
+    monkeypatch.delenv("POROS_INKLING_ATTENTION", raising=False)
+    _fresh_attention_setting(monkeypatch)
+    released = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                           / "inkling_2_mini.json").read_text())
+    mt = released["model_type"]
+    out = tmp_path / "run"
+
+    def checkpoint(where: Path, ran: dict) -> Path:
+        where.mkdir(parents=True)
+        (where / "poros_config.json").write_text(json.dumps({"ran_compute": ran}))
+        return where
+
+    eager = checkpoint(out / "checkpoint-3", {})  # a run that recorded no fused attention
+    fused = checkpoint(tmp_path / "other" / "checkpoint-5",
+                       {"inkling_attention": {"mode": "fused"}})
+    monkeypatch.setattr("poros.core.checkpoints.list_checkpoints",
+                        lambda folder, **_: [(3, eager)] if Path(folder) == out else [])
+    cfg = PorosConfig(model_name_or_path="thinkingmachines/Inkling-2-Mini", dataset="synthetic",
+                      max_seq_length=1024, lora_dropout=0.0, output_dir=str(out))
+    card = lambda: "fused"  # noqa: E731 -- the card's check passing: a new run's default
+    resumed = _run_attention(cfg, mt, card, history=True)
+    replaced = _run_attention(cfg, mt, card, history=False)
+    opened = _run_attention(cfg, mt, card, opened=str(fused), history=True)
+    assert (resumed, replaced, opened) == ("eager", "fused", "fused")
+    made = []
+
+    class Seen(Request):
+        @classmethod
+        def of(cls, *args, **kwargs):
+            made.append(Request.of(*args, **kwargs))
+            return made[-1]
+
+    monkeypatch.setattr(make, "Request", Seen)
+
+    def planned(mode) -> Request:
+        made.clear()
+        make.make_plan(cfg, model_type=mt, support="validated", entry="moe", gpu=RTX4090,
+                       model_config=released, looped_attention=mode)
+        return made[0]
+
+    cell = {k: v for k, v in vars(planned(replaced)).items() if k != "released"}
+    assert cell["looped_attention"] == "fused"
+    assert planned(opened).matches(cell) and not planned(resumed).matches(cell)
+    assert planned(resumed).looped_attention == "eager"
 
 
 def test_a_twin_without_receipts_here_plans_nothing(monkeypatch):
@@ -562,7 +900,10 @@ def test_an_estimate_past_the_card_moves_the_tables_first(monkeypatch):
     assert p.fits is None and over_card(p)  # still past it: a warning, never a refusal
     warn = estimate_warning(cfg, plan)
     assert warn and "may run out of GPU memory at its first step" in warn
-    assert "never changed for you" in warn and cfg.block_size is None  # named only
+    # named: block_size left unset at a cap on a block-major path is kept
+    assert ("but Poros kept block_size because dataset rows may not reach max_seq_length"
+            in warn)
+    assert cfg.block_size is None
     yours = _72b(offload_embeddings_and_head=False)
     decide_path_to_fit(yours, plan)
     decide_offload_for_run(yours, plan(yours))
@@ -615,10 +956,12 @@ def test_the_cli_gate_adapts_and_warns_instead_of_a_late_oom(monkeypatch, tmp_pa
     assert "E_OOM_PREDICTED" not in res.output, res.output
     assert handed, res.output
     run, check_fit = handed[0]
-    assert run.offload_embeddings_and_head is True and "holds less" in run.offload_reason
-    assert run.block_size in (None, 4) and check_fit is False
+    assert run.offload_embeddings_and_head is True and "host RAM" in run.offload_reason
+    # block_size left unset at a cap (synthetic data: no row read) on the efficient path: kept,
+    # and the warning names the block that fits
+    assert run.block_size is None and not run.block_size_reason and check_fit is False
     said = " ".join(res.output.split())
-    assert "may not fit" in said and "block_size: 1 draws no such warning" in said
+    assert "block_size: 1 draws no such warning" in said and "lowered block_size" not in said
     assert "should fit" not in said and "estimated to fit" not in said
     assert "at most" not in said and "estimated" not in said  # no planner figure, no estimate
 
@@ -647,10 +990,12 @@ def test_from_pretrained_adapts_and_warns_before_the_load(monkeypatch, caplog):
         trainer.PorosTrainer.from_pretrained("Qwen/Qwen2.5-72B", lora_dropout=0.0,
                                              max_seq_length=512, dataset="synthetic")
     run = reached[0]
-    assert run.offload_embeddings_and_head is True and "holds less" in run.offload_reason
-    assert run.block_size is None and run.path == "efficient"
+    # block_size=None left unset, at a cap on the efficient path: kept, and the warning names
+    # the block that fits
+    assert run.offload_embeddings_and_head is True and "host RAM" in run.offload_reason
+    assert run.block_size is None and not run.block_size_reason and run.path == "efficient"
     said = " ".join(caplog.text.split())
-    assert "may not fit" in said and "block_size: 1 draws no such warning" in said
+    assert "block_size: 1 draws no such warning" in said and "lowered block_size" not in said
     assert "estimated to fit" not in said
 
 

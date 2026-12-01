@@ -39,8 +39,10 @@ Flags:
                       path=NAME picks how a CUDA run trains a step, with the same
                       result each way: efficient (default) takes less VRAM than fast;
                       fast is the fastest; sequential is slower and can peak lower;
-                      with --store ssd, fast+cache is the fastest. poros recipes
-                      shows what each certified run measured.
+                      with --store ssd, fast+cache is the fastest. With
+                      linear_attention=kernel, sequential can give a different
+                      result from efficient or fast. Inkling 2 Mini always trains on
+                      sequential. poros recipes shows what each certified run measured.
                       eval_checkpoints=false skips the held-out score at each
                       checkpoint; eval_steps=N scores every N steps (default 500).
 
@@ -50,6 +52,7 @@ With a config file:
                                   the config's output_dir, bit for bit
     --steps N, --seq-len N        override max_steps, max_seq_length
     --block-size N, --store W     override block_size, the expert store (--sss-ram too)
+    --path NAME                   override path: efficient, fast, or sequential
     --output-dir DIR              override output_dir
     --force                       train even where the check refuses the run
     --trust-remote-code           for a base model that ships its own code
@@ -475,6 +478,29 @@ def _inherit(a: "TrainAction", parent, rank: Optional[int]) -> None:
             a.config[key] = saved[key]
 
 
+def _no_data(found: data_words.DataMiss, model: list[str], ctx: Context) -> Refusal:
+    """--data names no file, and no person is asked which: E_DATASET_NOT_FOUND. With no person to
+    pick, a missing file is an error, and no command it offers trains on another file: its fix
+    reads a file (the near miss it names, or one of those here), which trains nothing. A
+    person's asks which file, as `train` with no data does."""
+    near = [n for n in found.near
+            if all(data_scan.PLAIN_NAME.fullmatch(part) for part in Path(n).parts)][:1]
+    if near:
+        fix, note = shlex.join(["poros", "data", near[0]]), "says what that file holds"
+    elif ctx.interactive:
+        fix, note = shlex.join(["poros", "train", *model]), "asks which file, from those here"
+    else:
+        fix, note = "poros data", "the data files here, and what each holds"
+    return Refusal(
+        "E_DATASET_NOT_FOUND",
+        "No such data",
+        found.reason,
+        context=[f"the closest name here is {near[0]}"] if near else [
+            "give a .jsonl, .json or .csv file, a folder of them, or a Hub dataset id"],
+        fix=fix, note=note,
+    )
+
+
 def resolve(s: Sentence, ctx: Context) -> Draft[TrainAction]:
     _refuse_setup(s, ctx)  # a setup's key: its own command, before any question
     start = _from(s)
@@ -484,9 +510,14 @@ def resolve(s: Sentence, ctx: Context) -> Draft[TrainAction]:
         return Draft(None, [shared.pick_model_question(ctx)])
     model, said, ask = shared.resolve_model(s.subject, ctx, verb="train")
     if ask is not None:
+        # the data before the model: a file that is not there is refused, not asked about
+        raw = s.value("data")
+        found = data_words.resolve(raw, ctx.cwd) if isinstance(raw, str) else None
+        if isinstance(found, data_words.DataMiss) and not (found.near and ctx.interactive):
+            raise _no_data(found, s.subject, ctx)
         return Draft(None, [ask])
     require_model(model, ctx)
-    family = new_family(model, ctx, told=bool(s.flags.get("--unvalidated")))
+    family = new_family(model, ctx, told=bool(s.flags.get("--unvalidated")), carried_moe=True)
     mac.mac_gate(model, ctx)
     if start is not None and start[0].model and model != start[0].model:
         raise Refusal("E_USAGE", "A different model",
@@ -506,25 +537,7 @@ def resolve(s: Sentence, ctx: Context) -> Draft[TrainAction]:
     if isinstance(found, data_words.DataMiss):
         if found.near and ctx.interactive:  # a person picks the name they meant, or none
             return Draft(None, [data_question(ctx, found.near, missed=str(raw))])
-        # with no person to pick, a missing file is an error, and no command it offers trains
-        # on another file: its fix reads a file (the near miss it names, or one of those here),
-        # which trains nothing. A person's asks which file, as `train` with no data does.
-        near = [n for n in found.near
-                if all(data_scan.PLAIN_NAME.fullmatch(part) for part in Path(n).parts)][:1]
-        if near:
-            fix, note = shlex.join(["poros", "data", near[0]]), "says what that file holds"
-        elif ctx.interactive:
-            fix, note = shlex.join(["poros", "train", model]), "asks which file, from those here"
-        else:
-            fix, note = "poros data", "the data files here, and what each holds"
-        raise Refusal(
-            "E_DATASET_NOT_FOUND",
-            "No such data",
-            found.reason,
-            context=[f"the closest name here is {near[0]}"] if near else [
-                "give a .jsonl, .json or .csv file, a folder of them, or a Hub dataset id"],
-            fix=fix, note=note,
-        )
+        raise _no_data(found, [model], ctx)
     output = _absolute(str(s.value("output")), ctx) if s.value("output") else None
     if output and (unwritable := command.output_refusal(output)) is not None:
         raise unwritable  # before any question, and before the device is asked for
@@ -749,7 +762,8 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
                                  Path(a.output or mac.run_files(a.disk) or runs.root()))
 
     a.plan_kw = dict(rank=a.rank, dropout=float(dropout), store=a.config.get("store", "ram"),
-                     store_path=a.disk or a.config.get("store_path"), steps=a.steps if row else 0)
+                     store_path=a.disk or a.config.get("store_path"), steps=a.steps if row else 0,
+                     loop=choice.name, shape=choice.shape)  # its head and rows a pass
     if ctx.unified and a.config.get("store") == "ram":  # a Mac told to hold every layer
         a.plan_kw["held"] = True
     # the run's settings its plan reads (shared.PLAN_KEYS): yours, else the recipe's
@@ -762,9 +776,9 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
         if a.config.get("path") not in (None, ""):
             return p
         # a path left unset: the one the run takes, where host RAM decides it
-        took = shared.auto_path(p, lambda path: shared.plan_for(
+        took = shared.auto_path(p, lambda path, released=False: shared.plan_for(
             a.model, ctx, seq_len=seq_len, config_json=True,
-            path_settings={**said, "path": path}, **a.plan_kw))
+            path_settings={**said, "path": path}, released=released, **a.plan_kw))
         return p if took is p else took.model_copy(update={"download": p.download})
 
     a.plan = plan(a.seq_len)
@@ -816,7 +830,9 @@ def _ssd_room(a: TrainAction, ctx: Context, p: PlanOutput) -> Optional[float]:
     try:
         q = shared.plan_for(a.model, ctx, seq_len=a.seq_len, rank=a.rank, store="ssd",
                             store_path=a.config.get("store_path") or "ssd", config_json=True,
-                            path_settings={**a.plan_said, "store": "ssd"})
+                            path_settings={**a.plan_said, "store": "ssd"},
+                            loop=(a.plan_kw or {}).get("loop"),
+                            shape=(a.plan_kw or {}).get("shape"))
     except Exception:  # advice only: never the reason a card fails
         return None
     return q.peak_host_ram.value if q.host_fits is not False else None
@@ -874,7 +890,9 @@ def matched(a: TrainAction, ctx: Context) -> dict[str, tuple[str, str]]:
     near = shared.plan_for(a.model, ctx, seq_len=to.get("seq_len", a.seq_len),
                            rank=to.get("lora_rank", a.rank), download=True,
                            dropout=None if dropout is None else float(dropout),
-                           path_settings=a.plan_said or a.config)
+                           path_settings=a.plan_said or a.config,
+                           loop=(a.plan_kw or {}).get("loop"),
+                           shape=(a.plan_kw or {}).get("shape"))
     if shared.fit_note(near) != "fits":
         return {}
     why = "matched to settings the check knows"

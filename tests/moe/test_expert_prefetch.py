@@ -70,6 +70,35 @@ def test_sticky_layers_spread_and_leave_room_to_stream():
     assert sticky_layers(3, 6) == [0, 1, 2]  # every layer fits
 
 
+def test_sticky_layers_keep_a_loop_s_layers_first():
+    """A looped decoder (24 layers, 6-17 run three times a forward): the loop layers are kept
+    first, spread among themselves while not all fit, then the room left spreads over the rest.
+    Without ``prefer`` the spread is the one every other model gets."""
+    from poros.sss.tune import sticky_layers
+
+    loop = range(6, 18)
+    assert sticky_layers(24, 6, prefer=loop) == [9, 13, 17]
+    assert sticky_layers(24, 12, prefer=loop) == [7, 8, 9, 11, 12, 13, 15, 16, 17]
+    assert sticky_layers(24, 15, prefer=loop) == list(loop)
+    keep = sticky_layers(24, 18, prefer=loop)
+    assert len(keep) == 15 and set(loop) <= set(keep) and keep == sorted(keep)
+    assert sticky_layers(24, 24, prefer=loop) == list(range(24))
+    assert sticky_layers(24, 3, prefer=loop) == []
+    def before(num_layers, layers_in_cache, streaming=3):  # the rule before ``prefer``
+        if layers_in_cache >= num_layers:
+            return list(range(num_layers))
+        keep = max(0, layers_in_cache - streaming)
+        return [layer for layer in range(num_layers)
+                if (layer + 1) * keep // num_layers > layer * keep // num_layers]
+
+    for layers in (3, 24, 48, 94):  # no preference: the even spread, as before
+        for cache in range(layers + 3):
+            assert sticky_layers(layers, cache) == before(layers, cache)
+            assert sticky_layers(layers, cache, prefer=None) == before(layers, cache)
+            assert sticky_layers(layers, cache, prefer=[]) == before(layers, cache)
+    assert sticky_layers(24, 12) == [2, 5, 7, 10, 13, 15, 18, 21, 23]
+
+
 def test_eviction_keeps_sticky_layers_unless_required():
     _, res = _residency(layers=4, capacity_layers=3)
     res.set_sticky([0])

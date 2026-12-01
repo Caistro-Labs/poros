@@ -13,6 +13,11 @@ from poros.cli.sheets.fit import _billions, recommended
 from poros.cli.ui import sheet as sh
 from poros.cli.verbs import mac
 
+# A model a Mac trains on its user's assertion alone (its
+# row's action is `train <it> --unvalidated`), in the column a certified recipe's name takes (28
+# characters at most). A Mac's everyday words never say "validated" (tests/cli/test_mac.py).
+ON_ASSERTION_WORDS = "requires opt-in flag"
+
 
 def _cell(text: str, width: int, style) -> Tuple[str, object]:
     text = text if len(text) <= width - 2 else text[: width - 3] + "…"  # two spaces after
@@ -66,6 +71,8 @@ def models_listing(ctx: Context) -> sh.Listing:
     from poros.cli.words.models import by_id, catalog, on_mac
 
     entries = mac.trainable(ctx)  # a Mac lists what it trains
+    # and, last, what it trains on its user's assertion alone (--unvalidated: mac.on_assertion)
+    asserted = [e for e in catalog() if mac.on_assertion(e, ctx)] if ctx.unified else []
     image = logos.images()
     on_a_mac = on_mac()
     certified_here = certified_models(ctx)
@@ -84,11 +91,13 @@ def models_listing(ctx: Context) -> sh.Listing:
 
     rec = (recommended(ctx) or (None, ""))[0]
     ordered = sorted(entries, key=lambda e: (e.id not in certified_here, _billions(e.size)))
+    ordered += asserted
     items = []
     for e in ordered:
         here = e.id in ctx.cached
-        actions = [("enter", "train", ["train", e.short])]
-        if not here:
+        flag = ["--unvalidated"] if e in asserted else []
+        actions = [("enter", "train", ["train", e.short, *flag])]
+        if not here and not flag:  # `models get` needs this Mac's row: none without the flag
             actions.append(("ctrl-g", "download", ["models", "get", e.short]))
         tag = ([("recommended", "a")] if e.short == rec else
                [("downloaded", "rl")] if here else
@@ -99,6 +108,7 @@ def models_listing(ctx: Context) -> sh.Listing:
             "" if ctx.unified else "MoE" if e.entry == "moe" else "dense",
             "" if ctx.unified else f"same shapes as {via.short}" if via else e.evidence,
             f"certified here: {', '.join(keys)}" if keys else "",
+            ON_ASSERTION_WORDS if flag else "",
             "downloaded" if here else "",
             "gated: accept its license on the Hub first" if e.gated and not here else "",
         ) if x]
@@ -110,7 +120,8 @@ def models_listing(ctx: Context) -> sh.Listing:
                     _cell(e.short, 29, "hi"),
                     _cell(e.size.upper(), 6, "tx"),
                     _cell("moe" if e.entry == "moe" else "", 5, "dm"),
-                    _cell(f"certified: {', '.join(keys)}" if keys else "", 30, "a"),
+                    _cell(f"certified: {', '.join(keys)}" if keys else
+                          ON_ASSERTION_WORDS if flag else "", 30, "a"),
                 ],
                 tag=tag,
                 text=" ".join([e.short, e.id, e.size, e.entry, e.family]),

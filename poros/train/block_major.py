@@ -104,8 +104,14 @@ def rng_for(trainer: "PorosTrainer", micro_batches: int) -> Optional[UpdateRng]:
     if (train_path(cfg) == "sequential" or trainer.device.type == "mps"
             or trainer._block_major_off):
         return None
-    if getattr(trainer.model, "poros_visits", False):  # its own loop: poros.moe.inkling2.visits
-        return None
+    if getattr(trainer.model, "poros_visits", False):  # its own loop: poros.train.visit_major
+        from poros.core import config as core_config
+
+        if not core_config.VISIT_MAJOR_ENABLED:  # off in this release (poros.core.config)
+            return None
+        from poros.train import visit_major
+
+        return trainer.keyed_rng if visit_major.runs(trainer, micro_batches) else None
     bm = _blocks(trainer)
     if bm is None:
         return None
@@ -130,7 +136,12 @@ def update(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     """One update's micro-batches, block-major. Returns their losses (detached; the caller sums
     them), or None where a draw the walk cannot follow stopped it before anything was applied:
     the generators are back where it started, and the caller runs it sequentially (as every
-    later update, ``rng_for``). The generators then hold what the sequential loop leaves."""
+    later update, ``rng_for``). The generators then hold what the sequential loop leaves. A
+    decoder that runs as visits takes its own visit-major order (poros.train.visit_major)."""
+    if getattr(trainer.model, "poros_visits", False):
+        from poros.train import visit_major
+
+        return visit_major.update(trainer, batches, rng, head_fns)
     try:
         with _moe_scope(trainer, batches) as is_moe, _hf_checkpointing_off(trainer.model):
             losses = _drive(trainer, batches, rng, head_fns, is_moe)
@@ -379,8 +390,14 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
             if head_fns is not None:
                 # the caller's own loss for micro-batch g, already weighted by its share
                 # (poros.Run: out.value * rows / batch rows); summed, not divided by G
-                logits = trainer._logits_from_hidden(final_hidden)
-                loss = head_fns[g](logits)
+                if (getattr(getattr(trainer, "head", None), "chunked_run", False)
+                    and hasattr(head_fns[g], "from_hidden")):
+                    # a chunked head (a chunked loss, or a run head chosen chunked): poros.Run's
+                    # log probabilities from the hidden, never the logits
+                    loss = head_fns[g].from_hidden(final_hidden, normed=False)
+                else:
+                    logits = trainer._logits_from_hidden(final_hidden)
+                    loss = head_fns[g](logits)
                 scaled = loss
             else:  # the sequential loop's loss, chosen in one place (poros.train.head)
                 loss = trainer.head.loss(final_hidden, labels[g], normed=False)
@@ -397,6 +414,9 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     trainer.head.weight_device = None
 
     # ---- Backward: blocks reversed, each once, micro-batches 0..G-1 ----
+    # from here an adapter's gradient can be written (poros.Run reads it: a failure before this
+    # left none of this update's)
+    trainer._adapter_grads_began = True
     pending: List[Dict[int, torch.Tensor]] = [dict() for _ in range(G)]
     for block_id in reversed(range(num_blocks)):
         trainable_params = _collect_block_trainable_params(trainer, block_id)

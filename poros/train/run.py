@@ -27,14 +27,20 @@ from __future__ import annotations
 import json
 import math
 import time
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import torch
 
 from poros.core import checkpoints
 from poros.core.config import PorosConfig, config_fields
-from poros.core.errors import PorosCancelledError, PorosConfigError, PorosOOMError
+from poros.core.errors import (
+    PorosCancelledError,
+    PorosConfigError,
+    PorosOOMError,
+    PorosStepCheckError,
+)
 from poros.core.events import PorosEvent
 from poros.train.batch import Batch, Output
 from poros.train.evals import (
@@ -46,9 +52,16 @@ from poros.train.evals import (
     settle_start,
 )
 from poros.train.evals import kept_rng as _kept_rng
+from poros.train.loop import abandon_visit_witness
 from poros.train.trainer import PorosTrainer
 
 LossArg = Union[str, Callable[..., Any]]
+
+#: The refusal of an update one of whose forward_backward calls stopped after its backward
+#: began (an interrupt or an error the caller caught): the update is dropped, not applied.
+UPDATE_BROKEN = ("A forward_backward() call in this update ended early after gradients started "
+                 "accumulating, so optim_step() discarded the update instead of applying it.")
+UPDATE_BROKEN_FIX = "Repeat all forward_backward() calls for this update, then call optim_step()."
 
 
 def token_logprobs(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
@@ -65,6 +78,162 @@ def token_logprobs(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
     return torch.stack(rows) * mask
 
 
+def chunked_head(engine: Any) -> bool:
+    """Whether ``poros.Run`` takes its log probabilities through the chunked head
+    (``hidden_logprobs``), never the [tokens, vocab] logits: where the run's loss runs in chunks
+    (``DeviceHead.softcap_loss``) or its run head was chosen chunked (``DeviceHead.run_head``,
+    poros.core.compute.head_choice); ``DeviceHead.chunked_run``."""
+    return bool(getattr(getattr(engine, "head", None), "chunked_run", False))
+
+
+def _cap(engine: Any) -> Optional[float]:
+    """The soft cap the chunked head applies: the chunked loss's, else the model's own final
+    logit soft cap where it has one (the full logits apply it), else None."""
+    cap = getattr(engine.head, "softcap_loss", None)
+    if cap is None:
+        own = getattr(engine, "_final_logit_softcapping", None)
+        cap = own() if callable(own) else None
+    return None if cap is None else float(cap)
+
+
+def _head_inputs(engine: Any, rows: torch.Tensor, *,
+                 normed: bool) -> Tuple[torch.Tensor, torch.Tensor, bool]:
+    """The chunked head's inputs for ``rows`` and whether its GEMM is the dense one: a MoE
+    model's own (its dtype); a dense chunked loss's (the fused head's, ``dense_head_inputs``);
+    else the full logits' own fp32 head (``plain_head_inputs``)."""
+    if _moe(engine):
+        return (*engine.head.moe_head_inputs(rows, normed=normed), False)
+    if engine.head.softcap_loss is not None:
+        return (*engine.head.dense_head_inputs(rows), True)
+    return (*engine.head.plain_head_inputs(rows, normed=normed), True)
+
+
+def _moe(engine: Any) -> bool:
+    """A ``poros.moe`` model (its own head inputs, in its dtype), told as ``DeviceHead.loss``
+    tells it: by its expert store, never by ``block_manager``, which block-major MoE sets for the
+    length of an update."""
+    return getattr(getattr(engine, "model", None), "_poros_moe_store", None) is not None
+
+
+def hidden_logprobs(engine: Any, hidden: torch.Tensor, batch: Batch, *,
+                    normed: bool) -> torch.Tensor:
+    """``token_logprobs`` from the decoder's output ``hidden`` (``normed``: the final norm's
+    output already) through the chunked head (``poros.core.fused.head.head_token_logprobs``):
+    [B, T] log p(target_token), 0 on padding."""
+    from poros.core.fused.head import head_token_logprobs
+
+    t = batch.tensors(hidden.device)
+    hidden, weight, dense = _head_inputs(engine, hidden, normed=normed)
+    lp = head_token_logprobs(hidden, weight, t["target"], _cap(engine), dense)
+    return lp * t["mask"]
+
+
+def _hidden(engine: Any, feed: Dict[str, torch.Tensor], *,
+            train: bool) -> Tuple[torch.Tensor, bool]:
+    """The decoder's output for ``feed`` and whether the final norm is in it: a streamed MoE
+    model's decoder (the norm's output, as transformers' decoders give it), else the last block's
+    output (the blockwise forward, ``hidden_only``)."""
+    batch = {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]}
+    if _moe(engine) or engine.block_manager is None:
+        # This takes the MoE wrapper's forward to be its decoder, then the final norm (in
+        # last_hidden_state) and the head: true of the looped decoder (poros.moe.inkling2,
+        # Inkling2LoopForCausalLM.forward) and of transformers' causal-LM wrappers. A head is
+        # chunked only where softcap_loss_refusal passed, which asks for a callable get_decoder
+        # and no router loss beside the head's (DeviceHead.loss and the classic loop take the
+        # same decoder output).
+        return engine.model.get_decoder()(**batch).last_hidden_state, True
+    forward = engine._forward_train_logits if train else engine._forward_eval_logits
+    return forward(batch, hidden_only=True)[0], False
+
+
+def _first_pass(engine: Any, slices: List[Any]) -> None:
+    """Tell the run's compute how many rows its first pass holds (a pair's two included),
+    before that pass's forward: its choices then rest on the real rows
+    (``RunCompute.first_pass``)."""
+    compute = getattr(engine, "compute", None)
+    if compute is not None and slices and hasattr(compute, "first_pass"):
+        compute.first_pass(len(slices[0][0]))
+
+
+def scored_logprobs(engine: Any, sub: Batch, *, look: bool = True) -> Tuple[Any, torch.Tensor]:
+    """A slice's no-grad scoring pass, as ``Run.forward`` and ``poros eval`` take it: its logits
+    (``ends`` reads them; None where none are kept) and ``token_logprobs``, in this order: a
+    Mac's long rows (no whole logits, where nothing reads them: ``look`` false), then the
+    chunked head where the run's loss runs in chunks (``chunked_head``: only the rows asked of
+    the logits, ``_RowLogits``), else the whole logits as before."""
+    feed = sub.tensors(engine.device)
+    if getattr(engine, "_metal", False) and not look:  # long rows on a Mac: no whole logits
+        from poros.metal.chunked import run_eval_logprobs
+
+        lp = run_eval_logprobs(engine, feed, sub)
+        if lp is not None:
+            return None, lp
+    if chunked_head(engine):
+        hidden, normed = _hidden(engine, feed, train=False)
+        return _RowLogits(engine, hidden, normed), hidden_logprobs(engine, hidden, sub,
+                                                                   normed=normed)
+    logits, _ = engine._forward_eval_logits(
+        {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]})
+    return logits, token_logprobs(logits, sub)
+
+
+# What a look at a chunked head's pass may ask of its logits (``_scored_pass``'s ``look``, poros
+# eval's turn ends): an internal error, not user copy.
+ROW_LOGITS_ONLY = ("a chunked head's scoring pass keeps no [tokens, vocab] logits: its look "
+                   "callback may read logits[row, positions] only")
+
+
+class _RowLogits:
+    """The few logits ``poros.ends.read`` asks of a chunked head's pass (``logits[j, positions]``),
+    computed for those rows alone, capped as the head caps them."""
+
+    def __init__(self, engine: Any, hidden: torch.Tensor, normed: bool) -> None:
+        self._engine, self._hidden, self._normed = engine, hidden, normed
+
+    def __getitem__(self, key: Any) -> torch.Tensor:
+        from poros.core.fused.head import HeadTokenLogprobs
+
+        if not (isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], int)):
+            raise TypeError(ROW_LOGITS_ONLY)
+        j, positions = key
+        engine = self._engine
+        rows = self._hidden[j, positions]
+        rows, weight, dense = _head_inputs(engine, rows, normed=self._normed)
+        # the chunked head's own GEMM (a compact head multiplies as its bf16 halves): no second,
+        # widened copy of the table, and the arithmetic of the scored log probabilities
+        logits = HeadTokenLogprobs._logits(rows, weight, dense)
+        return HeadTokenLogprobs._capped(logits, _cap(engine))[0]
+
+
+class _Head:
+    """One microstep's head for the block-major drivers: the caller's loss on ``token_logprobs``
+    of the logits (``__call__``), or, for a chunked head, of the decoder's output
+    (``from_hidden``), weighted by the slice's share."""
+
+    def __init__(self, engine: Any, sub: Batch, rows: List[int], share: float, fn: Any,
+                 loss_args: Dict[str, Any], parts: List[Any]) -> None:
+        self.engine, self.sub, self.rows, self.share = engine, sub, rows, share
+        self.fn, self.loss_args, self.parts = fn, loss_args, parts
+
+    def __call__(self, logits: torch.Tensor) -> torch.Tensor:
+        return self._finish(token_logprobs(logits, self.sub))
+
+    def from_hidden(self, hidden: torch.Tensor, *, normed: bool) -> torch.Tensor:
+        return self._finish(hidden_logprobs(self.engine, hidden, self.sub, normed=normed))
+
+    def _finish(self, lp: torch.Tensor) -> torch.Tensor:
+        out = self.fn(lp, self.sub, **self.loss_args)
+        self.parts.append((self.share, self.rows, float(out.value.detach()), out.metrics,
+                           lp.detach()))
+        return out.value * self.share
+
+
+
+#: What Run.open gives the one engine it builds to decide a looped decoder's attention from
+#: (poros.train.trainer.AttentionStart: the checkpoint it opens, a known start), for the length
+#: of that construction only (Run._loaded reads it); never kept on a config.
+_OPEN_START: ContextVar = ContextVar("poros_run_open_attention_start", default=None)
+
 class Run:
     """A run you drive: ``forward_backward``, ``optim_step``, ``save``, ``steps``."""
 
@@ -76,6 +245,10 @@ class Run:
         self._micro = 0  # micro-batches run since the last optim_step (keyed MoE states)
         self._total: Optional[int] = None
         self._pending: List[Output] = []
+        # a forward_backward stopped after its gradients began to add up, with no result for
+        # them: the update in progress cannot be applied (optim_step drops it)
+        self._broken = False
+        self._backward_began = False
         self._trained = 0.0  # positions the losses scored since the last optim_step
         self._step_started: Optional[float] = None
         self._counters_reset = False
@@ -139,8 +312,12 @@ class Run:
                 config.lora_alpha = 2 * rank
         else:
             start = start_from(config, adopt=())
+        from poros.core.compute import linear_attention_forced
         from poros.preflight.disk import require_output_dir
 
+        # a new run: linear_attention and POROS_LINEAR_ATTENTION set to different modes are
+        # refused before the download (Run.open, a continuation, runs its checkpoint's mode)
+        linear_attention_forced(config)
         require_output_dir(config.output_dir)  # a new run writes its folder: before the download
         _refuse_another_runs_folder(config.output_dir)
         if start.clash:  # init_adapter: its base and shape, before the download
@@ -156,9 +333,12 @@ class Run:
 
     @classmethod
     def _loaded(cls, model: str, config: PorosConfig, tokenizer: Any, check_fit: bool = True,
-                check_host_ram: bool = True) -> "Run":
+                check_host_ram: bool = True, attention: Any = None) -> "Run":
+        config.tell_head("run")  # its head as head_choice decides it (poros.plan.make.run_head)
+        attention = attention or _OPEN_START.get()  # Run.open's, for this construction only
+        given = {"attention": attention} if attention is not None else {}
         engine = PorosTrainer.from_pretrained(model, config=config, check_fit=check_fit,
-                                              check_host_ram=check_host_ram)
+                                              check_host_ram=check_host_ram, **given)
         return cls(engine, tokenizer if tokenizer is not None else _load_tokenizer(config))
 
     @classmethod
@@ -179,7 +359,8 @@ class Run:
         written: with none there, ``store: ssd`` builds at the default place
         (``~/.poros/sss``) and says so, unless ``store_path=`` names another."""
         ckpt = _checkpoint_in(Path(path))
-        saved = config_fields(json.loads((ckpt / "poros_config.json").read_text()))
+        raw = json.loads((ckpt / "poros_config.json").read_text())
+        saved = config_fields(raw)
         for name in _NOT_THE_FOLDERS:
             saved.pop(name, None)
         saved.update(settings)
@@ -189,9 +370,26 @@ class Run:
         saved, build_path = recorded_store(saved, given=settings)
         config = PorosConfig(**saved)
         config._store_build_path = build_path
+        from poros.preflight.resume import resumed_compute
+
+        resumed_compute(config, raw)  # the head and loss it ran: what the plan before the load sizes
         if "output_dir" not in settings:
             config.output_dir = str(_run_folder(ckpt))  # keep writing into the run's folder
-        run = cls._loaded(config.model_name_or_path, config, tokenizer)  # no new run: no clash
+        from poros.metal.longrow import adopt_checkpoint_here
+
+        adopt_checkpoint_here(config, str(ckpt))  # a Mac: its check sizes the checkpoint's paths
+        from poros.train.trainer import AttentionStart
+
+        # its checkpoint's attention, before the check chooses arms, given to this one engine.
+        # Where an on-card check runs, the Inkling attention's fused default is taken only for a
+        # start known before the setup: poros train and Run.open (its checkpoint is seen), never
+        # Run.create or a bare PorosTrainer, whose later load() may bring an outside checkpoint.
+        # (scoped to this one _loaded call, never kept on the config)
+        held = _OPEN_START.set(AttentionStart(checkpoint=str(ckpt), start_known=True))
+        try:
+            run = cls._loaded(config.model_name_or_path, config, tokenizer)  # no new run: no clash
+        finally:
+            _OPEN_START.reset(held)
         run._declare_data()  # what the loop said it trains on, before the load compares it
         run.load(ckpt)
         return run
@@ -256,9 +454,12 @@ class Run:
         if self._step_started is None:
             self._step_started = time.perf_counter()
         parts = []
+        self._backward_began = False
+        engine._adapter_grads_began = False  # the block-major driver sets it (block_major.py)
         engine.begin_passes(self._next, self._micro)
         try:
             slices = self._slices(batch)
+            _first_pass(engine, slices)  # the run's choices from its real rows, before a forward
             self._micro += len(slices)
             if self._block_major(slices, batch, fn, loss_args, parts):
                 slices = []  # every microstep ran through the block-major driver
@@ -266,31 +467,64 @@ class Run:
                 engine.before_pass(g)
                 feed = sub.tensors(engine.device)
                 engine.sss_pass_begins(feed)
-                logits, _ = engine._forward_train_logits(
-                    {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]}
-                )
-                lp = token_logprobs(logits, sub)
-                del logits
+                lp = None
+                if engine._metal:  # long rows on a Mac: log p(target) a chunk of logits at a time
+                    from poros.metal.chunked import run_logprobs
+
+                    lp = run_logprobs(engine, feed, sub)
+                if lp is None and chunked_head(engine):  # the head a chunk of rows at a time
+                    hidden, normed = _hidden(engine, feed, train=True)
+                    lp = hidden_logprobs(engine, hidden, sub, normed=normed)
+                    del hidden
+                if lp is None:
+                    logits, _ = engine._forward_train_logits(
+                        {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]}
+                    )
+                    lp = token_logprobs(logits, sub)
+                    del logits
                 out = fn(lp, sub, **loss_args)
                 share = len(rows) / len(batch)
+                self._backward_began = True
                 (out.value * share).backward()
                 engine.sss_pass_ends()  # an SSD store's schedule, as the classic loop's pass
                 parts.append((share, rows, float(out.value.detach()), out.metrics, lp.detach()))
             if slices:
                 engine.end_passes()
+            # the call's result, kept with its counts: until it is in _pending, a stop here
+            # leaves this call's gradients with no result, as one in its passes does
+            result = _join(parts, batch)
+            engine.history.tokens += batch.tokens
+            self._trained += batch.trained
+            self._pending.append(result)
         except torch.cuda.OutOfMemoryError as exc:
+            engine.release_visit_outputs()
+            abandon_visit_witness(engine)
+            self._discard()  # before a Mac's error is said: the update is gone either way
             engine._raise_if_mps_oom(exc)
-            self._discard()
-            raise PorosOOMError(
-                block_size=engine.config.block_size, seq_len=batch.length
-            ) from exc
-        except RuntimeError as exc:  # mps: the allocator's OOM is a plain RuntimeError
-            engine._raise_if_mps_oom(exc)
+            from poros.train.compute import out_of_memory
+
+            raise out_of_memory(engine, block_size=engine.config.block_size,
+                                seq_len=batch.length) from exc
+        except BaseException as exc:
+            # the update is not discarded here (the caller may go on): the witness lets go of
+            # what it kept, and keeps this update's flags and counts, so a flag from an earlier
+            # micro-batch, or the visits this one never compared, still stop optim_step; and one
+            # stopped after its backward began left gradients with no result: optim_step drops
+            # the update rather than apply them
+            if self._backward_began or getattr(engine, "_adapter_grads_began", False):
+                self._broken = True
+            engine.release_visit_outputs()
+            if _kernel_failed(exc):  # the run cannot go on: nor can this update
+                self._discard()
+                raise
+            if isinstance(exc, RuntimeError):  # mps: the allocator's OOM is a plain RuntimeError
+                try:
+                    engine._raise_if_mps_oom(exc)
+                except PorosOOMError:  # dropped at once, as CUDA's out-of-memory error is
+                    abandon_visit_witness(engine)
+                    self._discard()
+                    raise
             raise
-        engine.history.tokens += batch.tokens
-        self._trained += batch.trained
-        result = _join(parts, batch)
-        self._pending.append(result)
         return result
 
     def forward(
@@ -300,30 +534,45 @@ class Run:
         reference logprobs, scoring."""
         from poros import losses
 
-        return self._scored_pass(batch, losses.get(loss), loss_args)
+        try:
+            return self._scored_pass(batch, losses.get(loss), loss_args)
+        except torch.cuda.OutOfMemoryError as exc:
+            from poros.train.compute import looped_fused, out_of_memory
+
+            # a looped decoder's run on the fused expert kernels: the error names the reference
+            # compute among its fixes, as a training pass's does; any other run's error goes on
+            # as it was
+            if not looped_fused(self._engine):
+                raise
+            raise out_of_memory(self._engine, block_size=self._engine.config.block_size,
+                                seq_len=batch.length) from exc
 
     @torch.no_grad()
     def _scored_pass(self, batch: Batch, fn: Callable[..., Any], loss_args: Dict[str, Any],
                      look: Optional[Callable[..., None]] = None) -> Output:
         """``forward``'s pass. ``look(logits, logprobs, slice)`` reads each slice's logits before
-        they go: a turn's end, from the pass that scores the loss."""
+        they go: a turn's end, from the pass that scores the loss. Where the head is chunked
+        (``chunked_head``) ``logits`` answers ``logits[row, positions]`` alone (``_RowLogits``,
+        the rows asked); anything else raises ``TypeError``."""
         engine = self._engine
         model = engine.model
         was_training = model.training
         model.eval()
         parts = []
         try:
-            for sub, rows in self._slices(batch):
-                feed = sub.tensors(engine.device)
-                logits, _ = engine._forward_eval_logits(
-                    {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]}
-                )
-                lp = token_logprobs(logits, sub)
-                if look is not None:
+            slices = self._slices(batch)
+            _first_pass(engine, slices)
+            for sub, rows in slices:
+                logits, lp = scored_logprobs(engine, sub, look=look is not None)
+                if look is not None and logits is not None:
                     look(logits, lp, sub)
                 del logits
                 out = fn(lp, sub, **loss_args)
                 parts.append((len(rows) / len(batch), rows, float(out.value), out.metrics, lp))
+        except BaseException as exc:
+            if _kernel_failed(exc):  # the run cannot go on: nor can the update pending
+                self._discard()
+            raise
         finally:
             if was_training:
                 model.train()
@@ -343,15 +592,10 @@ class Run:
                           "labels": t["input_ids"]})
             share = len(rows) / len(batch)
 
-            def head(logits, sub=sub, rows=rows, share=share):
-                lp = token_logprobs(logits, sub)
-                out = fn(lp, sub, **loss_args)
-                parts.append((share, rows, float(out.value.detach()), out.metrics, lp.detach()))
-                return out.value * share
-
-            heads.append(head)
+            heads.append(_Head(engine, sub, rows, share, fn, loss_args, parts))
         if engine.block_major_run_step(feeds, heads):
             return True
+        self._backward_began = False  # it stopped before applying anything
         parts.clear()  # the slices run sequentially (a stopped update's heads may have run)
         return False
 
@@ -373,6 +617,9 @@ class Run:
         does. Returns the step's numbers (also written as its step event).
         """
         engine = self._engine
+        if self._broken:  # a forward_backward stopped part way: its gradients are not applied
+            self._discard()
+            raise PorosStepCheckError(UPDATE_BROKEN, remediation=UPDATE_BROKEN_FIX)
         if not self._pending:
             raise RuntimeError("optim_step() with no forward_backward() since the last step")
         engine.global_step = self._next
@@ -380,10 +627,17 @@ class Run:
             for group in engine.optimizer.param_groups:
                 group["lr"] = lr
         mean_loss = sum(o.loss for o in self._pending) / len(self._pending)
-        if engine._witness is not None:
-            engine._witness.check(engine.global_step, mean_loss)
-        engine._stop_if_nonfinite(loss=mean_loss)
-        engine._adapter_optimizer_step()
+        try:
+            if engine._witness is not None:  # a run of a family Poros has not validated
+                engine._witness.check(engine.global_step, mean_loss)
+            engine._stop_if_nonfinite(loss=mean_loss)
+            # its own stops: a non-finite gradient norm, a trainer built without the check
+            engine._adapter_optimizer_step()
+        except PorosStepCheckError:
+            # a stop is final for this update: its gradients and results go, whatever the
+            # caller does next, so a retried optim_step never steps on what is left
+            self._discard()
+            raise
         engine._release_retained_forward_blocks()
 
         loss = sum(o.loss for o in self._pending) / len(self._pending)
@@ -584,7 +838,18 @@ class Run:
             return torch.load(path, weights_only=True)
         ref = torch.zeros(data.rows, 2)
         for b in data.ordered():
-            seq = sequence_logprobs(self.forward(b).logprobs, b).cpu()
+            try:
+                seq = sequence_logprobs(self.forward(b).logprobs, b).cpu()
+            except torch.cuda.OutOfMemoryError as exc:
+                from poros.train.compute import looped_fused, out_of_memory
+
+                # a looped decoder's run on the fused expert kernels: the error names the
+                # reference compute among its fixes, as a training pass's does; any other run's
+                # error goes on as it was
+                if not looped_fused(self._engine):
+                    raise
+                raise out_of_memory(self._engine, block_size=self._engine.config.block_size,
+                                    seq_len=b.length) from exc
             half = len(b) // 2
             ids = torch.tensor(b.ids[:half])
             ref[ids, 0], ref[ids, 1] = seq[:half], seq[half:]
@@ -614,15 +879,35 @@ class Run:
             engine.history.evals = before
             self._counters_reset = True
 
+    def discard(self) -> None:
+        """Drop the update in progress: the gradients of every ``forward_backward`` since the
+        last ``optim_step``, their results, and what the run's checks hold for them. The next
+        ``forward_backward`` starts a new update. After a caught error, this is how to go on
+        without the gradients of the micro-batches before it."""
+        self._discard()
+
     def _discard(self) -> None:
         engine = self._engine
+        engine.release_visit_outputs()  # a looped decoder's kept expert outputs
+        abandon_visit_witness(engine)  # its kept outputs, flags and counts for this update
+        # the shapes of this update's passes, which size the expert cache when an update ends:
+        # a dropped pass was never measured
+        engine._sss_pass_shapes = []
         engine.optimizer.zero_grad(set_to_none=True)
         engine._release_retained_forward_blocks()
         self._pending, self._trained, self._micro = [], 0.0, 0
+        self._broken = False
         if engine.keyed_rng is not None:
             engine.keyed_rng.end(check=False)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _kernel_failed(exc: BaseException) -> bool:
+    """Whether a compute kernel marked ``exc`` as its own failure after its card check passed
+    (``poros_kernel_failed``): nothing switches to another path in the middle of a run, so the
+    update in progress is dropped before the error goes on."""
+    return bool(getattr(exc, "poros_kernel_failed", False))
 
 
 def _join(parts: List[Any], batch: Batch) -> Output:

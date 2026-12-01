@@ -24,6 +24,9 @@ standard loader only for a checkpoint it cannot stream (``StreamedLoadUnsupporte
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import dataclasses
 import json
 import logging
 import os
@@ -57,9 +60,72 @@ class _NoSafetensors(StreamedLoadUnsupported, FileNotFoundError):
 
 def _resolve_checkpoint_dir(model_name_or_path: str,
                             revision: Optional[str] = None) -> str:
-    """Return a local directory containing the model's safetensors shards."""
+    """Return a local directory containing the model's safetensors shards. Inside a load attempt
+    of this model (load_attempt) it is that attempt's one snapshot: fetched once, the first time
+    it is asked (poros train's decision at the load, or this load), and never again in it."""
     if os.path.isdir(model_name_or_path):
         return model_name_or_path
+    attempt = _ATTEMPT.get()
+    if attempt is None or attempt.model != model_name_or_path:
+        return _fetched(model_name_or_path, revision)  # no attempt of this model: its own fetch
+    if attempt.snapshot is None:
+        attempt.snapshot = _fetched(model_name_or_path, revision)
+    return attempt.snapshot
+
+
+@dataclasses.dataclass
+class LoadAttempt:
+    """One load attempt of one model: the one snapshot it fetched (one resolved commit), and
+    the snapshot its streamed load read once that load finished. Held by the attempt alone (a
+    context variable, load_attempt): no other attempt can find, replace or drop it."""
+
+    model: str
+    snapshot: Optional[str] = None  # fetched for this attempt, once
+    loaded: Optional[str] = None  # what its successful streamed load read
+
+    @property
+    def sha(self) -> Optional[str]:
+        """The commit of a Hub snapshot (its folder's name), None for a local folder."""
+        name = os.path.basename(self.snapshot or "")
+        return name if re.fullmatch(r"[0-9a-f]{40}", name) else None
+
+
+_ATTEMPT: contextvars.ContextVar = contextvars.ContextVar("poros_load_attempt", default=None)
+
+
+@contextlib.contextmanager
+def load_attempt(model_name_or_path: str):
+    """The load attempt of ``model_name_or_path`` in progress here, made for this block where
+    none of this model is (a load inside poros train's attempt joins that one). It ends with
+    the block, and everything it held with it."""
+    current = _ATTEMPT.get()
+    if current is not None and current.model == model_name_or_path:
+        yield current
+        return
+    attempt = LoadAttempt(model_name_or_path)
+    token = _ATTEMPT.set(attempt)
+    try:
+        yield attempt
+    finally:
+        _ATTEMPT.reset(token)
+
+
+def held(model_name_or_path: str, revision: Optional[str] = None) -> Optional[str]:
+    """The snapshot the load attempt of this model in progress fetched, or None."""
+    attempt = _ATTEMPT.get()
+    if attempt is None or attempt.model != model_name_or_path:
+        return None
+    return attempt.snapshot
+
+
+def prefetch(model_name_or_path: str, revision: Optional[str] = None) -> str:
+    """The load attempt's fetch of its model's files (_resolve_checkpoint_dir), made at the
+    start of its load: its load takes that snapshot, with no second request."""
+    return _resolve_checkpoint_dir(model_name_or_path, revision)
+
+
+def _fetched(model_name_or_path: str, revision: Optional[str]) -> str:
+    """The snapshot of a Hub id's files the load reads (HUB_FILES), fetched."""
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import (
         are_progress_bars_disabled,
@@ -428,4 +494,7 @@ def load_nf4_block_streamed(
         "single-tensor GPU window, %d loaded directly to CPU",
         quantized, direct,
     )
+    attempt = _ATTEMPT.get()
+    if attempt is not None and attempt.model == model_name_or_path:
+        attempt.loaded = checkpoint_dir  # the snapshot this load, which succeeded, read
     return model

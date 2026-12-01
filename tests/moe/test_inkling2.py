@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 torch = pytest.importorskip("torch")
-from tests.moe import require_tested_transformers  # noqa: E402
+from tests.moe import hidden_card, require_tested_transformers  # noqa: E402
 
 require_tested_transformers()
 
@@ -44,6 +44,34 @@ from tests.moe import inkling2_tiny as tiny  # noqa: E402
 HERE = Path(__file__).parent
 RELEASED = json.loads((HERE.parent / "metal" / "real_configs" / "inkling_2_mini.json").read_text())
 
+
+@pytest.fixture(autouse=True)
+def _on_the_cpu():
+    """Every test here runs on the CPU, a card present or not (``tests.moe.hidden_card``)."""
+    card = hidden_card()
+    yield
+    card.undo()
+
+
+
+def test_a_card_on_the_machine_leaves_these_tests_on_the_cpu(monkeypatch):
+    """As on a host with a GPU: the streamed model's resident set would go to the card
+    (poros.patch.hf._resident_compute_device), its inputs staying on the CPU; with the card
+    hidden, as every test here runs, it stays on the CPU and trains."""
+    from poros.patch.hf import _resident_compute_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)  # a card, under the fixture
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    model = tiny.model(torch.float32, **tiny.SHAPES["one_block"])
+    assert _resident_compute_device(model) == torch.device("cuda", 0)
+    card = hidden_card()
+    try:
+        assert _resident_compute_device(model) is None
+        streamed = _prepared(torch.float32, True)
+        assert {p.device.type for p in streamed.parameters() if p.numel()} == {"cpu"}
+        _train(streamed, steps=1)
+    finally:
+        card.undo()
 
 # -- config and schedule -----------------------------------------------------------------------
 
@@ -325,6 +353,415 @@ def test_a_looped_adapter_is_keyed_once_an_update(monkeypatch, cpu_bf16_backward
         assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
 
 
+# -- what a visit's backward recomputes ------------------------------------------------------
+
+
+def _counting_decodes(monkeypatch):
+    """Count the expert tensors decoded, one per expert and tensor name."""
+    from poros.moe import store
+
+    count = {"n": 0}
+    real = store.decode_experts
+
+    def counting(block, keys, name):
+        count["n"] += len(keys)
+        return real(block, keys, name)
+
+    monkeypatch.setattr(store, "decode_experts", counting)
+    return count
+
+
+def _counting_computes(monkeypatch):
+    """Count the expert computes (one a layer call), with grad or without."""
+    from poros.moe import modules
+
+    count = {True: 0, False: 0}
+    real = modules._experts_compute
+
+    def counting(hidden, index, weights, block):
+        count[torch.is_grad_enabled()] += 1
+        return real(hidden, index, weights, block)
+
+    monkeypatch.setattr(modules, "_experts_compute", counting)
+    return count
+
+
+def _managed(m):
+    from poros.moe.modules import ManagedMoeBlock
+
+    return [b for b in m.modules() if isinstance(b, ManagedMoeBlock)]
+
+
+def _without_reuse(m):
+    for block in _managed(m):
+        block.reuse_remat_output = False
+    return m
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_visit_s_backward_decodes_its_experts_once(monkeypatch, streamed):
+    """With the expert-output reuse off, the recompute computes the experts, and it and the
+    expert compute's rematerialization share one decode: the backward decodes what the forward
+    did, once (twice without the shared decode), and the cache holds nothing after it. (With
+    the reuse on the recompute decodes nothing: that once is the reuse's, tested below.)"""
+    from poros.moe.store import EXPERT_DQ_CACHE
+
+    count = _counting_decodes(monkeypatch)
+    m = _without_reuse(_prepared(torch.float32, streamed, shape="two_blocks_8"))
+    m.train()
+    loss = m(input_ids=tiny.ids(), labels=tiny.ids()).loss
+    forward = count["n"]
+    loss.backward()
+    assert forward > 0 and count["n"] - forward == forward
+    assert not EXPERT_DQ_CACHE.enabled and not EXPERT_DQ_CACHE._store
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_the_shared_decode_is_gone_before_the_attention_s_backward(reuse):
+    """The rematerialization is the decoded experts' last use in a visit's backward: by the time
+    the gradient reaches the layer's attention, the cache holds none of them, with the reuse on
+    (nothing shared) or off."""
+    from poros.moe.store import EXPERT_DQ_CACHE
+
+    m = _prepared(torch.float32, True, shape="two_blocks_8")
+    m = _with_reuse(m) if reuse else _without_reuse(m)
+    held: list = []
+
+    def watch(module, args, out):
+        first = out[0] if isinstance(out, tuple) else out
+        if torch.is_grad_enabled() and first.requires_grad:
+            first.register_hook(lambda grad: held.append(len(EXPERT_DQ_CACHE._store)))
+
+    for layer in m.model.layers:
+        layer.self_attn.register_forward_hook(watch)
+    m.train()
+    m(input_ids=tiny.ids(), labels=tiny.ids()).loss.backward()
+    assert len(held) == m.config.visits_per_forward and set(held) == {0}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sharing_the_backward_s_decode_changes_no_bit(monkeypatch, dtype, cpu_bf16_backward):
+    """Trained with each visit's backward decoding its experts twice (no shared decode), a run
+    ends on the same adapters and optimizer state, bit for bit (the recompute's experts computed,
+    so the shared decode is what serves the rematerialization)."""
+    import contextlib
+
+    def run():
+        m = _without_reuse(_prepared(dtype, True, dropout=0.1, shape="two_blocks_9"))
+        return _train(m, keyed=True)
+
+    shared = run()
+    monkeypatch.setattr(VisitRunner, "backward_scope",
+                        lambda self, key: contextlib.nullcontext())
+    count = _counting_decodes(monkeypatch)
+    twice = run()
+    assert count["n"] > 0
+    for got, want in zip(shared, twice, strict=True):
+        assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_visit_s_backward_computes_its_experts_once(monkeypatch, streamed):
+    """Each visit's recompute takes its forward's expert output, found by (layer, pass) though a
+    loop layer's backwards come in reverse pass order, with keyed dropout drawing: the backward
+    computes each visit's experts once (the rematerialization), and keeps nothing after it."""
+    from poros.core.sequential_rng import KeyedRng
+
+    count = _counting_computes(monkeypatch)
+    m = _prepared(torch.float32, streamed, dropout=0.1, shape="two_blocks_8")
+    runner = m.get_decoder().poros_visit_runner
+    assert not any(b.reuse_remat_output for b in _managed(m))  # off until the trainer sizes it
+    runner.set_output_reuse(True)
+    rng = KeyedRng(1234, torch.device("cpu"))
+    rng.install(KeyedRng.layers_of(m))
+    visits = m.config.visits_per_forward
+    m.train()
+    rng.begin(1)
+    rng.start(0)
+    loss = m(input_ids=tiny.ids(), labels=tiny.ids()).loss
+    assert count == {True: 0, False: visits}
+    loss.backward()
+    rng.end()
+    assert count == {True: visits, False: visits}
+    assert sum(b.remat_hits for b in _managed(m)) == visits
+    assert all(not b._remat_by_key and b.remat_key is None for b in _managed(m))
+    m(input_ids=tiny.ids(), labels=tiny.ids())  # a training forward, then the reuse goes off
+    assert _held(m) == visits
+    runner.set_output_reuse(False)
+    assert _held(m) == 0 and not any(b.reuse_remat_output for b in _managed(m))
+
+
+@pytest.mark.parametrize("shape", ["one_block", "two_blocks_9"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_reusing_the_forward_s_experts_changes_no_bit(dtype, shape, cpu_bf16_backward):
+    """With the recompute's expert compute run again instead of reused, a run ends on the same
+    adapters and optimizer state, bit for bit, streamed or resident (keyed dropout 0.1)."""
+    for streamed in (True, False):
+        reused = _with_reuse(_prepared(dtype, streamed, dropout=0.1, shape=shape))
+        got = _train(reused, keyed=True)
+        want = _train(_without_reuse(_prepared(dtype, streamed, dropout=0.1, shape=shape)),
+                      keyed=True)
+        assert sum(b.remat_hits for b in _managed(reused)) == 3 * reused.config.visits_per_forward
+        for a, b in zip(got, want, strict=True):
+            assert all(torch.equal(x, y) for x, y in zip(a, b, strict=True))
+
+
+def _with_reuse(m):
+    """The visits' expert-output reuse on (the trainer turns it on where the run has room)."""
+    for block in _managed(m):
+        if block.remat_keyed:
+            block.reuse_remat_output = True
+    return m
+
+
+def _held(m):
+    return sum(len(b._remat_by_key) for b in _managed(m))
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_forward_without_grad_keeps_no_expert_output(streamed):
+    """An eval forward, or a reference one (poros.Run.forward), is followed by no backward: its
+    visits keep nothing. A training forward keeps one output a visit until its backward."""
+    m = _with_reuse(_prepared(torch.float32, streamed, shape="two_blocks_8"))
+    m.eval()
+    with torch.no_grad():
+        m(input_ids=tiny.ids())
+    assert _held(m) == 0
+    m.train()
+    loss = m(input_ids=tiny.ids(), labels=tiny.ids()).loss
+    assert _held(m) == m.config.visits_per_forward
+    with torch.no_grad():  # a forward begins: what the unfinished one kept goes
+        m(input_ids=tiny.ids())
+    assert _held(m) == 0
+    del loss
+
+
+def test_a_failed_pass_keeps_no_expert_output():
+    """A backward that fails part way (here at its first visit) leaves the visits it did not
+    reach holding their outputs; the trainer's pass drops them as the error goes up."""
+    from types import SimpleNamespace
+
+    from poros.train.trainer import PorosTrainer
+
+    m = _with_reuse(_prepared(torch.float32, True, shape="two_blocks_8"))
+    m.train()
+
+    def forward(batch):
+        loss = m(input_ids=batch["input_ids"], labels=batch["input_ids"]).loss
+        loss.register_hook(lambda grad: (_ for _ in ()).throw(RuntimeError("failed pass")))
+        assert _held(m) == m.config.visits_per_forward
+        return loss
+
+    fake = SimpleNamespace(model=m, keyed_rng=None, before_pass=lambda g: None,
+                           sss_pass_begins=lambda b: None, sss_pass_ends=lambda: None,
+                           _forward_blockwise_adapter_model=forward)
+    fake.release_visit_outputs = lambda: PorosTrainer.release_visit_outputs(fake)
+    with pytest.raises(RuntimeError, match="failed pass"):
+        PorosTrainer._sequential_pass(fake, {"input_ids": tiny.ids()}, 0, 1)
+    assert _held(m) == 0
+
+
+# -- the expert cache on a looped decoder ------------------------------------------------------
+
+RELEASE_SHAPE = dict(
+    num_hidden_layers=24, n_layers_per_attn_res_block=6,
+    loop_layer_index_start=6, loop_layer_index_end=18, loop_num_passes=3,
+    layer_types=(["hybrid_sliding"] * 5 + ["hybrid"]) * 4,
+    n_routed_experts=128, num_experts_per_tok=8, sliding_window_size=16, rel_extent=32,
+)
+
+
+def _cached(cache_layers, sticky, dtype=torch.float32, dropout=0.0, **shape):
+    """A tiny model streamed with an expert cache of ``cache_layers`` layers keeping the layers
+    poros.sss.tune.sticky_layers picks (``sticky``: "loop" prefers the loop's, "spread" spreads
+    them evenly, None keeps none)."""
+    from poros.moe.modules import ManagedMoeBlock
+    from poros.sss import tune
+
+    m = tiny.model(dtype, **shape)
+    one = streaming_config(m.config, lora_dropout=dropout).capacity_bytes
+    prepare_moe(m, MoeConfig(capacity_bytes=one * cache_layers, look_ahead=1,
+                             lora_dropout=dropout))
+    tiny.randomize_lora_b(m)
+    m.get_decoder().poros_visit_runner = None
+    install_visit_streaming(m, 1, dense_managed_filter(MoeArch.from_config(m.config)))
+    residency = next(b.residency for b in m.modules() if isinstance(b, ManagedMoeBlock))
+    layers = residency._store.layout.num_layers
+    if sticky is not None:
+        prefer = tune.repeated_layers(m) if sticky == "loop" else None
+        residency.set_sticky(tune.sticky_layers(layers, cache_layers, prefer=prefer))
+    return m, residency
+
+
+def test_the_loop_layers_are_the_repeated_ones():
+    from poros.sss import tune
+
+    for shape, loop in [({}, [2, 3]), (RELEASE_SHAPE, list(range(6, 18)))]:
+        m = tiny.model(**shape)
+        prepare_moe(m, MoeConfig(streamed=False, look_ahead=0))
+        assert tune.repeated_layers(m) == loop
+    assert tune.repeated_layers(torch.nn.Linear(2, 2)) is None  # a decoder without visits
+
+
+def test_a_cache_that_keeps_the_loop_copies_in_less():
+    """Release-shaped (24 layers, 6-17 looped three times, 128 experts), a cache of 12 layers:
+    expert layers copied in for a second micro-batch, the first having filled the cache. Keeping
+    the loop's layers first copies in 23.31 layers, as plain LRU does; the even spread every other
+    model keeps copies in 54.05; a one-layer cache 91.5 (measured on this tiny model)."""
+    ids = torch.randint(0, tiny.VOCAB, (1, 64), generator=torch.Generator().manual_seed(1))
+    moved = {}
+    for name, cache, sticky in [("one", 1, None), ("lru", 12, None), ("spread", 12, "spread"),
+                                ("loop", 12, "loop")]:
+        m, residency = _cached(cache, sticky, **RELEASE_SHAPE)
+        m.train()
+        m(input_ids=ids, labels=ids).loss.backward()
+        start = residency.bytes_transferred
+        m(input_ids=ids, labels=ids).loss.backward()
+        moved[name] = round((residency.bytes_transferred - start) / residency._layer_nbytes(), 2)
+    assert moved == {"one": 91.5, "lru": 23.31, "spread": 54.05, "loop": 23.31}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_the_trainer_s_sizing_grows_a_looped_run_without_changing_a_bit(
+    monkeypatch, dtype, cpu_bf16_backward
+):
+    """The trainer's sizing (poros.train.compute.RunCompute._size; on update 2, the looped run's
+    expert copies bounded, poros.train.compute.CACHE_WAITS_FOR_STATE), as a looped run on a GPU
+    takes it: the CUDA memory queries stood in, and the kept blocks kept on the CPU
+    this test computes on. With room for the reuse, every attention block and four more layers
+    of experts, the reuse goes on, all eight blocks are kept and the cache grows to five layers
+    keeping two of the loop's (2-5). Trained after it, a run ends bit for bit as the resident
+    one (keyed dropout 0.1)."""
+    import types
+
+    import poros.sss.tune as tune
+    from poros.core.config import PorosConfig
+    from poros.plan.estimate import visit_reuse_bytes
+    from poros.train.compute import RunCompute
+
+    m = _prepared(dtype, True, dropout=0.1, shape="two_blocks_8")
+    runner = m.get_decoder().poros_visit_runner
+    residency = _managed(m)[0].residency
+    m._poros_moe_store = _managed(m)[0].store  # as poros.moe.load leaves a loaded model
+    floor = residency._capacity
+    layer = tune.layer_nbytes(m._poros_moe_store)
+    attention = sum(b.weight_size_bytes for b in runner.block_manager.blocks)
+    rows, length = tiny.ids().shape
+    reuse = int(visit_reuse_bytes(m.config.to_dict(), [(rows, length)]))
+    assert reuse > 0
+    room = reuse + attention + 4 * layer
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(tune, "vram_budget", lambda device: room + tune.VRAM_HEADROOM)
+    keep = VisitRunner.keep_blocks
+    monkeypatch.setattr(VisitRunner, "keep_blocks",
+                        lambda self, ids, device: keep(self, ids, torch.device("cpu")))
+    config = PorosConfig(model_name_or_path="x", dataset="synthetic", path="fast",
+                         max_seq_length=length, per_device_batch_size=rows,
+                         gradient_accumulation_steps=1)
+    rc = RunCompute(types.SimpleNamespace(config=config, device=torch.device("cuda"), model=m))
+    rc.vram_budget = room + tune.VRAM_HEADROOM
+    rc._full = (1, rows, length)
+    rc._steps = rc._pending_steps = 1  # update 2, measured with the optimizer's state
+    rc._size(m, [(rows, length)])
+    monkeypatch.undo()
+    assert rc.ran["moe_visit_reuse"] is True
+    assert runner.kept_blocks() == list(range(8))
+    assert residency._capacity == floor + 4 * layer
+    assert residency._sticky == {3, 5}  # 5 layers less 3 streaming: two, from the loop
+    got = _train(m, keyed=True)
+    assert sum(b.remat_hits for b in _managed(m)) == 3 * m.config.visits_per_forward
+    want = _train(_prepared(dtype, False, dropout=0.1, shape="two_blocks_8"), keyed=True)
+    for a, b in zip(got, want, strict=True):
+        assert all(torch.equal(x, y) for x, y in zip(a, b, strict=True))
+
+
+def _copies(runner):
+    """Count the visits' loads that find their block off the device (a copy in)."""
+    manager = runner.block_manager
+    count = {"n": 0}
+    real = manager.load_block_for_inference
+
+    def counting(block, device=None, **kw):
+        if any(p.data.numel() == 0 for _, p in manager.get_block_named_parameters(block)):
+            count["n"] += 1
+        return real(block, device=device, **kw)
+
+    manager.load_block_for_inference = counting
+    return count
+
+
+def test_kept_attention_blocks_are_copied_in_once():
+    """Release-shaped, block size 1: a micro-batch copies in 96 attention blocks streamed, 24
+    with the loop's twelve kept (the most visited, poros.sss.tune.visit_blocks_to_keep), none
+    with all kept (measured on this tiny model)."""
+    from poros.sss import tune
+
+    ids = torch.randint(0, tiny.VOCAB, (1, 64), generator=torch.Generator().manual_seed(1))
+    copies = {}
+    for name, blocks in [("none", 0), ("loop", 12), ("all", 24)]:
+        m, _ = _cached(1, None, **RELEASE_SHAPE)
+        runner = m.get_decoder().poros_visit_runner
+        manager = runner.block_manager
+        visits = runner.block_visits()
+        size = max(b.weight_size_bytes for b in manager.blocks)
+        keep = tune.visit_blocks_to_keep(
+            [(b.block_id, b.weight_size_bytes, visits[b.block_id]) for b in manager.blocks],
+            blocks * size)
+        assert len(keep) == blocks
+        runner.keep_blocks(keep, torch.device("cpu"))
+        count = _copies(runner)
+        m.train()
+        m(input_ids=ids, labels=ids).loss.backward()
+        copies[name] = (count["n"], keep)
+    assert copies["none"] == (96, [])
+    assert copies["loop"] == (24, list(range(6, 18)))
+    assert copies["all"] == (0, list(range(24)))
+
+
+def test_dropped_attention_blocks_leave_the_device_and_stream_again():
+    m, _ = _cached(1, None, **RELEASE_SHAPE)
+    runner = m.get_decoder().poros_visit_runner
+    manager = runner.block_manager
+    runner.keep_blocks(list(range(6, 18)), torch.device("cpu"))
+    count = _copies(runner)
+    ids = torch.randint(0, tiny.VOCAB, (1, 64), generator=torch.Generator().manual_seed(1))
+    m.train()
+    m(input_ids=ids, labels=ids).loss.backward()
+    assert count["n"] == 24 and runner.kept_blocks() == list(range(6, 18))
+    loaded = [all(p.data.numel() > 0 for _, p in manager.get_block_named_parameters(b))
+              for b in range(24)]
+    assert loaded == [6 <= b < 18 for b in range(24)]  # kept: on the device between steps
+    runner.drop_kept()
+    assert runner.kept_blocks() == []
+    assert not any(p.data.numel() for b in range(24)
+                   for _, p in manager.get_block_named_parameters(b))
+    count["n"] = 0
+    m(input_ids=ids, labels=ids).loss.backward()
+    assert count["n"] == 96  # streamed again, every visit
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_kept_attention_blocks_change_no_bit(dtype, cpu_bf16_backward):
+    """Streamed with some blocks kept on the compute device (the CPU here: no host-to-device
+    move is exercised), those blocks are never copied in again, and a run ends on the same
+    adapters and optimizer state as the resident one, bit for bit, and a repeat on the same
+    (keyed dropout 0.1)."""
+    runs = []
+    for _ in range(2):
+        m = _prepared(dtype, True, dropout=0.1, shape="two_blocks_8")
+        runner = m.get_decoder().poros_visit_runner
+        runner.keep_blocks([2, 3, 4], torch.device("cpu"))
+        count = _copies(runner)
+        runs.append(_train(m, keyed=True))
+        # 16 visits a forward, each copied in forward and backward, less the 9 of blocks 2-4
+        assert count["n"] == 3 * 2 * (16 - 9)
+    want = _train(_prepared(dtype, False, dropout=0.1, shape="two_blocks_8"), keyed=True)
+    for got in runs:
+        for a, b in zip(got, want, strict=True):
+            assert all(torch.equal(x, y) for x, y in zip(a, b, strict=True))
+
+
 # -- experts --------------------------------------------------------------------------------
 
 
@@ -500,7 +937,8 @@ def test_a_loop_config_that_does_not_read_sizes_as_unknown(loop):
 def test_the_pre_run_checks_count_a_forward_s_visits():
     """The sequential loop saves one input per visit: a looped decoder's saved state grows with
     its visits (the tiny model: 6 layers, 10 visits), not its layer count; the same config
-    without its loop saves one per layer, as every other model."""
+    without its loop saves one per layer, as every other model. Where its expert-output reuse
+    may run, the two states a visit it keeps count too."""
     from poros.plan.estimate import _BOUNDARY_BYTES, _knobs, _sizes, _variable
 
     cfg = tiny.config()  # as config.json words it: the experts' width is intermediate_size
@@ -532,9 +970,15 @@ def test_the_pre_run_checks_count_a_forward_s_visits():
     assert (kl.blocks, kp.blocks) == (10, 6)
     one = 2 * 16 * looped.h * _BOUNDARY_BYTES  # one visit's saved input, one micro-batch
     grown = _variable(kl, looped, "sequential") - _variable(kp, plain, "sequential")
-    assert grown == 4 * one  # the 4 extra visits' inputs, and nothing else
+    # the 4 extra visits' inputs, and the expert-output reuse where it may run (two states for
+    # each of the 10 visits), and nothing else
+    assert kl.reuse == 2 * 10 * one and kp.reuse == 0
+    assert grown == 4 * one + kl.reuse
+    efficient = _knobs(key, "efficient", looped)
+    assert efficient.reuse == 0  # never on efficient (without a set expert cache)
 
 
+@pytest.mark.usefixtures("inkling_carried")  # the words of a carried family: MOE_TARGET
 def test_the_dense_route_leaves_it_alone_before_shrinking_it():
     """tests/test_validate_gates walks every real config through the dense route's CPU rung: a
     mixture of experts by its registry entry takes the MoE exit, in words, before anything

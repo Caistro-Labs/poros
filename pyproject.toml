@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poros-train"
-version = "1.0.0"
+version = "1.0.1"
 description = "Fine-tune models bigger than your GPU: Poros streams the frozen 4-bit base through the GPU instead of holding it there."
 readme = "README.md"
 authors = [{ name = "Jeffrey Tigres", email = "contact@caistrolabs.com" }]
@@ -72,7 +72,7 @@ Documentation = "https://caistrolabs.com/docs/"
 [tool.setuptools.packages.find]
 include = ["poros*"]
 # poros/docs links to ../docs: its top-level *.md ship as package data (poros docs reads them),
-# never the receipts and scripts under docs/validation as importable packages.
+# never the benchmark logs and scripts under docs/validation as importable packages.
 exclude = ["poros.docs*"]
 
 [tool.setuptools.package-data]
@@ -80,8 +80,8 @@ exclude = ["poros.docs*"]
 # docs: a link to ../docs; agent_docs/AGENTS.md: a link to ../../AGENTS.md (the agent docs
 # ship too; a folder of its own, as agents.md and AGENTS.md are one name on a Mac's disk)
 "poros" = ["py.typed", "catalog.toml", "agents.md", "agent_docs/AGENTS.md", "docs/*.md"]
-"poros.plan" = ["cells.json", "config_facts.json", "shapes.json"]
-# the recipes Caistro Labs certified, generated from receipts (scripts/certify/generate.py)
+"poros.plan" = ["cells.json", "config_facts.json", "shapes.json", "measured_runs.json"]
+# the recipes Caistro Labs certified, generated from benchmark logs (scripts/certify/generate.py)
 "poros.recipes" = ["certified.json"]
 "poros.cli.ui.logos" = ["*.svg", "LICENSE"]
 "poros.sss" = ["_gather.c"]
@@ -91,7 +91,7 @@ exclude = ["poros.docs*"]
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-# Receipts are kept exactly as they ran (docs/validation), and the paper's sources are the
+# Benchmark logs are kept exactly as they ran (docs/validation), and the paper's sources are the
 # paper's: `ruff check .` lints the code, not them.
 extend-exclude = ["docs/validation", "paper"]
 

@@ -8,6 +8,9 @@ v<version>.
   python scripts/release.py check-signers [FILE]            fail unless FILE holds real signing keys
   python scripts/release.py check-unpublished NAME VERSION  fail if PyPI already has it
   python scripts/release.py verify-dist DIR --expected VERSION [--name NAME]
+  python scripts/release.py check-pending                   fail while a value the release needs
+                                                            from a run is pending or missing in
+                                                            the tree (the tree alone)
 
 pyproject.toml is the version the build uses. poros/__init__.py and CITATION.cff carry the same
 number, and `version` refuses while any of the three differs. Standard library only, so it runs
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import email.parser
+import json
 import re
 import sys
 import tarfile
@@ -32,6 +36,13 @@ PYPROJECT = ROOT / "pyproject.toml"
 INIT = ROOT / "poros" / "__init__.py"
 CITATION = ROOT / "CITATION.cff"
 SIGNERS = ROOT / ".github" / "allowed_signers"
+# What a release may not ship while pending: the values a run on the release commit has still to
+# give (each named with its run), and any catalog field still marked PENDING.
+PENDING_LIST = ROOT / "tests" / "data" / "pending_values.json"
+CATALOG = ROOT / "poros" / "catalog.toml"
+CELLS = ROOT / "poros" / "plan" / "cells.json"
+SHAPES = ROOT / "poros" / "plan" / "shapes.json"
+PENDING = "PENDING"
 
 SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 # The line in each file that holds the version, written back by `bump`.
@@ -186,6 +197,130 @@ def cmd_verify_dist(args: argparse.Namespace) -> None:
           f"wheel, {size:.1f} MB")
 
 
+def _pending_fields(value: object, where: str) -> list[str]:
+    """Every field under ``value`` (a table, its rows and tables, a list) that says PENDING."""
+    if isinstance(value, dict):
+        return [x for k, v in value.items() for x in _pending_fields(v, f"{where} {k}")]
+    if isinstance(value, list):
+        return [x for i, v in enumerate(value) for x in _pending_fields(v, f"{where}[{i}]")]
+    return [where] if value == PENDING else []
+
+
+# The plan's cell key as poros/plan/receipts.py reads it for a match (Request's fields and the GPU):
+# these it reads as given (a cell without one fails the plain run's match: receipts._key_value), and
+# these with the value it takes where the key leaves them out. tests/test_catalog.py holds the two
+# lists to poros.plan.receipts.Request.
+_KEY_GIVEN = ("model", "quantization", "seq_len", "block_size", "batch", "grad_accum", "lora_rank",
+              "lora_dropout", "load_strategy", "selfcheck", "entry", "gpu",
+              "loss", "head")  # read with a default that depends on the key: given in the cell
+_KEY_DEFAULT = {"path": "sequential", "moe_compute": "reference", "fused_compute": False,
+                "offload": False, "host_inputs": False, "expert_cache": None, "dequant_cache": None,
+                "attention": "math", "pair": False, "looped_attention": None}
+_MISSING = object()
+
+
+def _key_value(key: dict, name: str) -> object:
+    """A cell key's field as the plan's match reads it (receipts._key_value)."""
+    if name in _KEY_DEFAULT:
+        value = key.get(name, _KEY_DEFAULT[name])
+        return bool(value) if name in ("offload", "host_inputs") else value
+    return key.get(name, _MISSING)
+
+
+def cell_key_problems(key: dict, want: dict, null: list) -> list[str]:
+    """Why a cell's key is not the default request's: every field the match reads given or
+    defaulted, those in ``want`` equal, those in ``null`` empty (TOML has no null)."""
+    out = [f"{n} missing" for n in _KEY_GIVEN if n not in key]
+    out += [f"{n} {_key_value(key, n)!r}, not {v!r}" for n, v in want.items()
+            if _key_value(key, n) != v]
+    out += [f"{n} {_key_value(key, n)!r}, not null" for n in null
+            if _key_value(key, n) is not None]
+    return out
+
+
+def _numeric(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def tree_problems() -> list[str]:
+    """What the tagged tree itself says is still missing, read from the tree alone and failing
+    closed (no other repository, no benchmark log): poros/catalog.toml missing; the literal
+    PENDING at any depth in poros/catalog.toml (its [[model.metal]] rows and [model.requires]
+    tables included), poros/plan/cells.json, poros/plan/shapes.json, and in
+    tests/data/pending_values.json's list where that file exists; and for each catalog model with
+    a [model.requires] table: its cell in poros/plan/cells.json at the full key ``cell`` names,
+    with every field ``cell_fields`` names present and numeric, and its shape signature in
+    poros/plan/shapes.json, populated (with the loop's fields where ``shape = "looped"``).
+    Nothing else: whether the values are true (the receipts behind them, the gate's result, the
+    commit it ran on) is checked by tests/test_catalog.py and the certification session, not
+    here."""
+    if not CATALOG.is_file():
+        return ["poros/catalog.toml is missing"]
+    found: list[str] = []
+    catalog = tomllib.loads(CATALOG.read_text(encoding="utf-8"))
+    for k, v in catalog.items():  # from the root: every table and field, the models by their id
+        if k != "model":
+            found += _pending_fields(v, f"poros/catalog.toml {k}")
+    for m in catalog.get("model", []):
+        found += _pending_fields(m, f"poros/catalog.toml: {m.get('id')}")
+    tables = {}
+    for name, path in (("poros/plan/cells.json", CELLS), ("poros/plan/shapes.json", SHAPES)):
+        tables[name] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        if tables[name] is not None:
+            found += _pending_fields(tables[name], name)
+    if PENDING_LIST.is_file():
+        for p in json.loads(PENDING_LIST.read_text(encoding="utf-8")).get("pending", []):
+            found.append(f"{p.get('table')}: {p.get('model')} {p.get('field')} "
+                         f"(from {p.get('run')})")
+    cells, shapes = tables["poros/plan/cells.json"], tables["poros/plan/shapes.json"]
+    for m in catalog.get("model", []):
+        model, needs = m.get("id"), m.get("requires") or {}
+        want, null = needs.get("cell"), needs.get("cell_null", [])
+        if want:
+            reads = set(_KEY_GIVEN) | set(_KEY_DEFAULT)
+            unknown = sorted((set(want) | set(null)) - reads)
+            short = sorted(reads - set(want) - set(null))
+            if unknown or short:
+                found.append(f"poros/catalog.toml: {model}'s required cell names {unknown or ''} "
+                             f"the match does not read, and leaves out {short or ''}")
+            hits = [c for c in (cells or []) if c.get("key", {}).get("model") == model
+                    and not cell_key_problems(c.get("key", {}), want, null)]
+            if cells is None:
+                found.append(f"poros/plan/cells.json is missing: {model} needs its cell")
+            elif not hits:
+                near = [cell_key_problems(c.get("key", {}), want, null) for c in cells
+                        if c.get("key", {}).get("model") == model]
+                found.append(f"poros/plan/cells.json: no {model} cell at the default request's "
+                             f"key{f' (nearest: {near[0]})' if near else ''}")
+            else:
+                missing = [[n for n in needs.get("cell_fields", [])
+                            if not _numeric(c.get("fields", {}).get(n, {}).get("value"))]
+                           for c in hits]
+                if all(missing):  # no cell at the key holds every measured field
+                    found.append(f"poros/plan/cells.json: {model}'s cell has no numeric "
+                                 f"{', '.join(missing[0])}")
+        if needs.get("shape"):
+            entry = ((shapes or {}).get("models") or {}).get(model) or {}
+            signature = entry.get("signature") or {}
+            loop = signature.get("loop") if isinstance(signature, dict) else None
+            if not signature or not signature.get("model_type"):
+                found.append(f"poros/plan/shapes.json: no shape signature for {model}")
+            elif needs["shape"] == "looped" and not (
+                    isinstance(loop, dict)
+                    and all(_numeric(loop.get(k)) for k in ("start", "end", "passes",
+                                                            "gate_rank"))):
+                found.append(f"poros/plan/shapes.json: {model}'s signature has no loop fields")
+    return found
+
+
+def cmd_check_pending(_: argparse.Namespace) -> None:
+    found = tree_problems()
+    if found:
+        fail("a release ships no pending value and no missing record; fill each from its run "
+             "first:\n  " + "\n  ".join(found))
+    print("ok: nothing pending, every record the catalog requires is in the tree")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -206,6 +341,7 @@ def main() -> None:
     v.add_argument("--expected", required=True)
     v.add_argument("--name", default="")
     v.set_defaults(fn=cmd_verify_dist)
+    sub.add_parser("check-pending").set_defaults(fn=cmd_check_pending)
     args = p.parse_args()
     args.fn(args)
 

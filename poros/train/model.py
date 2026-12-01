@@ -251,21 +251,27 @@ class PorosModel:
 
 
 def _resolve_adapter_backend(backend: str) -> str:
-    """Resolve 'auto' to 'peft' or 'native'."""
-    if backend == "native":
+    """Resolve 'auto' to 'peft' or 'native' (poros.core.compute.adapter_backend_choice, the
+    rule the plan takes too: PEFT's import outcome)."""
+    from poros.core.compute import PEFT_MISSING, adapter_backend_choice
+
+    if backend == "native":  # PEFT untouched, as b7df188e1
         return "native"
-    try:
+    try:  # the loader's own import, in its own process (any other error propagates, as before)
         import peft  # noqa: F401
 
-        return "peft"
+        here = True
     except ImportError:
-        if backend == "peft":
-            raise ImportError(
-                "adapter_backend='peft' was requested but the peft package "
-                "is not installed. Install with: pip install peft"
-            )
+        here = False
+    choice = adapter_backend_choice(backend, peft=here)
+    if choice == PEFT_MISSING:
+        raise ImportError(
+            "adapter_backend='peft' was requested but the peft package "
+            "is not installed. Install with: pip install peft"
+        )
+    if choice == "native":
         logger.info("PEFT is unavailable; using the native LoRA fallback")
-        return "native"
+    return choice
 
 
 def _load_model(

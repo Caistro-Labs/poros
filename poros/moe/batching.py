@@ -147,6 +147,8 @@ def _block_of(modules: Sequence[torch.nn.Module]):
     block = found[0]
     if type(block) is not ManagedMoeBlock or block.expert_compute != "fused":
         return None
+    if getattr(block, "act_takes_up", False):  # its fused kernels (Inkling 2's) take no segments
+        return None
     if block.shared_expert is not None or block.shared_experts is not None:
         return None
     if not block.reuse_remat_output:

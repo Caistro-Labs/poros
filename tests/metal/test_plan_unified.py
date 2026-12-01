@@ -83,7 +83,10 @@ def test_a_length_off_the_table_says_so():
     assert "no measured time for this length" not in mac_plan(max_seq_length=512).warnings
 
 
-def test_the_floor_is_the_only_thing_that_says_wont_fit_unmeasured():
+def test_the_floor_is_the_only_thing_that_says_wont_fit_unmeasured(monkeypatch):
+    from poros.metal import longrow
+
+    monkeypatch.setattr(longrow, "_config", lambda model, revision: None)  # the table's floor alone
     p = mac_plan("Qwen/Qwen2.5-72B", max_seq_length=4096)
     assert p.fits is False and p.host_fits is None
     assert "23.3 GiB" in p.fit_basis and "3.3 GiB for macOS" in p.fit_basis

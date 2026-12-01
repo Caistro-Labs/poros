@@ -341,7 +341,8 @@ def mac_short(r: presets.Recipe, ctx: Context) -> Optional[str]:
 
     st = {**presets.loop_preset(r), **r.settings}
     p = shared.plan_for(r.model, ctx, seq_len=st.get("max_seq_length"),
-                        rank=int(st.get("lora_rank", 16)), dropout=st.get("lora_dropout"))
+                        rank=int(st.get("lora_rank", 16)), dropout=st.get("lora_dropout"),
+                        loop=r.loop)
     if not memory_warning(p, guard=bool(st.get("memory_guard", True))):
         return None
     from poros.cli.sheets.fit import mac_memory_note
@@ -371,7 +372,7 @@ def _certification(r: presets.Recipe, ctx: Context, show: bool) -> Optional[Cert
                              depends_on_drive=drive,
                              reason=refused or (None if hit else certified.short_of(found, this)))
         free = ctx.gpu.free_gib if ctx.gpu is not None else None
-        # a certified figure only on the machine it ran on (the owner's rule)
+        # a certified figure is shown only on the machine that measured it
         used = hit[0].fit_gib() if hit and hit[1] == certified.CERTIFIED else None
         from poros.cli.recipes_card import plan_of
         from poros.cli.sheets.fit import host_said, host_short

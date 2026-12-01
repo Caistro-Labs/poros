@@ -17,6 +17,7 @@ for line in open(log, errors="replace"):
             err = json.loads(line)
         except ValueError:
             pass
+body = err.get("error") if isinstance(err.get("error"), dict) else {}  # poros.error.v1: {"error": {...}}
 steps = 0
 events = run_dir / "events.jsonl"
 if events.exists():
@@ -26,13 +27,13 @@ adapters = [p.name for p in run_dir.rglob("adapter_*")] if run_dir.exists() else
 fails = []
 if rc != 2:
     fails.append(f"exit {rc}, expected 2")
-if err.get("schema") != "poros.error.v1" or err.get("code") != "E_CONFIG":
-    fails.append(f"error {err.get('schema')!r} {err.get('code')!r}, expected E_CONFIG")
-if words.lower() not in str(err.get("message", "")).lower():
-    fails.append(f"message lacks the refusal's words: {str(err.get('message'))[:200]!r}")
+if err.get("schema") != "poros.error.v1" or body.get("code") != "E_CONFIG":
+    fails.append(f"error {err.get('schema')!r} {body.get('code')!r}, expected E_CONFIG")
+if words.lower() not in str(body.get("message", "")).lower():
+    fails.append(f"message lacks the refusal's words: {str(body.get('message'))[:200]!r}")
 if steps or adapters:
     fails.append(f"it trained: {steps} steps, {adapters}")
-rec = {"rc": rc, "code": err.get("code"), "message": err.get("message"), "steps": steps,
+rec = {"rc": rc, "code": body.get("code"), "message": body.get("message"), "steps": steps,
        "fails": fails, "pass": not fails}
 print("REFUSED", json.dumps(rec))
 sys.exit(0 if not fails else 1)

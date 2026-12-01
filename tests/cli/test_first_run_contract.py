@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -26,7 +29,7 @@ from poros.cli.words.grammar import parse
 from poros.core.errors import EXIT_CODES
 from poros.core.refusal import Refusal
 from tests.cli.test_agents import _again, _agent, _exportable, _poros
-from tests.conftest import Tok, machine_exit_here
+from tests.conftest import Tok, checkout_env, machine_exit_here
 
 MODEL = "qwen2.5-0.5b-instruct"
 CHAT = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
@@ -116,6 +119,7 @@ def test_machine_says_why_it_is_not_ready_and_what_to_run():
     reason, to_run = machine.why("not ready", ok, None)
     assert "GPU" in reason or "Apple silicon" in reason
     assert to_run == ["poros recipes"]
+    assert machine.NO_GPU_NEXT in reason  # and why that is next
     # a card and no torch: one install, said once, however many packages it brings
     missing = ok + [DoctorCheck(name=n, value="not installed", status="warn")
                     for n in ("torch", "peft")]
@@ -454,3 +458,139 @@ def test_the_guide_agrees_with_the_commands():
     assert "`export <run> [--merged] [--output DIR]`" in GUIDE
     assert agents.COMMANDS["export"][0] == "<RUN>|<PATH> [--merged] [--output DIR]"
     assert len((Path(poros.__file__).parent / "agents.md").read_bytes()) < 22_000
+
+
+# On a machine with no CUDA GPU, wherever the tests run
+
+_NO_GPU = ("import poros.core.card as card; card.detect_gpu = lambda *a, **k: None\n"
+           "from poros.cli.main import cli; cli()")
+off_a_mac = pytest.mark.skipif(sys.platform == "darwin", reason="a Mac trains with no CUDA")
+
+
+def _no_gpu(*args):
+    """`poros agents` on a machine whose card is none: no simulator, no GPU found."""
+    return subprocess.run(
+        [sys.executable, "-P", "-c", _NO_GPU, "agents", *args], capture_output=True, text=True,
+        stdin=subprocess.DEVNULL, env=checkout_env({**os.environ, "POROS_DEV_SIMULATE": "0"}))
+
+
+@off_a_mac
+def test_machine_with_no_gpu_says_why_recipes_is_next(home):
+    from poros.cli.verbs import machine
+
+    proc = _no_gpu("machine")
+    here = json.loads(proc.stdout)
+    assert proc.returncode == EXIT_CODES["E_MACHINE_NOT_READY"] and here["gpu"] is None
+    assert here["verdict"] == "not ready" and "this machine has none" in here["reason"]
+    assert machine.NO_GPU_NEXT in here["reason"]
+    assert here["next"] == ["poros agents recipes"]
+    listed = _again(here["next"][0])
+    assert listed.returncode == 0 and json.loads(listed.stdout)["schema"] == "poros.recipes.v1"
+
+
+# A missing data file before the model's question, and before the GPU
+
+
+@off_a_mac
+def test_a_missing_data_file_is_said_before_which_model_and_the_gpu(home):
+    out = _agent("train", "72b", "--data", "nope.jsonl", code=6)["error"]
+    assert out["code"] == "E_DATASET_NOT_FOUND" and out["hint"] == "poros agents data"
+    near = _agent("train", "72b", "--data", "note.jsonl", code=6)["error"]
+    assert near["message"] == ("no file or folder named note.jsonl; the closest name here is "
+                               "notes.jsonl")
+    assert near["hint"] == "poros agents data notes.jsonl"
+    # the file there: which 72b, as before
+    asked = _agent("train", "72b", "--data", "notes.jsonl", code=2)
+    assert asked["schema"] == "poros.needs_input.v1"
+    # no GPU: the data first, then the GPU
+    gone = _no_gpu("train", "72b", "--data", "nope.jsonl")
+    assert gone.returncode == 6
+    assert json.loads(gone.stdout)["error"]["code"] == "E_DATASET_NOT_FOUND"
+    there = _no_gpu("train", "72b", "--data", "notes.jsonl")
+    assert there.returncode == 5 and json.loads(there.stdout)["error"]["code"] == "E_NO_CUDA"
+
+
+def test_a_person_is_asked_which_model_before_a_near_miss(home):
+    from poros.cli.verbs import train
+
+    def asked(data, interactive):
+        ctx = Context(cwd=home / "work", fixed_gpu=CARD, fixed_cached=frozenset({MODEL}),
+                      fixed_interactive=interactive)
+        return train.resolve(parse(["train", "72b", "--data", data]), ctx)
+
+    [question] = asked("note.jsonl", True).questions  # a person picks the model, then the file
+    assert question.choices and all("72b" in c.value.lower() for c in question.choices)
+    with pytest.raises(Refusal) as hit:  # nothing near: the error, and its fix asks again
+        asked("nope.jsonl", True)
+    assert hit.value.code == "E_DATASET_NOT_FOUND" and hit.value.fix == "poros train 72b"
+    with pytest.raises(Refusal) as hit:  # no one to pick: the error
+        asked("note.jsonl", False)
+    assert hit.value.code == "E_DATASET_NOT_FOUND" and hit.value.fix == "poros data notes.jsonl"
+
+
+# `poros agents train`'s own flags
+
+
+def test_agents_train_names_its_own_flags_and_the_nearest(home):
+    error = _agent("train", MODEL, "--data", "notes.jsonl", "--wiat", code=2)["error"]
+    assert error["message"].startswith("train has no --wiat; did you mean --wait?")
+    listed = set(error["message"].split("its flags: ")[1].split())
+    assert {"--wait", "--download", "--data"} <= listed
+    assert "--detach" not in listed and "--allow-unvalidated" in listed
+    typo = _agent("train", MODEL, "--data", "notes.jsonl", "--allow-unvalidatd", code=2)["error"]
+    assert typo["message"].startswith("train has no --allow-unvalidatd; did you mean "
+                                      "--allow-unvalidated?")
+    assert error["hint"] == "poros agents train --help"
+    # a help command takes no --wait, waiting or not
+    waiting = _agent("train", MODEL, "--data", "notes.jsonl", "--wait", "--stepz", "5",
+                     code=2)["error"]
+    assert waiting["message"].startswith("train has no --stepz; did you mean --steps?")
+    assert waiting["hint"] == "poros agents train --help"
+    assert _again(waiting["hint"]).returncode == 0
+    # a person's train: its own flags, as before
+    person = json.loads(_poros("train", MODEL, "--data", "notes.jsonl", "--wiat",
+                               "--json").stdout)["error"]
+    shown = set(person["message"].split("its flags: ")[1].split())
+    assert {"--detach", "--allow-unvalidated"} <= shown and "--wait" not in shown
+    assert person["hint"] == "poros train --help"
+
+
+# `data` names its file as `next` does, from any folder
+
+
+def _messy(path: Path) -> None:
+    """Chats a run stops at, and --fix cleans: a row is not JSON."""
+    path.write_text((json.dumps(CHAT) + "\n") * 3 + "not json\n")
+
+
+def test_datas_command_names_the_file_as_next_does_from_another_folder(home):
+    (home / "elsewhere").mkdir()
+    far = home / "elsewhere" / "messy.jsonl"
+    _messy(far)
+    whole = shlex.quote(str(Path.cwd() / "../elsewhere/messy.jsonl"))  # as `next` says it
+    person = json.loads(_poros("data", "../elsewhere/messy.jsonl", "--json").stdout)
+    assert person["command"] == f"poros data {whole} --fix"
+    text = _poros("data", "../elsewhere/messy.jsonl").stdout.split("Continue with:")[1]
+    assert " ".join(text.replace("\\\n", " ").split()) == f"poros data {whole} --fix"
+    for said in (str(far), "../elsewhere/messy.jsonl"):
+        out = _agent("data", said)
+        assert out["command"] == out["next"][0]
+        assert out["command"] == f"poros agents data {shlex.quote(str(Path.cwd() / said))} --fix"
+    fixed = _again(out["command"])
+    assert fixed.returncode == 0 and (home / "elsewhere" / "messy.clean.jsonl").is_file()
+
+
+def test_datas_command_in_the_files_own_folder_is_its_name(home):
+    _messy(home / "work" / "messy.jsonl")
+    out = _agent("data", "messy.jsonl")
+    assert out["command"] == out["next"][0] == "poros agents data messy.jsonl --fix"
+    person = json.loads(_poros("data", "messy.jsonl", "--json").stdout)
+    assert person["command"] == "poros data messy.jsonl --fix"
+    # a name of any letters here: its quoted name, in each output
+    _messy(home / "work" / "café.jsonl")
+    out = _agent("data", "café.jsonl")
+    assert out["command"] == "poros agents data 'café.jsonl' --fix"
+    person = json.loads(_poros("data", "café.jsonl", "--json").stdout)
+    assert person["command"] == "poros data 'café.jsonl' --fix"
+    text = _poros("data", "café.jsonl").stdout.split("Continue with:")[1]
+    assert " ".join(text.split()) == "poros data 'café.jsonl' --fix"

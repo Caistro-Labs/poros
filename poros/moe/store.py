@@ -12,6 +12,7 @@ into weights.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable, Mapping, Sequence
 
@@ -406,9 +407,26 @@ class _ExpertDequantCache:
         self._whole: dict = {}
         self.hits = 0
         self.misses = 0
+        self._held = False
 
     def clear(self) -> None:
+        if self._held:  # one visit of every micro-batch (``held``): kept until it ends
+            return
         self._layer, self._store, self._whole = None, {}, {}
+
+    @contextlib.contextmanager
+    def held(self):
+        """On, and kept through every ``clear`` until the end: a looped decoder's update run
+        visit-major (poros.train.visit_major) runs one visit for all its micro-batches, forward
+        or backward, so the layer's experts decode once for all of them instead of once each.
+        Emptied at the end (unless an enclosing ``held`` still holds it)."""
+        was_enabled, was_held = self.enabled, self._held
+        self.enabled = self._held = True
+        try:
+            yield
+        finally:
+            self.enabled, self._held = was_enabled, was_held
+            self.clear()
 
     def get(self, block, keys, tensor_name) -> torch.Tensor:
         if not self.enabled:

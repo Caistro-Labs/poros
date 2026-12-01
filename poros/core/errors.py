@@ -183,6 +183,11 @@ class PorosArchNotValidatedError(PorosError):
         )
 
 
+#: The out-of-memory hint at block_size 1, the
+#: smallest block.
+OOM_SHORTER = "Lower seq_len; block_size cannot go below 1."
+
+
 class PorosOOMError(PorosError):
     """Raised when GPU memory is exhausted during blockwise training."""
 
@@ -198,9 +203,12 @@ class PorosOOMError(PorosError):
     ) -> None:
         self.block_size = block_size
         self.seq_len = seq_len
-        parts = ["Try reducing block_size or seq_len."]
+        smallest = block_size is not None and block_size <= 1
+        # at block_size 1 there is no smaller block to try: only the length (never "block_size=1;
+        # try block_size=1")
+        parts = [OOM_SHORTER if smallest else "Try reducing block_size or seq_len."]
         fix: dict = {}
-        if block_size is not None:
+        if block_size is not None and not smallest:
             fix["block_size"] = max(1, block_size // 2)
             parts.append(f"Current block_size={block_size}; try block_size={fix['block_size']}.")
         if seq_len is not None:
@@ -422,7 +430,7 @@ class PorosCancelledError(PorosError):
 
 # C0 and C1, what can steer a terminal, and category Cf, what a reader cannot see: tag characters,
 # bidi overrides, zero-width marks. Display only: a row's own text trains as it is.
-CONTROL = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e"
-    "\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd"
-    "\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e007f]")
+CONTROL = re.compile(  # raw: re reads the escapes, so a scanner sees each range as written
+    r"[\x00-\x1f\x7f-\x9f\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd"
+    r"\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e007f]")

@@ -37,6 +37,8 @@ def _project(tmp: Path, *, pyproject="1.0.0", init="1.0.0", citation="1.0.0") ->
     (tmp / "poros" / "__init__.py").write_text(f'"""Poros."""\n\n__version__ = "{init}"\n')
     (tmp / "CITATION.cff").write_text(f"cff-version: 1.2.0\ntitle: Poros\nversion: {citation}\n")
     (tmp / ".github" / "allowed_signers").write_text(f"# keys\n{KEY}\n")
+    # a catalog with nothing pending (check-pending refuses a tree without one)
+    (tmp / "poros" / "catalog.toml").write_text('[[model]]\nid = "org/m"\narch = "x"\n')
     return tmp
 
 
@@ -158,6 +160,131 @@ def test_check_unpublished_passes_a_new_version(monkeypatch):
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", missing)
     mod.cmd_check_unpublished(type("A", (), {"name": "poros-train", "version": "9.9.9"}))
+
+
+def _pending(tree: Path, listed: bool = True, catalog: bool = True) -> Path:
+    """A tree with a value still pending: in the list a run fills, and as a catalog field."""
+    import json
+
+    (tree / "tests" / "data").mkdir(parents=True, exist_ok=True)
+    (tree / "tests" / "data" / "pending_values.json").write_text(json.dumps({"pending": [
+        {"table": "poros/plan/cells.json", "model": "org/model", "field": "a cell",
+         "run": "TONIGHT.md b2"}] if listed else []}))
+    (tree / "poros" / "catalog.toml").write_text(
+        '[[model]]\nid = "org/model"\narch = "x"\nreceipt = "%s"\n'
+        % ("PENDING" if catalog else "docs/validation/x.txt"))
+    return tree
+
+
+@pytest.mark.parametrize(("listed", "catalog"), [(True, False), (False, True), (True, True)])
+def test_check_pending_refuses_a_value_still_pending_and_names_it(tmp_path, listed, catalog):
+    out = _release(_pending(_project(tmp_path), listed, catalog), "check-pending")
+    assert out.returncode == 1 and "ships no pending value" in out.stderr, out.stderr
+    assert ("poros/plan/cells.json: org/model a cell (from TONIGHT.md b2)" in out.stderr) is listed
+    assert ("poros/catalog.toml: org/model receipt" in out.stderr) is catalog
+
+
+def test_check_pending_passes_a_tree_with_none(tmp_path):
+    out = _release(_pending(_project(tmp_path), False, False), "check-pending")
+    assert out.returncode == 0 and "nothing pending" in out.stdout, out.stderr
+
+
+def test_check_pending_refuses_a_tree_without_its_catalog(tmp_path):
+    tree = _project(tmp_path)
+    (tree / "poros" / "catalog.toml").unlink()
+    out = _release(tree, "check-pending")
+    assert out.returncode == 1 and "poros/catalog.toml is missing" in out.stderr, out.stderr
+
+
+MODEL = "org/looped"
+CELL_KEY = {"model": MODEL, "gpu": "RTX 4090", "quantization": "nf4", "seq_len": 1024,
+            "batch": 1, "grad_accum": 8, "lora_rank": 16, "lora_dropout": 0.0, "selfcheck": False,
+            "entry": "moe", "path": "sequential", "moe_compute": "fused", "fused_compute": False,
+            "offload": False, "host_inputs": False, "attention": "math", "loss": "chunked",
+            "head": "full", "pair": False, "looped_attention": "fused"}
+CELL_NULL = ["block_size", "load_strategy", "expert_cache", "dequant_cache"]
+FIELDS = ("peak_vram_allocated", "peak_vram_reserved", "peak_host_ram", "s_per_step")
+LOOP = {"start": 6, "end": 18, "passes": 3, "gate_rank": 64}
+
+
+def _records(tree: Path, *, key: dict | None = None, fields: dict | None = None,
+             signature: dict | None = None, metal: str = "", catalog_extra: str = "",
+             catalog_root: str = "") -> Path:
+    """A tree whose catalog requires its records ([model.requires], with the full cell key),
+    with them as asked: the cell at ``key`` holding ``fields``, the shape ``signature``, a
+    [[model.metal]] row's ``metal`` text, an empty pending list, and a lab with no mark (which
+    the check does not read)."""
+    import json
+
+    _pending(tree, listed=False, catalog=False)
+    want = "\n".join(f"{k} = {json.dumps(v)}" for k, v in CELL_KEY.items())
+    (tree / "poros" / "catalog.toml").write_text(
+        catalog_root + f'[[model]]\nid = "{MODEL}"\narch = "x"\nreceipt = "docs/validation/r.txt"\n'
+        + catalog_extra + metal
+        + '\n[model.requires]\ngate = true\ngate_commit = "' + "c" * 40 + '"\n'
+        + f"cell_fields = {json.dumps(list(FIELDS))}\ncell_null = {json.dumps(CELL_NULL)}\n"
+        + "shape = \"looped\"\n"
+        + f"\n[model.requires.cell]\n{want}\n")
+    (tree / "poros" / "plan").mkdir(parents=True, exist_ok=True)
+    values = {n: {"value": 1.5, "unit": "GiB"} for n in FIELDS} if fields is None else fields
+    (tree / "poros" / "plan" / "cells.json").write_text(json.dumps(
+        [{"id": "c", "key": {k: v for k, v in {**CELL_KEY, **dict.fromkeys(CELL_NULL),
+                                                **(key or {})}.items() if v != "<gone>"},
+          "fields": values}]))
+    sig = {"model_type": "x", "loop": LOOP} if signature is None else signature
+    (tree / "poros" / "plan" / "shapes.json").write_text(json.dumps(
+        {"models": {MODEL: {"revision": "r", "signature": sig}}}))
+    (tree / "poros" / "cli" / "ui" / "logos").mkdir(parents=True, exist_ok=True)
+    (tree / "poros" / "cli" / "ui" / "logos" / "__init__.py").write_text(
+        'LABS = {"org": ("Org", "")}  # no mark yet\n')
+    return tree
+
+
+def test_check_pending_passes_the_records_the_catalog_requires_and_an_empty_lab_mark(tmp_path):
+    out = _release(_records(_project(tmp_path)), "check-pending")
+    assert out.returncode == 0 and "every record the catalog requires" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize(("made", "said"), [
+    (dict(key={"lora_rank": 8}), "no org/looped cell at"),  # the full key: rank included
+    (dict(key={"seq_len": 128}), "no org/looped cell at"),
+    (dict(key={"looped_attention": "eager"}), "no org/looped cell at"),
+    (dict(key={"load_strategy": "<gone>"}), "load_strategy missing"),  # the match would KeyError
+    (dict(key={"selfcheck": "<gone>"}), "selfcheck missing"),
+    (dict(key={"offload": True}), "offload True, not False"),  # not the default request's
+    (dict(key={"expert_cache": 4.0}), "expert_cache 4.0, not null"),
+    (dict(catalog_root='version = "PENDING"\n'), "poros/catalog.toml version"),  # the root
+    (dict(fields={"peak_vram_allocated": {"value": 1.0}}), "has no numeric peak_vram_reserved"),
+    (dict(fields={n: {"value": "8"} for n in FIELDS}), "has no numeric peak_vram_allocated"),
+    (dict(fields={n: {"value": "PENDING"} for n in FIELDS}), "poros/plan/cells.json[0] fields"),
+    (dict(signature={}), "no shape signature for org/looped"),
+    (dict(signature={"model_type": "x"}), "signature has no loop fields"),
+    (dict(signature={"model_type": "x", "loop": {**LOOP, "passes": None}}),
+     "signature has no loop fields"),
+    (dict(signature={"model_type": "x", "loop": LOOP, "head_dim": "PENDING"}),
+     "poros/plan/shapes.json models org/looped signature head_dim"),
+    (dict(metal='\n[[model.metal]]\nseq = 128\nreceipt = "PENDING"\n'), "metal[0] receipt"),
+    (dict(catalog_extra='gated = "PENDING"\n'), "org/looped gated"),
+], ids=["rank", "length", "attention", "load-strategy-gone", "selfcheck-gone", "offload",
+        "expert-cache", "catalog-root", "field-missing", "field-not-numeric", "field-pending",
+        "empty-signature", "no-loop", "null-loop-field", "signature-pending", "metal-row",
+        "catalog-field"])
+def test_check_pending_refuses_what_the_tree_lacks_with_no_pending_list(tmp_path, made, said):
+    """Read from the tree alone: an empty (or absent) pending list does not pass a release whose
+    catalog's required records are missing, partial or still PENDING anywhere."""
+    tree = _records(_project(tmp_path), **made)
+    (tree / "tests" / "data" / "pending_values.json").unlink()  # no list at all
+    out = _release(tree, "check-pending")
+    assert out.returncode == 1 and said in out.stderr, out.stderr
+
+
+def test_check_pending_reads_no_other_repository(tmp_path, monkeypatch):
+    """No logs, no companion: a tree with its records passes wherever it is checked, and the
+    old options are gone."""
+    monkeypatch.setenv("POROS_BENCHMARKS", str(tmp_path / "nowhere"))
+    tree = _records(_project(tmp_path / "t"))
+    assert _release(tree, "check-pending").returncode == 0
+    assert _release(tree, "check-pending", "--benchmarks", "x").returncode == 2
 
 
 # build.sh publish: each refusal before anything is built, signed or pushed.
@@ -322,6 +449,23 @@ def test_publish_refuses_a_tag_whose_signature_is_not_ssh(checkout, tmp_path):
     assert out.returncode == 1 and "does not carry an ssh signature" in out.stderr, out.stderr
     assert "nothing was pushed" in out.stderr
     assert pushed == "" and _git(work, "tag", "--list") == ""
+
+
+def test_publish_refuses_a_pending_value_before_anything_is_built(checkout):
+    """build.sh publish runs release.py check-pending after its other checks: a value still
+    pending stops it before the build, the signature and the push."""
+    work, env = checkout
+    _pending(work)
+    _git(work, "add", "-A")
+    _git(work, "commit", "-q", "-m", "pending")
+    _git(work, "push", "-q", "origin", "main")
+    tools = Path(env["PATH"].split(os.pathsep)[0])
+    (tools / "python").write_text('#!/bin/sh\n'  # the PyPI lookup needs the network
+                                  'case "$2" in check-unpublished) exit 0;; esac\n'
+                                  f'exec "{sys.executable}" "$@"\n')
+    out = _publish(work, env, "publish")
+    assert out.returncode == 1 and "ships no pending value" in out.stderr, out.stderr
+    assert not (work / "dist").exists() and _git(work, "tag", "--list") == ""
 
 
 def test_the_shipped_signers_file_refuses_until_its_key_is_pasted_in():

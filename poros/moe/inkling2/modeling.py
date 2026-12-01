@@ -21,6 +21,7 @@ needs to stream it:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -58,6 +59,119 @@ FP32_MODULES = (
     "message_gate_proj",
     "forget_gate_proj",
 )
+
+#: The attention switch: ``POROS_INKLING_ATTENTION=fused`` runs every layer's attention through
+#: ``poros.moe.inkling2.attention_kernels.attend`` (tiled, no T x T tensor; the GPU kernels where
+#: the card's probe passed, else the same tiling in torch); ``eager``, the eager attention.
+#: Unset: a new training run on CUDA takes the fused attention where the card's check of the
+#: kernel passes at setup, else the eager one (``default_attention``); anywhere else, the eager
+#: one. Read once per process. A model that loaded a checkpoint with the switch unset takes the
+#: mode its checkpoint's run recorded instead (``Inkling2LoopTextModel.poros_attention``).
+ATTENTION_ENV = "POROS_INKLING_ATTENTION"
+_UNREAD = object()
+_attention_setting: Any = _UNREAD  # read once per process, on first use
+
+
+def attention_setting() -> Optional[str]:
+    """``ATTENTION_ENV`` as set (``eager`` or ``fused``), or None where it is unset or empty;
+    read once per process. Any other value is refused."""
+    global _attention_setting
+    if _attention_setting is _UNREAD:
+        value = os.environ.get(ATTENTION_ENV, "").strip().lower()
+        if value not in ("", "eager", "fused"):
+            raise ValueError(f"{ATTENTION_ENV} must be eager or fused, not {value!r}")
+        _attention_setting = value or None
+    return _attention_setting
+
+
+def fused_attention() -> bool:
+    """Whether this process's switch asks for the fused attention (``ATTENTION_ENV``)."""
+    return attention_setting() == "fused"
+
+
+# A fused call on another device, dtype or head size than the model's one
+# verdict was decided on.
+ATTENTION_CALL_CLASH = ("Attention was configured for {device} ({dtype}, head sizes {head_dims}), "
+                        "so a later call on {here} ({here_dtype}, head size {head_dim}) cannot run.")
+
+
+def _dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
+def model_verdict(device: Any, dtype: torch.dtype, head_dims: Sequence[int]) -> dict:
+    """A model's one attention path: the card's check (``attention_kernels.probe``) of every
+    head size the model has, on its device and dtype; the kernel only where every one passes,
+    else the torch tiling for the whole model, the reason naming the size that refused.
+    ``{path, why, device, dtype, head_dims}``."""
+    from poros.moe.inkling2.attention_kernels import probe
+
+    verdicts = [(dim, probe(device, dtype, dim)) for dim in head_dims]
+    refused = [(dim, v) for dim, v in verdicts if v["path"] != "kernel"]
+    if refused:
+        dim, v = refused[0]
+        path, why = "torch", (v["why"] if len(verdicts) == 1 else f"head size {dim}: {v['why']}")
+    else:
+        path = "kernel"
+        why = "; ".join(dict.fromkeys(v["why"] for _, v in verdicts))
+    return {"path": path, "why": why, "device": str(device), "dtype": _dtype_name(dtype),
+            "head_dims": list(head_dims)}
+
+
+# A model whose fused attention was taken by default (the switch unset, the
+# card's check of the kernel passed at setup) whose first call's check gives another path; the
+# default never runs the torch tiling.
+ATTENTION_DEFAULT_LOST = ("Fused attention was chosen by default after the setup kernel check "
+                          "passed, but on {device} ({dtype}, head sizes {head_dims}) the recheck "
+                          "selected the torch tiling ({why}), so this run stopped before running "
+                          "attention. Set POROS_INKLING_ATTENTION=eager for eager attention, or "
+                          "POROS_INKLING_ATTENTION=fused to run the torch tiling.")
+
+
+# The reason a new run's default stays eager where the card ran out of
+# memory during its check of the kernel at setup ({error}: the error).
+ATTENTION_CHECK_OUT_OF_MEMORY = "the GPU ran out of memory during the kernel check: {error}"
+
+
+def default_attention(device: Any, dtype: torch.dtype, head_dims: Sequence[int]) -> dict:
+    """The attention a new run takes with the switch unset, decided once at its setup: on CUDA,
+    ``fused`` where the card's check (``model_verdict``) gives the kernel for every head size,
+    else ``eager`` with the check's reason (never the torch tiling), an out-of-memory error in
+    the check among them (the run starts eager, as it did before the default); off CUDA (a Mac,
+    the CPU), ``eager`` with no check and no reason. ``{mode, why, verdict}``."""
+    if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+        return {"mode": "eager", "why": None, "verdict": None}
+    out_of_memory = None
+    try:
+        verdict = model_verdict(device, dtype, sorted(set(head_dims)))
+    except torch.OutOfMemoryError as exc:  # the probe caches nothing on it (attention_kernels)
+        out_of_memory = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    if out_of_memory is not None:
+        # out of the handler: the traceback's hold on the probe's tensors is dropped, so the
+        # emptied cache gives them back before the on-card check samples free memory
+        torch.cuda.empty_cache()
+        why = ATTENTION_CHECK_OUT_OF_MEMORY.format(error=out_of_memory)
+        return {"mode": "eager", "why": why,
+                "verdict": {"path": "torch", "why": why, "device": str(device),
+                            "dtype": _dtype_name(dtype), "head_dims": sorted(set(head_dims))}}
+    # the check's scratch back to the driver: the on-card check that may follow samples the
+    # driver's free memory (poros.moe.card_check), which the allocator's cache would hide
+    torch.cuda.empty_cache()
+    if verdict["path"] == "kernel":
+        return {"mode": "fused", "why": verdict["why"], "verdict": verdict}
+    return {"mode": "eager", "why": verdict["why"], "verdict": verdict}
+
+
+def config_head_dims(model_json: Optional[dict]) -> Tuple[int, ...]:
+    """The attention head sizes a looped decoder's config.json gives its layers, as the model
+    builds them (``text_config_of``: its resolved ``layer_types``, ``swa_head_dim`` for a
+    sliding layer, ``head_dim`` for the others; the family's defaults where the file is
+    missing): what a check before the load probes."""
+    from poros.moe.inkling2.config import text_config_of
+
+    text = text_config_of(model_json if isinstance(model_json, dict) else {})
+    return tuple(sorted({text.swa_head_dim if kind == "hybrid_sliding" else text.head_dim
+                         for kind in text.layer_types}))
 
 
 # -- small pieces -----------------------------------------------------------------------------
@@ -242,12 +356,16 @@ class RelativePositionBias(nn.Module):
         )
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
+    def logits(self, hidden: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        """The bias by distance, ``[batch, heads, q, extent]``, before it is laid on the keys."""
+        rel = self.linear(hidden).view(*hidden.shape[:-1], self.num_heads, -1)
+        rel = self.norm(rel, position_ids)
+        return (rel @ self.proj).transpose(1, 2)
+
     def forward(
         self, hidden: torch.Tensor, distance: torch.Tensor, position_ids: torch.Tensor
     ) -> torch.Tensor:
-        rel = self.linear(hidden).view(*hidden.shape[:-1], self.num_heads, -1)
-        rel = self.norm(rel, position_ids)
-        logits = (rel @ self.proj).transpose(1, 2)  # [batch, heads, q, extent]
+        logits = self.logits(hidden, position_ids)  # [batch, heads, q, extent]
         index = distance.clamp(0, self.rel_extent - 1).expand(*logits.shape[:2], -1, -1)
         bias = logits.gather(-1, index)
         return bias.masked_fill((distance < 0) | (distance >= self.rel_extent), 0.0)
@@ -405,6 +523,7 @@ class Attention(nn.Module):
         kv_heads = config.swa_num_key_value_heads if sliding else config.num_key_value_heads
         self.num_key_value_groups = self.num_heads // kv_heads
         self.scaling = self.head_dim**-0.5
+        self.sliding_window_size = config.sliding_window_size
         rel_extent = config.sliding_window_size if sliding else config.rel_extent
         self.q_proj = QueryProjection(
             config, self.num_heads, self.head_dim, log_scaling=not sliding
@@ -428,6 +547,8 @@ class Attention(nn.Module):
         value_hidden: torch.Tensor,
         ctx: "VisitContext",
     ) -> torch.Tensor:
+        if ctx.attention is not None:
+            return self._fused(hidden, key_hidden, value_hidden, ctx)
         shape = hidden.shape[:-1]
         position_ids = ctx.position_ids
         q = self.q_proj(hidden, position_ids)
@@ -444,6 +565,47 @@ class Attention(nn.Module):
         # the sink is one more logit per query with a zero value: it only absorbs probability
         probs = F.softmax(torch.cat([scores, sinks], dim=-1).float(), dim=-1)[..., :-1].to(q.dtype)
         out = torch.matmul(probs, v).transpose(1, 2).contiguous()
+        return self.o_proj(out.reshape(*shape, -1), hidden)
+
+    def _fused(
+        self,
+        hidden: torch.Tensor,
+        key_hidden: torch.Tensor,
+        value_hidden: torch.Tensor,
+        ctx: "VisitContext",
+    ) -> torch.Tensor:
+        """``forward``'s math with no T x T tensor: the kernels take the kv heads ungrouped, the
+        bias before its gather, and compute the masks and distances from indices. The model has
+        one path (kernel or torch), decided at its first call (``model_verdict``) and never
+        changed; a later call on another device, dtype or head size raises."""
+        from poros.moe.inkling2.attention_kernels import attend
+
+        shape = hidden.shape[:-1]
+        position_ids = ctx.position_ids
+        q = self.q_proj(hidden, position_ids)
+        k = self.k_proj(key_hidden, ctx.conv_mask)
+        v = self.v_proj(value_hidden, ctx.conv_mask)
+        logits = self.relative_position_bias.logits(hidden, position_ids)
+        sinks = self.sink_proj(hidden).transpose(1, 2).unsqueeze(-1)
+        window = self.sliding_window_size if self.is_sliding else None
+        pad = ctx.conv_mask
+        if pad is not None and pad.shape[0] != q.shape[0]:
+            pad = pad.expand(q.shape[0], -1)  # one row's mask for every row, as eager broadcasts
+        run = ctx.attention
+        verdict = run.get("verdict")
+        if verdict is None:  # the model's first call: its one verdict, told to its run
+            verdict = model_verdict(q.device, q.dtype, run["head_dims"])
+            if run.get("default") and verdict["path"] != "kernel":
+                raise ValueError(ATTENTION_DEFAULT_LOST.format(**verdict))
+            run["verdict"] = verdict
+            if run.get("decided") is not None:
+                run["decided"](verdict)
+        elif (verdict["device"], verdict["dtype"]) != (str(q.device), _dtype_name(q.dtype)) or (
+                q.shape[-1] not in verdict["head_dims"]):
+            raise ValueError(ATTENTION_CALL_CLASH.format(
+                here=q.device, here_dtype=_dtype_name(q.dtype), head_dim=q.shape[-1], **verdict))
+        out = attend(q, k, v, logits, sinks, self.scaling, window, pad, path=verdict["path"])
+        out = out.transpose(1, 2).contiguous()
         return self.o_proj(out.reshape(*shape, -1), hidden)
 
 
@@ -544,14 +706,18 @@ class SparseMoeBlock(nn.Module):
 
 @dataclass
 class VisitContext:
-    """What every visit of one forward shares: positions, masks and distances (no cache)."""
+    """What every visit of one forward shares: positions, masks and distances (no cache). With
+    the fused attention (``fused_attention()``) the masks and distances are None: the kernels
+    compute them from indices, and ``attention`` is the model's ``poros_attention_run`` (the
+    path decided for each device, dtype and head size). None: the eager attention."""
 
     position_ids: torch.Tensor
     full_mask: Optional[torch.Tensor]
     sliding_mask: Optional[torch.Tensor]
-    full_distance: torch.Tensor
-    sliding_distance: torch.Tensor
+    full_distance: Optional[torch.Tensor]
+    sliding_distance: Optional[torch.Tensor]
     conv_mask: Optional[torch.Tensor]
+    attention: Optional[dict] = None
 
 
 class DecoderLayer(nn.Module):
@@ -717,6 +883,15 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
         self.message_input = MessageAttentionResidual(config)
         # poros.moe.inkling2.visits sets this to stream the decoder; None runs it resident
         self.poros_visit_runner: Any = None
+        # the attention its loaded checkpoint's run recorded, where the switch is unset
+        # (poros.train.compute.RunCompute.checkpoint_attention): "fused" or "eager"; None: the
+        # switch decides
+        self.poros_attention: Optional[str] = None
+        # the fused attention's one path for this model, decided at its first call from every
+        # head size it has ("verdict": model_verdict), told to the run that owns the model
+        # ("decided": a callable, or None); "default": True where the run took the fused
+        # attention by default (default_attention), whose first call must give the kernel
+        self.poros_attention_run: dict = {"verdict": None, "decided": None}
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Module:
@@ -732,6 +907,13 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
         post = tuple(range(c.loop_layer_index_end, c.num_hidden_layers))
         return [(pre, 0), *((core, p) for p in range(c.loop_num_passes)), (post, 0)]
 
+    def _attention_run(self) -> dict:
+        """``poros_attention_run``, with the head sizes this model's attention layers have."""
+        run = self.poros_attention_run
+        if "head_dims" not in run:
+            run["head_dims"] = tuple(sorted({layer.self_attn.head_dim for layer in self.layers}))
+        return run
+
     def build_context(
         self,
         inputs_embeds: torch.Tensor,
@@ -742,6 +924,24 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
         device, dtype = inputs_embeds.device, inputs_embeds.dtype
         if position_ids is None:
             position_ids = torch.arange(seq, device=device).unsqueeze(0)
+        mode = self.poros_attention or ("fused" if fused_attention() else "eager")
+        if mode == "fused":
+            pad = None
+            if (
+                attention_mask is not None
+                and attention_mask.ndim == 2
+                and not bool(attention_mask.all())
+            ):
+                pad = attention_mask.to(device=device)
+            return VisitContext(
+                position_ids=position_ids,
+                full_mask=None,
+                sliding_mask=None,
+                full_distance=None,
+                sliding_distance=None,
+                conv_mask=pad,
+                attention=self._attention_run(),
+            )
         q = torch.arange(seq, device=device)
         distance = q[:, None] - q[None, :]
         allowed = distance >= 0
@@ -785,10 +985,21 @@ class Inkling2LoopTextModel(Inkling2LoopPreTrainedModel):
             raise ValueError("pass exactly one of input_ids and inputs_embeds")
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        hidden = self.final_hidden(inputs_embeds, attention_mask, position_ids)
+        return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden).to(inputs_embeds.dtype))
+
+    def final_hidden(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """The final norm's input: the decoder's visits from ``inputs_embeds``, then the final
+        block attention residual over their block states (poros.metal's block loop runs the norm
+        and the head after it, as ``forward`` does)."""
         ctx = self.build_context(inputs_embeds, attention_mask, position_ids)
         hidden, blocks = self.decode(inputs_embeds, ctx)
-        hidden = self.final_input(_stack(blocks, hidden), hidden)[0]
-        return BaseModelOutputWithPast(last_hidden_state=self.norm(hidden).to(inputs_embeds.dtype))
+        return self.final_input(_stack(blocks, hidden), hidden)[0]
 
     def decode(
         self, hidden: torch.Tensor, ctx: VisitContext
@@ -867,6 +1078,8 @@ class Inkling2LoopForCausalLM(Inkling2LoopPreTrainedModel):
     _tied_weights_keys: dict = {}
     #: poros.moe.prepare: this decoder streams by visits (poros.moe.inkling2.visits)
     poros_visits = True
+    #: poros.metal.pack: what the Mac's pack holds in fp32, as ``cast`` keeps it
+    poros_keep_fp32 = FP32_MODULES
     #: The attention linears Poros adapts by default (with the experts). The message gates,
     #: the residual queries, the sink and the relative-bias projections are not adapted.
     ATTENTION_TARGETS = (

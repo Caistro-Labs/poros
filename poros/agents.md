@@ -59,8 +59,9 @@ Start with `Qwen/Qwen2.5-0.5B-Instruct`. For chat data, take an instruct model.
 - `certified_here`: the built-in recipes of this model certified on this very machine. No model
   list carries memory or speed: quote a figure only from `recipes show`'s `certified`, never an
   estimate.
-- `evidence`: validated: checked, whole or on its first layers; measured: a run of it measured,
-  not checked; same-shape: a validated or measured one's shapes; none: no full check yet (first layers at most).
+- `evidence`: validated: matched standard model (whole or early layers). checked: repeat runs
+  matched, not compared (report as checked, never as validated). measured: run measured, no check.
+  derived: Mac planned from 16 GB M4. same-shape: validated/measured shapes. none: no full check.
 - `cached`: this machine holds what a run needs, so `train` asks no download: the weights in the
   Hub cache, and on a Mac on any disk Poros keeps models on, or their pack there (the 4-bit copy a
   Mac trains from).
@@ -202,6 +203,14 @@ same way, from a row derived from its config that nothing measured. How:
 `eval` on a Mac runs the run's own engine: its checks, the Mac held, the memory guard (`E_OOM`),
 nothing fetched or at full precision. Where Poros keeps the base outside the default Hub cache, the
 `load` line says so with `cache_dir=`.
+
+## Inkling 2 Mini and linear attention
+
+- Inkling: ask the person before `--store ssd` (slow, large file). Never pass `path=fast` or
+  `path=efficient`.
+- Dense Qwen3.5/3.6/3.8 on NVIDIA: suggest `linear_attention=kernel` at 2,048+ tokens and tell
+  them results differ.
+- Docs: `poros agents docs training linear attention` and `poros agents docs moe`.
 
 ## Training without a config file
 

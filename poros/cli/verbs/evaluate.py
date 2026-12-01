@@ -259,7 +259,9 @@ def score(r: runs.Run, adapter: Path, ctx: Context, *, data: Optional[str] = Non
         with t.activity(f"Loading {short}") as act:
             said: list = []  # the host-RAM line, where the run's own measurement stood for it
             trainer = ep.engine(cfg, r.output_dir, said.append)
+            ep.as_trained(trainer, adapter)  # its kernel and loss, before the base is scored
             act.done(views.note("host RAM", said[0]) if said else [])
+        attention = ep.attention_of(trainer, adapter)  # both passes in one attention
         with t.activity(f"Scoring the base · {rows.data.rows} rows") as act:
             base = ep.score(trainer, rows, end)
             act.done([])
@@ -285,7 +287,7 @@ def score(r: runs.Run, adapter: Path, ctx: Context, *, data: Optional[str] = Non
         shape=rows.shape, rows_from=rows.source, rows=rows.data.rows, of=rows.total,
         base=EvalSide(**said["base"]), trained=EvalSide(**said["trained"]),
         change=said["change"], improved=said["improved"], answer_rows=said.get("answer_rows"),
-        turn_end=end if rows.ends else None, **_support(r))
+        turn_end=end if rows.ends else None, attention=attention, **_support(r))
     if asked:
         out.samples = samples
     return out
@@ -310,7 +312,9 @@ def _score_on_loop(r: runs.Run, adapter: Path, ctx: Context, cfg: Any, *,
         with t.activity(f"Loading {short}") as act:
             said: list = []
             trainer = ep.engine(cfg, r.output_dir, said.append)
+            ep.as_trained(trainer, adapter)  # its kernel and loss, before the base is scored
             act.done(views.note("host RAM", said[0]) if said else [])
+        attention = ep.attention_of(trainer, adapter)  # both passes in one attention
         ep.read_loop_rows(trainer, rows, r, cap)
         with t.activity(f"Scoring the base · {rows.rows} rows") as act:
             base = ep.score_loop(trainer, rows)
@@ -326,7 +330,8 @@ def _score_on_loop(r: runs.Run, adapter: Path, ctx: Context, cfg: Any, *,
         shape=None, rows_from=rows.source, rows=rows.rows, of=rows.total,
         base=EvalSide(loss=b), trained=EvalSide(loss=loss),
         change=(loss - b) / b if b and math.isfinite(b) and math.isfinite(loss) else None,
-        improved=sum(o < x for x, o in zip(base.rows, ours.rows)), **_support(r))
+        improved=sum(o < x for x, o in zip(base.rows, ours.rows)), attention=attention,
+        **_support(r))
 
 
 def folder_run(folder: Path, model: str) -> runs.Run:

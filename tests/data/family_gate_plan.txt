@@ -187,7 +187,7 @@ PLAN run qwen3_moe_rc_ref1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 ev
 PLAN run qwen3_moe_rc_fused1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null 
 PLAN run qwen3_moe_rc_ref2 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null moe_expert_compute=reference per_device_batch_size=2 gradient_accumulation_steps=4 
 FAIL  qwen3_moe:refcheck                 rc_ok=1 
-FAIL  qwen3_moe:moe-gate                 rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen3-30B-A3B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len 64 
+FAIL  qwen3_moe:moe-gate                 rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked fused, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen3-30B-A3B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len 64 
 --- olmoe (allenai/OLMoE-1B-7B-0924 @ 6d84c485 trunc 4) DATE
 PASS  olmoe:fetch                        
 FAIL  olmoe:check                        rc=0 model_type= status= (logs/check_olmoe.txt)
@@ -213,7 +213,7 @@ PLAN run olmoe_rc_ref1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_s
 PLAN run olmoe_rc_fused1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null 
 PLAN run olmoe_rc_ref2 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null moe_expert_compute=reference per_device_batch_size=2 gradient_accumulation_steps=4 
 FAIL  olmoe:refcheck                     rc_ok=1 
-FAIL  olmoe:moe-gate                     rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/allenai_OLMoE-1B-7B-0924__trunc4 --loader streamed --lora-dropout 0.05 --seq-l
+FAIL  olmoe:moe-gate                     rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked fused, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/allenai_OLMoE-1B-7B-0924__trunc4 --loader streamed --lora-dropout 0.05 --seq-l
 PLAN run olmoe_resA lora_dropout=0.05 per_device_batch_size=2 gradient_accumulation_steps=4 max_steps=8 seed=42 lora_target_modules=null path=fast save_steps=4 
 FAIL  olmoe:resume                       run A rc=0 or no checkpoint-4 (logs/olmoe_resA.txt)
 --- qwen2_moe (Qwen/Qwen1.5-MoE-A2.7B @ 1a758c50 trunc 4) DATE
@@ -241,7 +241,7 @@ PLAN run qwen2_moe_rc_ref1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 ev
 PLAN run qwen2_moe_rc_fused1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null 
 PLAN run qwen2_moe_rc_ref2 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null moe_expert_compute=reference per_device_batch_size=2 gradient_accumulation_steps=4 
 FAIL  qwen2_moe:refcheck                 rc_ok=1 
-FAIL  qwen2_moe:moe-gate                 rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen1.5-MoE-A2.7B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len
+FAIL  qwen2_moe:moe-gate                 rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked fused, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen1.5-MoE-A2.7B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len
 --- deepseek_v2 (deepseek-ai/DeepSeek-V2-Lite @ 604d5664 trunc 4) DATE
 PASS  deepseek_v2:fetch                  
 FAIL  deepseek_v2:check                  rc=0 model_type= status= (logs/check_deepseek_v2.txt)
@@ -267,7 +267,7 @@ PLAN run deepseek_v2_rc_ref1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 
 PLAN run deepseek_v2_rc_fused1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null 
 PLAN run deepseek_v2_rc_ref2 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null moe_expert_compute=reference per_device_batch_size=2 gradient_accumulation_steps=4 
 FAIL  deepseek_v2:refcheck               rc_ok=1 
-FAIL  deepseek_v2:moe-gate               rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/deepseek-ai_DeepSeek-V2-Lite__trunc4 --loader streamed --lora-dropout 0.05 --s
+FAIL  deepseek_v2:moe-gate               rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked fused, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/deepseek-ai_DeepSeek-V2-Lite__trunc4 --loader streamed --lora-dropout 0.05 --s
 --- qwen3_5_moe (Qwen/Qwen3.6-35B-A3B @ 345d467b trunc 4) DATE
 PASS  qwen3_5_moe:fetch                  
 FAIL  qwen3_5_moe:check                  rc=0 model_type= status= (logs/check_qwen3_5_moe.txt)
@@ -293,7 +293,7 @@ PLAN run qwen3_5_moe_rc_ref1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 
 PLAN run qwen3_5_moe_rc_fused1 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null 
 PLAN run qwen3_5_moe_rc_ref2 lora_dropout=0.05 learning_rate=1e-4 max_steps=100 eval_split=0.0 path=fast seed=42 lora_target_modules=null moe_expert_compute=reference per_device_batch_size=2 gradient_accumulation_steps=4 
 FAIL  qwen3_5_moe:refcheck               rc_ok=1 
-FAIL  qwen3_5_moe:moe-gate               rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen3.6-35B-A3B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len 6
+FAIL  qwen3_5_moe:moe-gate               rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked fused, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/Qwen_Qwen3.6-35B-A3B__trunc4 --loader streamed --lora-dropout 0.05 --seq-len 6
 --- qwen3_5_moe_text (Qwen/Qwen3.6-35B-A3B @ 345d467b text 4) DATE
 PASS  qwen3_5_moe_text:fetch             
 FAIL  qwen3_5_moe_text:check             rc=0 model_type= status= (logs/check_qwen3_5_moe_text.txt)
@@ -332,6 +332,6 @@ FAIL  gemma4_moe:paths                    |
 FAIL  gemma4_moe:repeat                  fast run-to-run differs or did not run (cmp/gemma4_moe_fast__gemma4_moe_rep.txt)
 PASS  gemma4_moe:ran                     every run: the path asked ran, no offload_reason, moe=reference reason~SiLU, expert cache one layer on seq+eff, sized on fast
 SKIP  gemma4_moe:refcheck                the default is the reference experts here (fused cannot run them: )
-FAIL  gemma4_moe:moe-gate                rc=0 parity= PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/google_gemma-4-26B-A4B-it__trunc6 --loader streamed --lora-dropout 0.05 --seq-
+FAIL  gemma4_moe:moe-gate                rc=0 passed= parity= quality= trained= dense_streamed=/ experts asked reference, ran / attention / PLAN gpu timeout -k 30 1200 true TREE/scripts/moe_absolute_gate.py --model MODELS/google_gemma-4-26B-A4B-it__trunc6 --loader streamed --lora-dropout 0.05 --seq-
 end DATE
 FAILS=72

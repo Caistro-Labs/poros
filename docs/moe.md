@@ -64,14 +64,99 @@ naming `store_package` when the config sets it.
   `block_size` on a GPU.
 - **Settings.** `torch_dtype: float16`, an `adam_epsilon` under 2^-39 / sqrt(1 - beta2) (5.75e-11
   at the default beta2) and a learning rate above 1 are refused before anything loads.
-- **Inkling 2 Mini.** Its looped decoder is in the code and not yet validated on a GPU, so it
-  does not train in this release.
+- **Inkling 2 Mini on Linux and Mac.** Poros supports and validates
+  `thinkingmachines/Inkling-2-Mini` on Linux with an NVIDIA GPU, so
+  `poros train thinkingmachines/Inkling-2-Mini --data FILE` runs with no extra flag. It trains the
+  text part and skips both the vision part and the extra multi-token prediction head. It always
+  uses the `sequential` path, and asking for `fast` or `efficient` stops before download with
+  `E_CONFIG`. On a 24 GB card at default settings, a machine with 32 GB of system RAM trains it
+  without swapping. Before downloading, Poros checks free system RAM, as explained in
+  [Host RAM](training.md#host-ram). If memory is too low, it refuses and suggests keeping the
+  experts in a file on a local SSD with `--store ssd:/path`, which uses far less RAM but runs much
+  slower. On a Mac, it trains without opting into unvalidated models (`--unvalidated`) and appears
+  in `poros models`. On a 16 GB M4 Mac its catalog grade is `checked`, not `validated`: repeated
+  runs matched, but full validation has not run on a Mac. Measurements on a 16 GB M4 cover
+  128-token rows, while 512-token rows train unmeasured at the edge of memory. Other Macs use
+  settings derived from the 16 GB M4, and Poros refuses 8 GB Macs because the model is too large.
+- **Inkling 2 Mini on cards with less free memory.** When you leave the manual expert cache limit
+  (`moe_expert_cache_gib`) unset, Poros sizes the expert cache to the GPU memory that is free. It
+  plans these runs from measured runs at 512 and 1,024 tokens on an RTX 4090 with part of its
+  memory in use. Poros has no measured runs on a real 16 GB or 12 GB card yet, so it plans other
+  GPU models from an estimate. If a card has too little free memory, Poros refuses the run before
+  download. On a card that is not fully free, rows longer than 1,024 tokens (such as
+  `--seq-len 4096`) have not been measured, so Poros plans from an estimate and prints a warning.
+- **Inkling 2 Mini attention.** Long rows need less GPU memory on NVIDIA GPUs because the attention
+  kernel never builds the full tokens-by-tokens matrix, and it turns on automatically after a card
+  check. Training matches standard attention: over 100 updates, loss fell the same way and its
+  difference averaged about a tenth of standard attention's run-to-run noise. Force it on or off
+  with `POROS_INKLING_ATTENTION=fused` or `=eager` (a resume or eval keeps its checkpoint's choice).
 - **Host RAM.** Without the SSD store the experts wait in host RAM: [Host
   RAM](training.md#host-ram).
 - **Router aux loss.** A model whose config sets `output_router_logits` trains on the sequential
   path.
 - **transformers 5.13 to 5.22.** The MoE route is tested on these; Poros installs 5.20 to 5.22.
   An older release is refused and a newer one warns.
+
+## Memory and speed
+
+Every table entry is a measured `poros train` run from the benchmark logs, with no estimates:
+`defaults` means plain `poros train MODEL --data FILE`, and recipe `name` refers to a built-in
+recipe from `poros recipes`. GPU memory shows peak memory allocated by the run (rounded up to one
+decimal place as Poros prints it), while System RAM shows peak host RAM and appears as a dash on
+Macs where memory is shared. MoE runs keep most experts in system RAM by default (or on an SSD with
+`--store ssd:/path`), so the System RAM column matters as much as GPU memory. NVIDIA runs train 8
+rows per update, while most Mac runs train 1.
+
+<!-- table:measured-start -->
+### Qwen/Qwen3-30B-A3B-Instruct-2507
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | recipe `mac-moe` | 9.1 | - | 18.5 | 1 |
+| RTX 4090 (24 GB) | 256 | recipe `moe-30b-8gb` | 5.1 | 6.8 | 15.6 | 8 |
+| RTX 4090 (24 GB) | 512 | recipe `moe-30b-ssd` | 19.1 | 10.1 | 4.2 | 8 |
+| RTX 4090 (24 GB) | 512 | recipe `moe-30b` | 8.3 | 19.8 | 4.6 | 8 |
+
+### Qwen/Qwen3-Coder-30B-A3B-Instruct
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 7.9 | - | 23.4 | 1 |
+
+### Qwen/Qwen1.5-MoE-A2.7B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 4.3 | - | 9.9 | 1 |
+
+### allenai/OLMoE-1B-7B-0924
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 4.2 | - | 3.9 | 1 |
+
+### deepseek-ai/DeepSeek-V2-Lite
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 4.2 | - | 10.6 | 1 |
+
+### google/gemma-4-26B-A4B-it
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 7.4 | - | 20.7 | 1 |
+
+### thinkingmachines/Inkling-2-Mini
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 10.4 | - | 30.0 | 1 |
+| RTX 4090 (24 GB) | 512 | defaults | 16.3 | 19.9 | 12.0 | 8 |
+| RTX 4090 (24 GB) | 1024 | defaults | 15.3 | 20.5 | 16.9 | 8 |
+
+For a card not listed, `poros train MODEL --data <file>` checks the run on your card before anything downloads. The runs are in the [benchmark logs](https://github.com/Caistro-Labs/poros-benchmarks).
+<!-- table:measured-end -->
 
 ## Next
 

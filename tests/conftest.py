@@ -398,6 +398,34 @@ def _cpu_bf16_backward_refused():
 
 
 @pytest.fixture
+def inkling_carried(monkeypatch):
+    """Inkling 2 Mini as a carried MoE family Poros has not validated (registry status target), for
+    one test, whatever the built-in registry says of it. The carried-family route (--unvalidated
+    for a MoE family, the on-card check, the visit witness, the Mac's looped route on assertion)
+    has Inkling as its only family, so its tests take Inkling as their stand-in: they test that
+    route whether or not Inkling itself is validated."""
+    import dataclasses
+
+    import poros.core.arch_registry as registry
+
+    for name in ("inkling2_loop", "inkling2_loop_text"):
+        spec = dataclasses.replace(registry._BUILTIN_ARCHITECTURES[name], status="target", parity="")
+        monkeypatch.setitem(registry._BUILTIN_ARCHITECTURES, name, spec)
+        monkeypatch.setitem(registry._ARCHITECTURES, name, spec)
+
+
+@pytest.fixture
+def registry_on_a_mac(monkeypatch):
+    """The registry reads this process as a Mac (``poros.core.arch_registry._on_a_mac``), for a
+    test of the Mac's path that runs on Linux: the built-in entries as they are, and a family
+    validated on CUDA alone (``ArchSpec.mac`` False) reads as target, as on a Mac. Nothing else
+    reads the patched platform."""
+    import poros.core.arch_registry as registry
+
+    monkeypatch.setattr(registry, "_on_a_mac", lambda: True)
+
+
+@pytest.fixture
 def cpu_bf16_backward(record_property):
     """For a test that trains a bf16 model on the CPU. Some CPUs' oneDNN refuses a bf16 backward
     ("DNNL does not support bf16/f16 backward on the platform with avx2_vnni_2": a Core Ultra 9

@@ -22,6 +22,7 @@ model takes, and the architecture gate for the type config.json gives.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -60,18 +61,33 @@ def path_refusal_error(config: Any, model_json: Optional[dict]) -> Optional[Poro
     return None
 
 
+def _the_loads_config(model_name_or_path: str, revision: Optional[str]) -> Optional[dict]:
+    """config.json as this load reads it: the snapshot fetched for it already (poros train's
+    decision at the load: streamed_load.held), else the model's file (read_model_config)."""
+    from pathlib import Path
+
+    from poros.plan.configs import read_config, read_model_config
+
+    # nothing is held unless the streamed loader fetched it, so where it is not imported (a
+    # torch-free process) none is
+    loader = sys.modules.get("poros.train.streamed_load")
+    snapshot = loader.held(model_name_or_path, revision) if loader is not None else None
+    if snapshot is not None:
+        return read_config(Path(snapshot) / "config.json")
+    return read_model_config(model_name_or_path, revision)
+
+
 def on_cuda(config: Any, device: Any, model_name_or_path: str, *, check_fit: bool = True,
             check_host_ram: bool = True, at_any_length: bool = False) -> Startup:
     """A CUDA run's checks before the download (the module docstring's 1-4). ``at_any_length``:
     the load leaves the fit at a length to train(), so only a run that fits at no length is
     refused here (``fit.at_no_length``)."""
     from poros.core import card
-    from poros.core.arch_registry import registry_type, validated_arch_types
-    from poros.plan.configs import read_model_config
+    from poros.core.arch_registry import moe_route_types, registry_type
     from poros.preflight import fit
 
     card.check(config, device)  # this card runs what the config asks, or a refusal
-    model_json = read_model_config(model_name_or_path, config.model_revision)
+    model_json = _the_loads_config(model_name_or_path, config.model_revision)
     said = config.path_reason  # decided before here (poros train says that one itself)
     config.apply_cuda_defaults(model_json)
     err = path_refusal_error(config, model_json)
@@ -83,7 +99,7 @@ def on_cuda(config: Any, device: Any, model_name_or_path: str, *, check_fit: boo
     # not a fit's remedy (the arch gate in route, for the models config.json names).
     start = Startup(model_json=model_json)
     start.dense_mt = registry_type(model_json) if model_json else None
-    if start.dense_mt is not None and start.dense_mt not in validated_arch_types("moe"):
+    if start.dense_mt is not None and start.dense_mt not in moe_route_types():
         require_arch(start.dense_mt, config.blockwise_arch_check)
         start.arch_checked = True
         # a dense run adapted to fit, as `poros train`'s gate adapts it, then its refusals
@@ -103,7 +119,11 @@ def route(trainer: Any, model_name_or_path: str, start: Startup) -> str:
     model's architecture gated (a definitively resolved ``model_type`` only: anything
     unresolvable, offline, gated or trust_remote_code, falls through to the post-load gate)."""
     from poros import metal
-    from poros.core.arch_registry import validated_arch_types
+    from poros.core.arch_registry import (
+        asserted_moe_types,
+        carried_moe_types,
+        validated_arch_types,
+    )
     from poros.preflight.arch import cheap_model_type
 
     config = trainer.config
@@ -111,14 +131,23 @@ def route(trainer: Any, model_name_or_path: str, start: Startup) -> str:
     # model_type; refusing an unvalidated arch after a 140 GB pull wastes the user's disk,
     # bandwidth, and hour.
     pre_mt = cheap_model_type(model_name_or_path, config.model_revision)
+    trainer._routed_type = pre_mt  # the family this route decided on (a Mac's setup holds to it)
     if trainer._metal and pre_mt is not None:
-        from poros.moe.carried import declares_visits
+        from poros.core.arch_registry import arch_status
 
-        if declares_visits(pre_mt):  # whatever its status or assertion: not on a Mac
+        # A looped decoder whose visits the Mac's path runs (poros.metal.runs_visits) reaches
+        # its visit setup where it is validated or its user asserts it (an unvalidated family's
+        # consent); not asserted, it meets the not-validated refusal in every
+        # blockwise_arch_check mode, as a carried family does off a Mac. Any other looped
+        # decoder is refused here, whatever its status, in poros.metal.settle's words.
+        if metal.refuses_looped(pre_mt):
             from poros.preflight.arch import LoopedOnAMacError, mac_looped, mac_looped_fix
 
             raise LoopedOnAMacError(f"{model_name_or_path} ({pre_mt}): {mac_looped(pre_mt)}.",
                                     remediation=mac_looped_fix(pre_mt))
+        if (metal.declares_visits_of(pre_mt)
+                and arch_status(pre_mt) not in ("user_asserted", "validated")):
+            require_arch(pre_mt, "error")
     if config.moe_expert_format is not None and pre_mt is not None:
         from poros.moe.inkling2.formats import FAMILIES
 
@@ -127,11 +156,33 @@ def route(trainer: Any, model_name_or_path: str, start: Startup) -> str:
                 f"moe_expert_format: {config.moe_expert_format} says how Inkling 2 Mini's "
                 f"experts are held; {model_name_or_path} ({pre_mt}) has no such choice.",
                 remediation="Leave moe_expert_format unset.")
+    # A MoE family Poros carries but has not validated takes its own route on its user's
+    # assertion (poros.moe.card_check runs first), and is never sent down the dense one: not
+    # asserted, it is refused in every blockwise_arch_check mode. Off a Mac only.
+    carried = not trainer._metal and pre_mt in carried_moe_types()
+    own = carried and pre_mt in asserted_moe_types()
+    from poros.moe.carried import CARRIED
+
+    if not trainer._metal and pre_mt in CARRIED and (own or pre_mt in validated_arch_types("moe")):
+        # a family Poros carries its own code for (poros.moe.carried), asserted or validated: its
+        # own rules (config, tensor names, one expert format) refuse here, before the download;
+        # the assertion lifts its not being validated alone, and only an asserted run takes the
+        # on-card check (poros.moe.card_check)
+        from poros.preflight.arch import CarriedRefusedError, carried_refusal
+
+        why = carried_refusal(model_name_or_path, pre_mt, config.model_revision)
+        if why:
+            raise CarriedRefusedError(f"{model_name_or_path} ({pre_mt}): {why}.")
     # What the compute refuses, refused here, before the download: never after the load.
-    trainer.compute.preflight("moe" if pre_mt in validated_arch_types("moe") else "dense",
+    trainer.compute.preflight("moe" if pre_mt in validated_arch_types("moe") or own else "dense",
                               start.model_json, pre_mt)
-    if pre_mt in validated_arch_types("moe"):
+    if pre_mt in validated_arch_types("moe") or own:
+        # the asserted family this read found, carried to the load: the trainer does not read
+        # config.json again to decide whether the check runs (a second read can fail)
+        trainer._routed_asserted = pre_mt if own else None
         return "moe"
+    if carried:
+        require_arch(pre_mt, "error")
     if (trainer._metal and pre_mt is not None and pre_mt not in validated_arch_types()
             and metal.has_experts(model_name_or_path, config.model_revision)):
         # A family no one has validated still runs as what it is, on the user's assertion.
@@ -237,9 +288,10 @@ def moe_settings_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]
 
 
 def moe_on_cuda(config: Any, *, check_fit: bool = True, check_host_ram: bool = True,
-                at_any_length: bool = False) -> None:
+                at_any_length: bool = False, attention: Optional[str] = None) -> None:
     """A MoE run's fit before its load: the path adapts whatever the checks, and each check runs
-    on its own flag (``fit.gate``, entry ``moe``); ``at_any_length`` as ``on_cuda``'s."""
+    on its own flag (``fit.gate``, entry ``moe``); ``at_any_length`` as ``on_cuda``'s;
+    ``attention``: a looped decoder's decided attention, which the plan judges."""
     from poros.core.arch_registry import registry_type
     from poros.plan.configs import read_model_config
     from poros.preflight import fit
@@ -247,9 +299,10 @@ def moe_on_cuda(config: Any, *, check_fit: bool = True, check_host_ram: bool = T
     model_config = read_model_config(config.model_name_or_path, config.model_revision)
     store_room(config, model_config)
     model_type = registry_type(model_config) if model_config else None
-    fit.gate(config, model_type, model_config,
-             entry="moe", check_fit=check_fit, check_host_ram=check_host_ram, say=logger.warning)
-    if at_any_length and (err := fit.at_no_length(config, model_type, model_config, entry="moe")):
+    fit.gate(config, model_type, model_config, entry="moe", check_fit=check_fit,
+             check_host_ram=check_host_ram, say=logger.warning, attention=attention)
+    if at_any_length and (err := fit.at_no_length(config, model_type, model_config, entry="moe",
+                                                  attention=attention)):
         raise err
 
 

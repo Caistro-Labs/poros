@@ -18,6 +18,12 @@ import torch
 
 from poros.sss.format import SssFile, SyncFileSource
 
+# Why a run that was to keep loop layers on the GPU reads
+# every layer from the SSD instead (stats' fallback_reason, ran_compute's
+# mac_kept_layers_fallback).
+KEEP_FELL_BACK = ("allocating {count} of the loop layers on the GPU ran out of memory ({error}); "
+                  "none kept on the GPU, all layers read from the SSD")
+
 
 def sync(device: torch.device) -> None:
     if device.type == "mps":
@@ -68,14 +74,57 @@ class FileLayers:
         self.landing = landing.pin_memory() if device.type == "mps" else landing
         self.reader = ThreadPoolExecutor(1, thread_name_prefix="poros-read")
         self.reading = self.in_slot = self.landed = None
+        # Layers held on the device for the whole run in their own slabs (``keep``): a looped
+        # decoder's loop layers, which a microstep would otherwise read at every visit. None
+        # kept, as every other run, and nothing here differs from a source without them.
+        self.kept: dict[int, torch.Tensor] = {}
+        self.fallback_reason: str | None = None  # why keep() kept none it was asked for
         self._stats = dict(reads=0, prefetch_hits=0, sync_reads=0, prefetch_dropped=0,
                            bytes_read=0, blocked_s=0.0, steps=0, cache_hits=0, cache_bytes=0)
+
+    def keep(self, layers) -> list[int]:
+        """Hold ``layers`` on the device, each in a slab of its own, read once now (verified as
+        every first read is): ``acquire`` then serves them with no read (counted as the host
+        cache's hits are, ``cache_hits``) and ``prefetch`` never reads them. The same bytes as
+        the slot would hold, so nothing a layer computes changes. Each slab is allocated before
+        its read; where the device has no room for one, every slab kept so far is freed, so the
+        update keeps the room it was planned with, and the run streams every layer as without
+        them, saying why (``fallback_reason``). Returns the layers kept."""
+        if self.reading is not None:  # what a prefetch is landing: let it land, then drop it
+            self.reading.result()
+        self.reading = self.landed = None
+        layers = [layer for layer in layers if layer not in self.kept]
+        asked = len(self.kept) + len(layers)
+        try:
+            for layer in layers:
+                n = self.source.nbytes((layer, 0))
+                slab = torch.empty(n, dtype=torch.uint8, device=self.device)
+                self.source.read_into((layer, 0), self.landing[:n])
+                slab.copy_(self.landing[:n])
+                self.kept[layer] = slab
+                if self.in_slot == layer:
+                    self.in_slot = None
+                self._stats["reads"] += 1
+                self._stats["sync_reads"] += 1
+                self._stats["bytes_read"] += n
+        except (torch.OutOfMemoryError, RuntimeError) as exc:
+            from poros.metal.watchdog import is_mps_oom
+
+            if not (isinstance(exc, torch.OutOfMemoryError) or is_mps_oom(exc)
+                    or "out of memory" in str(exc)):
+                raise
+            self.kept.clear()
+            slab = None  # noqa: F841 - the one allocated last goes too
+            if self.device.type == "mps":
+                torch.mps.empty_cache()
+            self.fallback_reason = KEEP_FELL_BACK.format(count=asked, error=type(exc).__name__)
+        return sorted(self.kept)
 
     def _warm(self, layer: int) -> bool:
         return layer == self.in_slot
 
     def prefetch(self, layer: int) -> None:
-        if layer == self.landed or self._warm(layer):
+        if layer == self.landed or self._warm(layer) or layer in self.kept:
             return
         if self.landed is not None:  # read ahead for a layer the loop did not ask for next
             self._stats["prefetch_dropped"] += 1
@@ -84,6 +133,14 @@ class FileLayers:
         self.landed = layer
 
     def acquire(self, layer: int) -> torch.Tensor:
+        if layer in self.kept:  # held on the device: no read
+            sync(self.device)
+            slab = self.kept[layer]
+            self._stats["reads"] += 1
+            self._stats["cache_hits"] += 1
+            self._stats["bytes_read"] += slab.numel()
+            self._stats["cache_bytes"] += slab.numel()
+            return slab
         slab = self.slot[: self.source.nbytes((layer, 0))]
         if self._warm(layer):
             sync(self.device)
@@ -109,8 +166,9 @@ class FileLayers:
     def stats(self) -> dict:
         """``SsdSource.stats``' counters and setup, as they are here: one layer read ahead
         (``depth``), buffered reads on one reader thread into one landing (``ring_bytes``),
-        nothing page-locked for CUDA, no host cache."""
+        nothing page-locked for CUDA, no host cache but the layers kept on the device
+        (``keep``; ``cache`` says whether any is)."""
         return {**self._stats, "depth": 1, "direct": False, "pinned": False, "pinned_bytes": 0,
                 "chunk_bytes": self.landing.numel(), "ring_bytes": self.landing.numel(),
-                "cache": False, "trace_len": 0, "recording": False, "compute_s_per_read": None,
-                "fallback_reason": None}
+                "cache": bool(self.kept), "trace_len": 0, "recording": False,
+                "compute_s_per_read": None, "fallback_reason": self.fallback_reason}

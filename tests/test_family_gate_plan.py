@@ -62,7 +62,8 @@ def test_every_recorded_row_runs_as_recorded(tmp_path):
 def test_a_looped_decoder_s_paths_are_its_refusals_and_the_sequential_run(tmp_path):
     """A row whose decoder declares visits (here: planned as one) has no block-major training
     run: efficient and fast each run to be refused, path unset runs twice (sequential, with its
-    reason), resume runs on the sequential path, and the streamed-vs-resident gate still runs."""
+    reason); its fused default's checks (the reference experts twice, the fused-against-reference
+    check) and resume run on the sequential path, and the streamed-vs-resident gate still runs."""
     rows = sections(plan(tmp_path, FG_PLAN_VISITS="inkling2_loop", FG_FAMILIES="inkling2_loop"))
     lines = rows["inkling2_loop"].splitlines()
     runs = [line for line in lines if line.startswith("PLAN run ")]
@@ -72,17 +73,27 @@ def test_a_looped_decoder_s_paths_are_its_refusals_and_the_sequential_run(tmp_pa
         "inkling2_loop_fast",
         "inkling2_loop_seq",
         "inkling2_loop_rep",
+        "inkling2_loop_mref_seq",
+        "inkling2_loop_mref_rep",
+        "inkling2_loop_rc_ref1",
+        "inkling2_loop_rc_fused1",
+        "inkling2_loop_rc_ref2",
         "inkling2_loop_resA",
     ]
     assert "path=efficient" in runs[0] and "path=fast" in runs[1]
     assert not any("path=" in r for r in runs[2:])  # unset: the run decides, and says why
-    assert any(
-        line.startswith("PLAN expect inkling2_loop_seq ran=sequential path_reason~")
-        for line in lines
-    )
+    seq = [line for line in lines if line.startswith("PLAN expect inkling2_loop_seq ")]
+    assert len(seq) == 1 and seq[0].startswith(
+        "PLAN expect inkling2_loop_seq ran=sequential path_reason~")
+    # a looped decoder's sequential loop sizes its expert cache after update 1: never the plain
+    # sequential loop's one layer, so the gate does not ask for it
+    assert "cache=" not in seq[0]
     assert any("inkling2_loop:refused:eff" in line for line in lines)
     assert any("inkling2_loop:refused:fast" in line for line in lines)
     assert any("moe_absolute_gate.py" in line for line in lines)  # streamed vs resident
+    assert all("moe_expert_compute=reference" in r for r in runs[4:6])
+    mref = [line for line in lines if line.startswith("PLAN expect inkling2_loop_mref_seq ")]
+    assert len(mref) == 1 and "ran=sequential moe=reference reason=none" in mref[0]
 
 
 def test_every_recorded_row_is_still_a_row(tmp_path):
@@ -98,11 +109,13 @@ def test_refused_reads_a_refusal_and_nothing_else(tmp_path):
 
     helper = ROOT / "scripts" / "family_gate" / "refused.py"
     words = "reruns its middle layers"
-    err = {
+    err = {  # poros.error.v1 as poros train --json prints it: its fields under "error"
         "schema": "poros.error.v1",
-        "code": "E_CONFIG",
-        "exit_code": 2,
-        "message": f"path: fast trains block-major, which cannot ... with a decoder that {words}",
+        "error": {
+            "code": "E_CONFIG",
+            "exit_code": 2,
+            "message": f"path: fast trains block-major, which cannot ... with a decoder that {words}",
+        },
     }
     log = tmp_path / "log.txt"
     log.write_text("starting\n" + json.dumps(err) + "\n")
@@ -148,3 +161,14 @@ def test_a_looped_row_fails_without_streamed_against_resident(tmp_path):
     assert len(other) == 1 and other[0].startswith("SKIP")  # unchanged for every other MoE row
     unrun = _moe_gate(tmp_path, "inkling2_loop", FG_PLAN_VISITS="inkling2_loop", FG_CHECKS="paths")
     assert len(unrun) == 1 and unrun[0].startswith("FAIL") and "not run" in unrun[0]
+
+
+def test_the_streamed_against_resident_gate_runs_the_row_s_expert_compute(tmp_path):
+    """moe-gate's two arms ask for the expert compute the row expects its runs to take: fused for
+    a moe=fused row (the looped one included), reference for gemma4_moe's GELU experts. (The
+    planned command goes to the row's moe-gate log, as the run's output would.)"""
+    plan(tmp_path, FG_PLAN_VISITS="inkling2_loop", FG_FAMILIES="inkling2_loop,qwen3_moe,gemma4_moe")
+    for key, want in (("inkling2_loop", "fused"), ("qwen3_moe", "fused"),
+                      ("gemma4_moe", "reference")):
+        said = (tmp_path / "out" / "logs" / f"{key}_moe_gate.txt").read_text()
+        assert "moe_absolute_gate.py" in said and f"--expert-compute {want} " in said, (key, said)

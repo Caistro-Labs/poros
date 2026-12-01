@@ -200,7 +200,10 @@ def test_the_fused_default_plans_from_peft_module_receipts_as_an_estimate():
     rtx5090 = PlanGpu(name="NVIDIA GeForce RTX 5090", total_gib=31.84, free_gib=31.0,
                       source="spec")
     peft = _plan(_cfg("Qwen/Qwen2.5-32B", **DENSE_RECEIPTS), entry="dense", gpu=rtx5090)
-    fused = _plan(_cfg("Qwen/Qwen2.5-32B", **{**DENSE_RECEIPTS, "fused_compute": None}),
+    # the tables on the GPU, as the PEFT receipt ran them (left unset, the check now moves them
+    # to host RAM here: the fused bound's reserved peak is past this card's free memory)
+    fused = _plan(_cfg("Qwen/Qwen2.5-32B", **{**DENSE_RECEIPTS, "fused_compute": None,
+                                              "offload_embeddings_and_head": False}),
                   entry="dense", gpu=rtx5090)
     assert peft.peak_vram_allocated.source == "measured"
     assert fused.peak_vram_allocated.source == "estimated"
@@ -650,3 +653,16 @@ def test_the_plan_refuses_a_card_poros_train_refuses(monkeypatch, tmp_path):
     p = shared.plan_for("Qwen/Qwen2.5-0.5B", Context(cwd=tmp_path, fixed_gpu=t4,
                                                      fixed_cached=frozenset()))
     assert p.fits is False and p.fit_basis.startswith("refused on this card")
+
+
+def test_no_cell_carries_a_method_on_a_figure_another_card_takes():
+    """poros.plan.make gives its own method to a figure it carries from another card's cell
+    (_OTHER_GPU: the host RAM): a cell field there with a method of its own would raise a
+    TypeError in every plan on another card, so none has one (the method goes in the receipt the
+    field points at)."""
+    from poros.plan import cells as plan_cells
+    from poros.plan import make
+
+    bad = [(c["id"], n) for c in plan_cells.CELLS for n in make._OTHER_GPU
+           if "method" in c["fields"].get(n, {})]
+    assert not bad, bad

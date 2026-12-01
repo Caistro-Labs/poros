@@ -180,7 +180,7 @@ def test_a_question_on_a_mac_is_only_among_what_it_trains(ctx, capsys):
     assert [c["value"] for c in q["choices"]] == ["Qwen/Qwen2.5-32B", "Qwen/Qwen2.5-32B-Instruct",
                                                   "Qwen/Qwen3-32B"]
     code, obj = as_json(["train"], ctx, capsys)
-    assert len(obj["questions"][0]["choices"]) == 22
+    assert len(obj["questions"][0]["choices"]) == 23
 
 
 def test_planning_for_a_card_from_a_mac_stays_cuda(tmp_path):
@@ -203,7 +203,8 @@ def test_machine_is_ready_and_checks_the_mac(ctx, capsys):
     assert checks["GPU"] == M4.name and checks["macOS"] == "27.2 (26B123)"
     assert checks["Unified memory"] == "17.2 GB, 12.7 GB of it for the GPU"
     assert checks["Disk Ext"] == "283.1 GB free" and checks["Models"] == (
-        "DeepSeek, Gemma3, Gemma4, OLMoE, Qwen1.5, Qwen2.5, Qwen3, Qwen3.5, Qwen3.6, Qwen3.8")
+        "DeepSeek, Gemma3, Gemma4, Inkling, OLMoE, Qwen1.5, Qwen2.5, Qwen3, Qwen3.5, Qwen3.6, "
+        "Qwen3.8")
     assert "CUDA" not in checks and "bitsandbytes" not in checks
 
 
@@ -292,17 +293,35 @@ def test_an_intel_mac_has_no_gpu_to_train_on(tmp_path, capsys, monkeypatch):
     assert code == 5 and "Apple silicon" in text and not BANNED.search(text)
 
 
-def test_models_lists_all_in_json_and_only_what_trains_for_a_person(ctx, capsys):
+def test_models_lists_all_in_json_and_only_what_trains_for_a_person(ctx, capsys, monkeypatch):
+    from poros.cli.sheets.listings import ON_ASSERTION_WORDS
+    from poros.metal import table as mac_table
+
+    def no_fetch(model_id):
+        raise AssertionError(f"models read {model_id}'s config")
+
+    monkeypatch.setattr(mac_table, "_config", no_fetch)  # the list reads no model's config
     code, obj = as_json(["models"], ctx, capsys)
-    assert len(obj["models"]) == 23 and code == 0
+    assert len(obj["models"]) == 24 and code == 0
     by_id = {m["id"]: m for m in obj["models"]}
     assert by_id[BASE7]["evidence"] != "absent" and "here" not in by_id[BASE72]
     assert by_id["Qwen/Qwen2.5-72B-Instruct"]["certified_here"] == ["mac-72b"]
     assert by_id[INSTRUCT7]["evidence"] == "same-shape"
     assert by_id["deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"]["evidence"] == "absent"
+    # its checked row on this Mac: listed, trained and fetched as any model the table trains
+    assert by_id["thinkingmachines/Inkling-2-Mini"]["evidence"] == "checked"
     code, text = as_person(["models"], ctx, capsys)
-    assert "Qwen2.5-72B" in text and "Qwen3-32B" in text and "22 train here" in text
+    assert "Qwen2.5-72B" in text and "Qwen3-32B" in text and "23 train here" in text
     assert "A3B" in text and "R1-Distill" not in text and "1 more do not" in text
+    (line,) = [x for x in text.splitlines() if "Inkling-2-Mini" in x]
+    assert ON_ASSERTION_WORDS not in line
+    from poros.cli.sheets.listings import models_listing
+
+    (item,) = [i for i in models_listing(ctx).items if i.text.startswith("Inkling-2-Mini ")]
+    assert item.actions == [("enter", "train", ["train", "Inkling-2-Mini"]),
+                            ("ctrl-g", "download", ["models", "get", "Inkling-2-Mini"])]
+    code, obj = as_json(["models", "get", "thinkingmachines/Inkling-2-Mini"], ctx, capsys)
+    assert code == 2 and obj["questions"][0]["id"] == "download", obj
 
 
 def test_models_get_goes_to_the_store_and_refuses_what_a_mac_does_not_train(ctx, capsys, mac):
@@ -1004,7 +1023,8 @@ def test_a_mac_offers_only_recipes_it_would_run(ctx):
 def test_lists_are_what_this_mac_trains_and_a_first_run_is_the_small_one(ctx):
     from poros.cli import sheets
 
-    assert len(sheets.listings.models_listing(ctx).items) == 22
+    # 22 with a row, and Inkling 2 Mini on its user's assertion (a row derived when asserted)
+    assert len(sheets.listings.models_listing(ctx).items) == 23
     assert sheets.fit.recommended(ctx)[0] == "Qwen2.5-0.5B-Instruct"
 
 

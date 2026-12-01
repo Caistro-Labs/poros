@@ -73,10 +73,12 @@ def test_a_refusal_at_the_trained_length_raises_before_the_data(on_a_4090, monke
         PorosTrainer._fit_at_length(t)
 
 
-def _decided(model, seq):
-    """A config as a load at ``seq`` leaves it: CUDA defaults, then the fit's own choices."""
+def _decided(model, seq, **placed):
+    """A config as a load at ``seq`` leaves it: CUDA defaults, then the fit's own choices;
+    ``placed``: what a load placed already (the tables), as set."""
     mc = read_model_config(model, None)
-    cfg = PorosConfig(model_name_or_path=model, quantization="nf4", lora_rank=16, lora_alpha=32)
+    cfg = PorosConfig(model_name_or_path=model, quantization="nf4", lora_rank=16, lora_alpha=32,
+                      **placed)
     cfg.max_seq_length = seq
     cfg.apply_cuda_defaults(mc)
     fit.check(cfg, fit.planner_here("qwen2", mc, entry="dense"))
@@ -96,7 +98,9 @@ def test_a_longer_length_at_train_picks_the_path_a_load_at_it_picks(on_a_4090, s
     tables = loaded.offload_embeddings_and_head
     loaded.max_seq_length = seq
     PorosTrainer._fit_at_length(t)
-    assert loaded.path == _decided("Qwen/Qwen2.5-7B", seq).path
+    # the tables stay where the load put them, so the path a load at seq takes with them there
+    assert loaded.path == _decided("Qwen/Qwen2.5-7B", seq,
+                                   offload_embeddings_and_head=tables).path
     assert loaded.offload_embeddings_and_head == tables  # placed at the load: stays
 
 

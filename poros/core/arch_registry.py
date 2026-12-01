@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,6 +46,10 @@ class ArchSpec:
 
     `entry` is the training path the status covers: "dense" (``PorosTrainer``'s blockwise
     forward) or "moe" (``poros.moe``, which ``PorosTrainer`` routes to).
+
+    `mac`: whether a "validated" status holds on a Mac too (the Mac's own path, poros.metal).
+    False: validated on CUDA only; on a Mac the family reads as "target" (``status_here``)
+    until a run of the Mac's path validates it, so a Mac still asks for ``--unvalidated``.
     """
 
     model_type: str
@@ -56,6 +61,7 @@ class ArchSpec:
     # projector), by name. LoRA's "all-linear" default adapts them too; their adapters train
     # nothing on either loop, which the trainer checks after the first update.
     text_unreached: Tuple[str, ...] = ()
+    mac: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +81,11 @@ class ArchSpec:
 # bit), and the whole-model runs beside it.
 EVIDENCE = "docs/validation/int/4090/round3/fg7_RESULT.txt"
 WHOLE_MODELS = "docs/validation/int/4090/logs/fg_whole_*"
+# Inkling 2 Mini's own: its family gate row on the whole model (RTX 4090), the oracle on real
+# weights, and the run sheet's whole-model steps on a larger card.
+INKLING_EVIDENCE = "docs/validation/int/4090/inkling2/README.md"
+# On a Mac: whole-model runs on the 16 GB M4.
+INKLING_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/inkling2/README.md"
 
 _ARCHITECTURES: Dict[str, ArchSpec] = {
     "qwen2": ArchSpec("qwen2", "validated", "0.00e+00",
@@ -169,18 +180,20 @@ _ARCHITECTURES: Dict[str, ArchSpec] = {
         entry="moe",
     ),
     # Inkling 2 Mini: a looped decoder (its middle layers run once per pass) that Poros carries
-    # itself (poros.moe.inkling2); not validated until its family gate runs on a GPU.
+    # itself (poros.moe.inkling2), validated on CUDA through the family gate's looped row on the
+    # whole model. On a Mac it trains without --unvalidated: the catalog's 16 GB M4 row is
+    # checked by a repeat gate on the whole model; no direct gate has run (INKLING_MAC_EVIDENCE).
     "inkling2_loop": ArchSpec(
-        "inkling2_loop", "target", "",
+        "inkling2_loop", "validated", "0.00e+00",
         "Inkling 2 Mini, through poros.moe with Poros's own decoder, text only: the vision "
-        "tower and the multi-token-prediction head are left behind. Not validated yet: no "
-        "GPU run has checked it",
+        "tower and the multi-token-prediction head are left behind. Inkling-2-Mini (whole): "
+        f"{INKLING_EVIDENCE}",
         entry="moe",
     ),
     "inkling2_loop_text": ArchSpec(
-        "inkling2_loop_text", "target", "",
-        "Text decoder of the inkling2_loop wrapper: what model.config says once loaded. Not "
-        "validated yet",
+        "inkling2_loop_text", "validated", "0.00e+00",
+        "Text decoder of the inkling2_loop wrapper: what model.config says once loaded. "
+        f"Inkling-2-Mini (whole): {INKLING_EVIDENCE}",
         entry="moe",
     ),
 }
@@ -351,10 +364,15 @@ def registry_type(config: Any) -> Optional[str]:
     text = field(config, "text_config") or config
     if model_type in ("gemma4", "gemma4_text") and field(text, "enable_moe_block"):
         return "gemma4_moe"
-    if model_type in ("gemma4", "gemma4_text") and any(
-            (field(text, k) or 0) > 0
-            for k in ("hidden_size_per_layer_input", "num_kv_shared_layers")):
-        return "gemma4_per_layer"
+    if model_type in ("gemma4", "gemma4_text"):
+        sizes = [field(text, k) for k in ("hidden_size_per_layer_input", "num_kv_shared_layers")]
+        # a size that is not a number names no variant: unknown, which the ordinary
+        # architecture refusal refuses. Only where the release's comparison raised (a non-empty
+        # string, list or dict): an empty one read as 0 there, and still does
+        if any(v and not isinstance(v, (int, float)) for v in sizes):
+            return "unknown"
+        if any((v or 0) > 0 for v in sizes):
+            return "gemma4_per_layer"
     return model_type
 
 
@@ -365,17 +383,40 @@ def text_unreached(model_type: Optional[str]) -> Tuple[str, ...]:
     return spec.text_unreached if spec is not None else ()
 
 
+def _on_a_mac() -> bool:
+    """Whether this process takes the Mac's path (Apple silicon, macOS): the platform, read at
+    each call."""
+    return sys.platform == "darwin"
+
+
+def status_here(spec: ArchSpec) -> ArchStatus:
+    """An entry's status on this machine: ``spec.status``, but "target" on a Mac for a family
+    validated on CUDA only (``ArchSpec.mac`` False)."""
+    if spec.status == "validated" and not spec.mac and _on_a_mac():
+        return "target"
+    return spec.status
+
+
+def validated_status(model_type: Optional[str]) -> Optional[str]:
+    """The registry's own status of a first-party ``model_type``, whatever this machine is: for
+    words that name where a family trains (a Mac's refusal says a validated one trains on Linux
+    with an NVIDIA GPU). None where it has no first-party entry."""
+    spec = _BUILTIN_ARCHITECTURES.get(model_type or "")
+    return spec.status if spec is not None else None
+
+
 def validated_arch_types(entry: Literal["dense", "moe"] = "dense") -> set[str]:
     """First-party validated model_types for one training path (``ArchSpec.entry``).
 
     Deliberately NOT influenced by ``register_architecture`` or the
     environment: this is the set backed by committed Caistro parity
     artifacts, and it is what a bitwise guarantee may be derived from. For
-    "what will Poros agree to run", use :func:`runnable_arch_types`.
+    "what will Poros agree to run", use :func:`runnable_arch_types`. On a Mac it leaves out a
+    family validated on CUDA only (``status_here``).
     """
     return {
         s.model_type for s in _BUILTIN_ARCHITECTURES.values()
-        if s.status == "validated" and s.entry == entry
+        if status_here(s) == "validated" and s.entry == entry
     }
 
 
@@ -386,6 +427,31 @@ def user_asserted_arch_types() -> set[str]:
         if s.status == "user_asserted"
     }
     return registered | _env_asserted_archs()
+
+
+def carried_moe_types() -> set[str]:
+    """MoE families Poros carries code for (``entry`` "moe") that are not validated yet
+    (``target``) on this machine (``status_here``): first-party entries only, so no runtime
+    registration adds one."""
+    return {
+        s.model_type for s in _BUILTIN_ARCHITECTURES.values()
+        if s.entry == "moe" and status_here(s) == "target"
+    }
+
+
+def asserted_moe_types() -> set[str]:
+    """The carried MoE families this command runs on its user's assertion (``--unvalidated``,
+    ``POROS_USER_ASSERTED_ARCHS``, ``register_architecture``, ``asserted``): off a Mac they take
+    their own MoE route, after the on-card check (``poros.moe.card_check``), never the dense one."""
+    carried = carried_moe_types()
+    return carried & user_asserted_arch_types() if carried else set()
+
+
+def moe_route_types() -> set[str]:
+    """Every model_type a CUDA run routes to ``poros.moe``: the validated MoE families, and the
+    carried ones asserted (:func:`asserted_moe_types`). For a validated family it is
+    ``validated_arch_types("moe")``'s answer."""
+    return validated_arch_types("moe") | asserted_moe_types()
 
 
 def runnable_arch_types() -> set[str]:
@@ -402,7 +468,7 @@ def arch_status(model_type: str) -> Optional[str]:
         # DOWNGRADE a first-party architecture.
         return "user_asserted"
     spec = _ARCHITECTURES.get(model_type)
-    return spec.status if spec else None
+    return status_here(spec) if spec else None
 
 
 # Why the dense engine refuses an arch validated for poros.moe only.

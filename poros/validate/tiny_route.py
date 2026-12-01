@@ -111,6 +111,7 @@ def prove(raw: dict) -> dict[str, Any]:
         architectures,
         asserted,
         registry_type,
+        status_here,
         validated_arch_types,
     )
     from poros.metal import tiny
@@ -125,7 +126,7 @@ def prove(raw: dict) -> dict[str, Any]:
         # not shrunk to find that out (a looped one does not shrink: tiny.shrink says why)
         from poros.preflight.arch import MOE_ON_GPU, MOE_TARGET
 
-        why = (MOE_VALIDATED if validated else MOE_TARGET if spec.status == "target"
+        why = (MOE_VALIDATED if validated else MOE_TARGET if status_here(spec) == "target"
                else MOE_ON_GPU)
         return {"route": "cuda", "status": status, "moe": True, "tolerance": TOLERANCE,
                 "routes": {}, "ok": None, "first_difference": None, "compared": 0,

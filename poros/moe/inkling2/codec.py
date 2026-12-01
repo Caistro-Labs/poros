@@ -39,6 +39,7 @@ __all__ = [
     "deinterleave_gate_up",
     "checkpoint_targets",
     "convert_state_dict",
+    "decode_target",
     "SKIPPED_PREFIXES",
 ]
 
@@ -228,6 +229,17 @@ def checkpoint_targets(names: List[str]) -> Dict[str, List[str]]:
     return targets
 
 
+def decode_target(
+    target: str, tensors: Mapping[str, torch.Tensor], dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """An expert target's tensor (``...gate_up_proj`` or ``...down_proj``) from its checkpoint
+    tensors by name (all its experts, or a slice of them along the first dimension): decoded,
+    and a fused gate-up's rows put as the model holds them."""
+    parts = {_EXPERT.match(name).group(3): tensor for name, tensor in tensors.items()}
+    weight = decode_experts(parts, dtype)
+    return deinterleave_gate_up(weight) if target.endswith("gate_up_proj") else weight
+
+
 def merge_message_queries(queries: torch.Tensor, kv_queries: torch.Tensor) -> torch.Tensor:
     """The checkpoint's two ``[2 * loop_layers, hidden]`` message queries (q and mlp of each
     loop layer; k and v of each) as the model's ``[loop_layers, 4, hidden]`` (q, k, v, mlp)."""
@@ -252,13 +264,8 @@ def convert_state_dict(
     out: Dict[str, torch.Tensor] = {}
     for target, sources in checkpoint_targets(names).items():
         if target.endswith((".gate_up_proj", ".down_proj")):
-            parts = {}
-            for source in sources:
-                part = _EXPERT.match(source).group(3)
-                parts[part] = read(source)
-            weight = decode_experts(parts, expert_dtype or dtype)
-            out[target] = (
-                deinterleave_gate_up(weight) if target.endswith("gate_up_proj") else weight
+            out[target] = decode_target(
+                target, {source: read(source) for source in sources}, expert_dtype or dtype
             )
         elif target == "model.message_input.query":
             tensors = {s: read(s) for s in sources}

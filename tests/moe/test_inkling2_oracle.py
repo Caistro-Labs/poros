@@ -39,6 +39,7 @@ from tests.moe import require_tested_transformers  # noqa: E402
 require_tested_transformers()
 
 from tests.moe import inkling2_tiny as tiny  # noqa: E402
+from tests.moe.oracle_compare import within as _within  # noqa: E402
 
 ORACLE = os.environ.get("POROS_INKLING_ORACLE", "")
 TINY_CHECKPOINT = os.environ.get("POROS_INKLING_TINY_CHECKPOINT", "")
@@ -47,9 +48,24 @@ pytestmark = pytest.mark.skipif(
     reason="POROS_INKLING_ORACLE names no transformers with Inkling 2 Mini (>= 5.24)",
 )
 
-#: Logits and gradients, official against Poros, fp32 (measured: logits 4e-7 to 5e-7, the worst
-#: gradient 1.5e-6 to 2.9e-6, on a CPU).
+#: Logits and gradients, official against Poros, fp32, on random tiny weights (measured: logits
+#: 4e-7 to 5e-7, the worst gradient 1.5e-6 to 2.9e-6, on a CPU).
 RTOL = 1e-5
+#: The same in fp32 on the release's own weights (a slice of it as POROS_INKLING_TINY_CHECKPOINT,
+#: at the release's hidden size): float32 rounding there is the official model's own as much as
+#: ours. Measured on a CPU (docs/validation/int/4090/inkling2/): the official model in fp32 is
+#: up to 4.55e-5 per tensor from itself in float64 (median 1.30e-5; 307 of 337 tensors over
+#: 1e-5; layers 0-11, 9 experts), and up to 2.28e-5 from itself with its other experts kernel;
+#: Poros in fp32 is within 2.64x of the official's own float32 error per tensor (1.4x at p99,
+#: 0.93x at the median); this test's measure reached 4.58e-5 (layers 0-17) and 6.10e-5 (0-23).
+#: In float64 the two agree to 4.6e-15 (FLOAT64_RTOL).
+RTOL_RELEASED = 1e-4
+#: Official against Poros, both in float64 throughout (inkling2_oracle.float64): the same math
+#: rounds only at float64 (measured 4.6e-15 per tensor at worst on the slice above).
+FLOAT64_RTOL = 1e-12
+#: The release's hidden size: a released-format checkpoint at it is a slice of the release.
+RELEASED_HIDDEN = json.loads((Path(__file__).parents[1] / "metal" / "real_configs"
+                              / "inkling_2_mini.json").read_text())["text_config"]["hidden_size"]
 
 
 def _oracle(job: dict, tmp_path: Path) -> dict:
@@ -76,6 +92,7 @@ def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a.float() - b.float()).norm() / (b.float().norm() + 1e-30)).item()
 
 
+
 @pytest.mark.parametrize("shape", list(tiny.SHAPES))
 def test_the_decoder_matches_the_official_one(tmp_path, shape):
     over = tiny.SHAPES[shape]
@@ -91,8 +108,7 @@ def test_the_decoder_matches_the_official_one(tmp_path, shape):
     assert _rel(out.logits, ref["logits"]) < RTOL
     params = dict(m.named_parameters())
     assert ref["grads"].keys() == params.keys()
-    worst = max((_rel(p.grad, ref["grads"][n]), n) for n, p in params.items())
-    assert worst[0] < RTOL, worst
+    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in params.items()), RTOL)
 
 
 #: bf16. Both decoders in bf16 are far from the fp32 truth on these random weights (logits 17%
@@ -163,8 +179,7 @@ def test_right_padding_matches_the_official_one(tmp_path, shape):
     real = mask.bool()
     assert _rel(out.loss, ref["loss"]) < RTOL
     assert _rel(out.logits[real], ref["logits"][real]) < RTOL
-    worst = max((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters())
-    assert worst[0] < RTOL, worst
+    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), RTOL)
 
 
 @pytest.mark.parametrize("held", ["released", "nf4"])
@@ -265,8 +280,7 @@ def test_poros_training_matches_the_official_one_with_its_adapters(tmp_path):
             key = f"{prefix}.mlp.experts.poros_lora.{leaf.removeprefix('lora_')}"
         mine[key] = param.grad
     assert mine.keys() == ref["grads"].keys()
-    worst = max((_rel(g, ref["grads"][n]), n) for n, g in mine.items())
-    assert worst[0] < RTOL, worst
+    worst = _within(((_rel(g, ref["grads"][n]), n) for n, g in mine.items()), RTOL)
 
 
 @pytest.mark.skipif(not TINY_CHECKPOINT, reason="POROS_INKLING_TINY_CHECKPOINT not set")
@@ -301,6 +315,82 @@ def test_the_released_format_converts_as_transformers_loads_it(tmp_path):
     del state
     out = m(input_ids=ids, labels=ids)
     out.loss.backward()
-    assert _rel(out.logits, ref["logits"]) < RTOL
-    worst = max((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters())
-    assert worst[0] < RTOL, worst
+    rtol = RTOL_RELEASED if config.hidden_size == RELEASED_HIDDEN else RTOL
+    assert _rel(out.logits, ref["logits"]) < rtol
+    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), rtol)
+
+
+def _float64_here(monkeypatch):
+    """Poros's decoder in float64 throughout, as inkling2_oracle.float64 runs the official one:
+    its modeling module's float32 read as float64 and Tensor.float made Tensor.double, for this
+    test only."""
+    import poros.moe.inkling2.modeling as modeling
+
+    from tests.moe.inkling2_oracle import _Float64Torch
+
+    monkeypatch.setattr(modeling, "torch", _Float64Torch())
+    monkeypatch.setattr(torch.Tensor, "float", lambda self, *a, **k: self.to(torch.float64))
+
+
+def _rel64(a: torch.Tensor, b: torch.Tensor) -> float:
+    return ((a.double() - b.double()).norm() / (b.double().norm() + 1e-300)).item()
+
+
+@pytest.mark.parametrize("shape", list(tiny.SHAPES))
+def test_the_decoder_in_float64_is_the_official_one(tmp_path, shape, monkeypatch):
+    """Both decoders in float64 throughout, random weights: the loss, the logits and every
+    gradient within FLOAT64_RTOL, so what the fp32 tolerances allow is rounding, not math."""
+    over = tiny.SHAPES[shape]
+    m = tiny.model(torch.float32, **over).double()
+    ids = tiny.ids()
+    ref = _oracle(dict(config={**tiny.CONFIG, **over}, state=m.state_dict(), input_ids=ids,
+                       labels=ids, dtype="float64"), tmp_path)
+    _float64_here(monkeypatch)
+    out = m(input_ids=ids, labels=ids)
+    out.loss.backward()
+    assert ref["logits"].dtype == torch.float64 and out.logits.dtype == torch.float64
+    assert _rel64(out.loss, ref["loss"]) < FLOAT64_RTOL
+    assert _rel64(out.logits, ref["logits"]) < FLOAT64_RTOL
+    params = dict(m.named_parameters())
+    assert ref["grads"].keys() == params.keys()
+    worst = _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in params.items()),
+                    FLOAT64_RTOL)
+
+
+@pytest.mark.skipif(not TINY_CHECKPOINT, reason="POROS_INKLING_TINY_CHECKPOINT not set")
+def test_the_released_format_in_float64_is_the_official_one(tmp_path, monkeypatch):
+    """The released checkpoint (or a slice of the release) converted by Poros and loaded by
+    transformers, both in float64 throughout: the loss, the logits and every gradient within
+    FLOAT64_RTOL. On a slice of the release this holds about three float64 copies of it (Poros's
+    weights and gradients, the official gradients read back): layers 0-11 with 9 experts
+    (``slice_released.py --one-block``) peaked at 54 GiB. Run it by its node id, on its own slice
+    (step 2 of the validation run): ``-k released`` also selects it."""
+    from safetensors import safe_open
+
+    from poros.moe.inkling2.codec import convert_state_dict
+    from poros.moe.inkling2.config import text_config_of
+    from poros.moe.inkling2.modeling import Inkling2LoopForCausalLM
+
+    config = text_config_of(json.loads((Path(TINY_CHECKPOINT) / "config.json").read_text()))
+    ids = torch.randint(0, 2000, (1, 40), generator=torch.Generator().manual_seed(1))
+    ref = _oracle(dict(checkpoint=TINY_CHECKPOINT, input_ids=ids, labels=ids, dtype="float64"),
+                  tmp_path)
+    with safe_open(str(Path(TINY_CHECKPOINT) / "model.safetensors"), "pt") as f:
+        state = convert_state_dict(
+            f.get_tensor,
+            list(f.keys()),
+            unpadded_vocab_size=config.unpadded_vocab_size,
+            dtype=torch.float32,
+            expert_dtype=torch.float32,
+        )
+    m = Inkling2LoopForCausalLM(config).double()
+    m.load_state_dict({k: v.double() for k, v in state.items()})  # the decode is exact in fp32
+    del state
+    _float64_here(monkeypatch)
+    out = m(input_ids=ids, labels=ids)
+    out.loss.backward()
+    assert _rel64(out.loss, ref["loss"]) < FLOAT64_RTOL
+    assert _rel64(out.logits, ref["logits"]) < FLOAT64_RTOL
+    worst = _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()),
+                    FLOAT64_RTOL)
+

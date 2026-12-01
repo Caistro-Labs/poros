@@ -198,6 +198,39 @@ class _RecordingExpertResidency:
     def bytes_transferred(self) -> int:
         return self._inner.bytes_transferred
 
+    @property
+    def copy_ahead(self) -> int:
+        """The wrapped residency's bound on bulk copies ahead of the compute (0: none)."""
+        return int(getattr(self._inner, "copy_ahead", 0) or 0)
+
+    def set_copy_ahead(self, copy_ahead: int) -> None:
+        """Passed to the wrapped residency, so a gate measures the bound a run takes
+        (poros.moe.residency COPY_AHEAD_LOOPED: prepare_moe asks it of a looped decoder
+        alone)."""
+        set_copy_ahead = getattr(self._inner, "set_copy_ahead", None)
+        if set_copy_ahead is not None:
+            set_copy_ahead(copy_ahead)
+
+    # The expert cache's sizing and its rewind (poros.train.compute: grow_expert_cache,
+    # RunCompute.state_cleared) reach the wrapped residency as they reach a run's: its budget,
+    # its sticky layers and its shrink to the floor.
+    @property
+    def _capacity(self) -> int:
+        return self._inner._capacity
+
+    @_capacity.setter
+    def _capacity(self, capacity: int) -> None:
+        self._inner._capacity = capacity
+
+    def set_sticky(self, layers: Sequence[int]) -> None:
+        set_sticky = getattr(self._inner, "set_sticky", None)
+        if set_sticky is not None:
+            set_sticky(layers)
+
+    def shrink_to_floor(self) -> int:
+        shrink = getattr(self._inner, "shrink_to_floor", None)
+        return int(shrink()) if shrink is not None else 0
+
 
 @dataclass
 class InstrumentedHandles:
@@ -266,8 +299,11 @@ def _train_adapter_steps(
     lr: float,
     attention_mask: torch.Tensor | None = None,
     labels: torch.Tensor | None = None,
+    loss_fn: Callable[[nn.Module, dict], torch.Tensor] | None = None,
 ) -> _TrainTrace:
-    """Run ``steps`` plain-SGD optimizer steps on the trainable params only."""
+    """Run ``steps`` plain-SGD optimizer steps on the trainable params only. ``loss_fn(model,
+    inputs)``: the loss to step on (the on-card check's: the run's own); None, the model's own
+    forward's ``loss``."""
     inputs: dict[str, torch.Tensor] = {
         "input_ids": input_ids,
         "labels": input_ids if labels is None else labels,
@@ -285,7 +321,7 @@ def _train_adapter_steps(
     route_blocks = [m for m in model.modules() if getattr(m, "on_route", None) is not None]
     for _ in range(steps):
         opt.zero_grad(set_to_none=True)
-        out = model(**inputs)
+        loss = loss_fn(model, inputs) if loss_fn is not None else model(**inputs).loss
         # Dense blockwise remat re-enters ManagedMoeBlock.forward during
         # backward. That is recomputation, not a new committed route; mute
         # observers so G-ROUTE / G-NOAPPROX count forward decisions only.
@@ -293,14 +329,14 @@ def _train_adapter_steps(
         for block in route_blocks:
             block.on_route = None
         try:
-            out.loss.backward()
+            loss.backward()
         finally:
             for block, observer in zip(route_blocks, observers, strict=True):
                 block.on_route = observer
         with torch.no_grad():
             sq = torch.stack([p.grad.pow(2).sum() for p in params])
             norms.append(torch.sqrt(sq.sum()))
-        losses.append(out.loss.detach().clone())
+        losses.append(loss.detach().clone())
         opt.step()
     final = {
         name: p.detach().clone()

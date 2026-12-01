@@ -3,7 +3,8 @@ name: Release
 # `./build.sh publish` signs and pushes a tag vMAJOR.MINOR.PATCH. This workflow then:
 #   1. checks that a key in .github/allowed_signers (read from main) signed the tag, that
 #      the tag is on main, and that it equals the version in pyproject.toml;
-#   2. builds, verifies, and smoke-tests the wheel in a clean venv;
+#   2. refuses a value still pending (scripts/release.py check-pending), then builds,
+#      verifies, and smoke-tests the wheel in a clean venv;
 #   3. waits for an approval on the `pypi` environment, then uploads with Trusted
 #      Publishing, so no PyPI token exists anywhere;
 #   4. creates the GitHub release from the same files.
@@ -61,6 +62,11 @@ jobs:
           version="$(python scripts/release.py version)" || fail "The version files disagree."
           [[ "$TAG" == "v$version" ]] || fail "Tag $TAG does not match the version file ($version)."
           echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Refuse pending values
+        # A value a run on the release commit has still to give, or a record the catalog requires
+        # and the tree lacks, never ships (scripts/release.py check-pending; the tree alone).
+        run: python scripts/release.py check-pending
 
       - name: Build, verify, smoke-test
         run: |

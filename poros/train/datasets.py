@@ -252,6 +252,64 @@ def _load_hf_dataset_as_dataloader(**how: Any) -> DataLoader:
         return _load_and_tokenize(**how)
 
 
+def format_chat(turns: Any, tokenizer: Any) -> Optional[str]:
+    """Render a chat/messages list into a single training string."""
+    from poros.core.template_guard import TemplateBound, template_bound
+
+    if not isinstance(turns, list) or not turns:
+        return None
+    # Normalise {role, content} or {from, value} turn dicts.
+    norm = []
+    for t in turns:
+        if not isinstance(t, dict):
+            return None
+        role = t.get("role") or t.get("from") or "user"
+        content = t.get("content") or t.get("value") or ""
+        norm.append({"role": str(role), "content": str(content)})
+    chat_template = getattr(tokenizer, "chat_template", None)
+    if chat_template:
+        try:
+            with template_bound():
+                return tokenizer.apply_chat_template(norm, tokenize=False)
+        except (TemplateBound, MemoryError):
+            raise
+        except Exception:
+            pass
+    return "\n".join(f"{t['role']}: {t['content']}" for t in norm)
+
+
+def format_example(example: Dict[str, Any], tokenizer: Any) -> str:
+    """Format a training example into a single string, as the classic loop trains it (and
+    poros train proves a length with: poros.cli.verbs.train_data.proven_length)."""
+    # Chat / messages format (ultrachat, OpenAssistant, ShareGPT, ...)
+    for key in ("messages", "conversations", "conversation"):
+        if key in example:
+            rendered = format_chat(example[key], tokenizer)
+            if rendered is not None:
+                return rendered
+    # Instruction-tuning format
+    if "instruction" in example:
+        parts = [example["instruction"]]
+        if example.get("input"):
+            parts.append(example["input"])
+        if example.get("output"):
+            parts.append(example["output"])
+        return "\n".join(parts)
+    if "text" in example:
+        return example["text"]
+    if "content" in example:
+        return example["content"]
+    # Fallback: concatenate all string values (warn -- likely wrong schema)
+    logger.warning(
+        "Dataset row has no recognized field (messages/instruction/text/"
+        "content); falling back to concatenating string values. Provide a "
+        "pre-tokenized Dataset/DataLoader for full control."
+    )
+    return " ".join(
+        str(v) for v in example.values() if isinstance(v, str)
+    )
+
+
 def _load_and_tokenize(
     *,
     dataset_name: str,
@@ -331,58 +389,8 @@ def _load_and_tokenize(
                 doc_url="docs/training.md#data",
             ) from exc
 
-    def _format_chat(turns: Any) -> Optional[str]:
-        """Render a chat/messages list into a single training string."""
-        if not isinstance(turns, list) or not turns:
-            return None
-        # Normalise {role, content} or {from, value} turn dicts.
-        norm = []
-        for t in turns:
-            if not isinstance(t, dict):
-                return None
-            role = t.get("role") or t.get("from") or "user"
-            content = t.get("content") or t.get("value") or ""
-            norm.append({"role": str(role), "content": str(content)})
-        chat_template = getattr(tokenizer, "chat_template", None)
-        if chat_template:
-            try:
-                with template_bound():
-                    return tokenizer.apply_chat_template(norm, tokenize=False)
-            except (TemplateBound, MemoryError):
-                raise
-            except Exception:
-                pass
-        return "\n".join(f"{t['role']}: {t['content']}" for t in norm)
-
     def _format_example(example: Dict[str, Any]) -> str:
-        """Format a training example into a single string."""
-        # Chat / messages format (ultrachat, OpenAssistant, ShareGPT, ...)
-        for key in ("messages", "conversations", "conversation"):
-            if key in example:
-                rendered = _format_chat(example[key])
-                if rendered is not None:
-                    return rendered
-        # Instruction-tuning format
-        if "instruction" in example:
-            parts = [example["instruction"]]
-            if example.get("input"):
-                parts.append(example["input"])
-            if example.get("output"):
-                parts.append(example["output"])
-            return "\n".join(parts)
-        if "text" in example:
-            return example["text"]
-        if "content" in example:
-            return example["content"]
-        # Fallback: concatenate all string values (warn -- likely wrong schema)
-        logger.warning(
-            "Dataset row has no recognized field (messages/instruction/text/"
-            "content); falling back to concatenating string values. Provide a "
-            "pre-tokenized Dataset/DataLoader for full control."
-        )
-        return " ".join(
-            str(v) for v in example.values() if isinstance(v, str)
-        )
+        return format_example(example, tokenizer)
 
     def tokenize_fn(examples: Dict[str, Any]) -> Dict[str, Any]:
         texts = [_format_example(ex) for ex in _dict_to_list_of_dicts(examples)]

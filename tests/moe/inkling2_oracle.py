@@ -7,13 +7,14 @@ process: Poros pins an older transformers, so tests/moe/test_inkling2_oracle.py 
 
 The job holds a text config (dict), a state dict, the input ids and labels (and optionally an
 attention mask, and ``dtype: bfloat16`` to run the official model in bf16 with its own fp32
-modules kept, as it holds a bf16 model), and optionally a
+modules kept, as it holds a bf16 model, or ``dtype: float64`` to run it in float64 throughout,
+``float64``), and optionally a
 LoRA spec: ``{"rank", "alpha", "targets": [module names], "A": {name: A}, "B": {name: B},
 "experts": {layer: {"A_gate_up", "B_gate_up", "A_down", "B_down"}}}``. With LoRA, every base
 parameter is frozen and the LoRA factors are the trainable ones, with the math of
 poros.train.adapters.NativeLoraLinear and poros.moe.adapters.ExpertLoraAdapter written out here
 from their definitions (``base + (B A x) * alpha / rank``; dropout 0). The output holds the loss,
-the logits and the gradient of every trainable tensor, all fp32.
+the logits and the gradient of every trainable tensor, all fp32 (float64 in a float64 job).
 """
 
 from __future__ import annotations
@@ -69,6 +70,26 @@ def _expert_lora(experts: nn.Module, spec: dict, scaling: float) -> None:
     experts.forward = forward
 
 
+class _Float64Torch:
+    """A module's ``torch`` whose float32 (and float) is float64, everything else torch's own: the
+    module's own casts to float32 (its fp32 islands, its softmax dtype) then compute in float64."""
+
+    def __getattr__(self, name):
+        return torch.float64 if name in ("float32", "float") else getattr(torch, name)
+
+
+def float64(model: nn.Module, module) -> None:
+    """``model`` computes in float64 throughout: every parameter float64, ``module``'s (its
+    modeling module's) float32 read as float64, ``Tensor.float`` made ``Tensor.double`` for the
+    rest of the process. The official experts take their own per-expert loop: transformers'
+    default experts kernel on a CPU (grouped_mm) has no float64 kernel."""
+    if hasattr(model, "set_experts_implementation"):
+        model.set_experts_implementation("eager")
+    model.double()
+    module.torch = _Float64Torch()
+    torch.Tensor.float = lambda self, *a, **k: self.to(torch.float64)
+
+
 def main(job_path: str, out_path: str) -> None:
     import transformers
     from transformers.models.inkling2_loop import (
@@ -86,9 +107,13 @@ def main(job_path: str, out_path: str) -> None:
         config._attn_implementation = "eager"
         with torch.device("cpu"):
             model = Inkling2LoopForCausalLM(config).float()
+        if job.get("dtype") == "float64":  # loaded as float64, so its state keeps every bit
+            model.double()
         missing, unexpected = model.load_state_dict(job["state"], strict=False)
         if missing or unexpected:
             raise SystemExit(f"state dict mismatch: missing {missing}, unexpected {unexpected}")
+    if job.get("dtype") == "float64":
+        float64(model, sys.modules[Inkling2LoopForCausalLM.__module__])
     if job.get("dtype") == "bfloat16":  # as the official class holds a bf16 model: its fp32
         keep = tuple(model._keep_in_fp32_modules_strict or ())  # modules kept in fp32
         model.to(torch.bfloat16)

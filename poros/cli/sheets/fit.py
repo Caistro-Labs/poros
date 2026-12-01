@@ -50,7 +50,8 @@ _CERTIFIED_KEYS = (
     "freeze_embeddings", "freeze_lm_head", "adapter_backend", "adapter_runtime",
     "path", "block_size", "resident_blocks", "offload_embeddings_and_head",
     "offload_suffix_inputs_to_cpu", "nf4_dequant_cache_mb", "packed_block_transfers",
-    "enable_prefetch", "fused_compute", "bf16_forward_math_mode", "bf16_cuda_graph_blocks",
+    "enable_prefetch", "fused_compute", "chunked_softcap_loss", "bf16_forward_math_mode",
+    "bf16_cuda_graph_blocks", "memory_efficient_attention", "chunked_head",
     "deterministic", "fill_uninitialized_memory", "preserve_rng_state",
     "cuda_expandable_segments", "debug_memory",
     "store", "store_options", "sss_ram", "moe_expert_cache_gib", "moe_expert_compute",
@@ -402,12 +403,15 @@ def _path_row(a, ctx, now: str):
     def options(now=now) -> List[Option]:
         plans = shared.path_plans(a.model, ctx, seq_len=a.seq_len, config_json=True,
                                   path_settings=a.plan_said or a.config, **a.plan_kw)
+        unpathed = {k: v for k, v in (a.plan_said or a.config).items() if k != "path"
+                    and not (k == "store_options" and cached)}
         took = a.plan if unset else shared.auto_path(shared.plan_for(
-            a.model, ctx, seq_len=a.seq_len, config_json=True,
-            path_settings={k: v for k, v in (a.plan_said or a.config).items() if k != "path"
-                           and not (k == "store_options" and cached)},
+            a.model, ctx, seq_len=a.seq_len, config_json=True, path_settings=unpathed,
             **a.plan_kw),
-            plans.__getitem__)
+            lambda path, released=False: plans[path] if not released and path in plans
+            else shared.plan_for(a.model, ctx, seq_len=a.seq_len, config_json=True,
+                                 path_settings={**unpathed, "path": path}, released=released,
+                                 **a.plan_kw))
         out = [Option("", f"auto → {took.path}", " · ".join(x for x in (
             _fit_words(took), "what it trains at" if now == "" else "",
             shared.path_why(took)) if x))]

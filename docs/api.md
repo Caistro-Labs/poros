@@ -167,8 +167,12 @@ config` prints every field. The ones you are most likely to set:
 | `max_steps`, `num_epochs` | steps, or with `max_steps` -1, passes over the data | -1, 1 |
 | `per_device_batch_size`, `gradient_accumulation_steps` | rows in a micro-batch, and micro-batches in a step | 1, 8 |
 | `max_seq_length` | tokens per row | 2048 |
-| `block_size` | layers on the GPU at once | None (4) |
-| `path` | `efficient`, `fast` or `sequential` | None (`efficient`) |
+| `block_size` | layers on the GPU at once | None (4; check can lower to 2, then 1 on dense NVIDIA GPU runs) |
+| `path` | `efficient`, `fast` or `sequential` | None (`efficient`; `sequential` for Inkling 2 Mini) |
+| `memory_efficient_attention` | dense models on an NVIDIA GPU: attention through the memory-efficient kernel in deterministic mode | None (on where the math kernel's score matrix at `max_seq_length` would take over a fifth of the GPU's total memory, off otherwise; True always, False never) |
+| `chunked_head` | dense models on an NVIDIA GPU (chats, pairs and `poros.Run`): LM head per-token log probabilities a chunk of rows at a time | None (on where one pass's fp32 logits would take over an eighth of the GPU's total memory, off otherwise) |
+| `chunked_softcap_loss` | soft-capped LM heads (Gemma 2 and 4, Gemma 4 MoE): loss a chunk of rows at a time; always on for Inkling 2 Mini; `chunked_softcap_loss: true` with `chunked_head: false` is refused | False |
+| `mac_long_rows` | Macs (ignored off a Mac): attention a chunk of queries at a time and loss a chunk of logits at a time, so long rows never hold the whole score matrix or logits (results differ from the whole computation by rounding) | None (on where the row length needs it) |
 | `resident_blocks` | blocks kept on the GPU for the whole run | 0 |
 | `offload_embeddings_and_head` | the embedding table and LM head in host RAM | None: where the run needs it |
 | `fused_compute` | `False` takes the reference compute | None: on where it can run |
@@ -235,7 +239,11 @@ apply): `except poros.PorosVramError as exc: print(exc.info.fix)`.
 
 `enforce_determinism` turns on deterministic torch and cuDNN algorithms, sets
 `CUBLAS_WORKSPACE_CONFIG` and keeps PyTorch's attention on its math kernel; Poros's fused attention
-has deterministic backward passes. [Reproducibility](training.md#reproducibility) says what holds.
+has deterministic backward passes. A deterministic dense run on an NVIDIA GPU with
+`memory_efficient_attention` left unset still switches to the memory-efficient kernel (in
+deterministic mode) where one score matrix at the run's length would take over a fifth of the GPU's
+total memory, and records it in `ran_compute`; at those lengths its results differ from 1.0.0's.
+[Reproducibility](training.md#reproducibility) says what holds.
 
 ## Next
 

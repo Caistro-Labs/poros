@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 __all__ = ["READ_OVERHEAD_S", "VRAM_HEADROOM", "CacheFit", "grow_expert_cache",
-           "grown_capacity", "prefetch_depth", "sticky_layers", "vram_budget"]
+           "grown_capacity", "growth_room", "keep_visit_blocks", "prefetch_depth",
+           "repeated_layers", "sticky_layers", "visit_blocks_to_keep", "vram_budget"]
 
 READ_OVERHEAD_S = 100e-6
 VRAM_HEADROOM = 3 << 30
@@ -132,10 +135,91 @@ def grow_expert_cache(model, device, max_bytes: int | None = None, *, budget: in
                                          target, headroom=headroom)
     set_sticky = getattr(residency, "set_sticky", None)
     if set_sticky is not None and os.environ.get("POROS_MOE_STICKY", "1") != "0":
-        set_sticky(sticky_layers(layout.num_layers, residency._capacity // layer_nbytes(store)))
+        set_sticky(sticky_layers(layout.num_layers, residency._capacity // layer_nbytes(store),
+                                 prefer=repeated_layers(model)))
     return CacheFit(capacity=int(residency._capacity), budget=int(budget), peak=peak,
                     longer=max(int(longer), 0), headroom=int(headroom), needed=int(needed),
                     cap=None if max_bytes is None else int(max_bytes))
+
+
+def visit_blocks_to_keep(blocks: Sequence[tuple[int, int, int]], room: int) -> list[int]:
+    """Of a looped decoder's streamed blocks, ``(block id, bytes, visits a forward)``, the ones
+    kept on the device within ``room`` bytes: the most visited first (a kept block is copied in
+    once; streamed, at every visit, forward and backward), then in block order, each that still
+    fits."""
+    keep = []
+    for block_id, nbytes, _ in sorted(blocks, key=lambda b: (-b[2], b[0])):
+        if nbytes <= room:
+            keep.append(block_id)
+            room -= nbytes
+    return sorted(keep)
+
+
+def growth_room(device, *, budget: int | None = None, longer: int = 0) -> int | None:
+    """The VRAM a run leaves for what it grows after update 1 (the expert cache's terms,
+    ``grow_expert_cache``): ``budget - peak_reserved - longer - headroom``, the budget the lower
+    of the one measured at setup and now. None off CUDA."""
+    import torch
+
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    now = vram_budget(device)
+    budget = now if budget is None else min(int(budget), now)
+    headroom = max(VRAM_HEADROOM, int(budget * _headroom_frac()))
+    peak = int(torch.cuda.max_memory_reserved(device))
+    return budget - peak - max(int(longer), 0) - headroom
+
+
+#: Logged when keeping a looped decoder's attention blocks ran out of device memory part way.
+KEEP_STOPPED = ("GPU ran out of memory while caching attention block {block}; keeping {kept} on "
+                "the GPU, and the remaining blocks will stream.")
+
+
+def keep_visit_blocks(model, device, *, budget: int | None = None, longer: int = 0,
+                      max_bytes: int | None = None) -> int:
+    """Keep a looped decoder's streamed attention blocks on the device where the VRAM the run
+    leaves unused holds them (``visit_blocks_to_keep``), before the expert cache is grown into the
+    rest: room is ``budget - peak_reserved - longer - headroom``, the expert cache's own terms
+    (``grow_expert_cache``), and at most ``max_bytes`` (what moe_expert_cache_gib's cap leaves).
+    The blocks it keeps are dropped with the expert cache (``VisitRunner.drop_kept``). Returns
+    the bytes newly kept (0: no CUDA, no looped decoder, no
+    streamed block, or no room), which the expert cache's sizing must then leave free. Where the
+    weights live decides when bytes move, never which, so this cannot change numerics."""
+    import torch
+
+    device = torch.device(device)
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 0
+    if not getattr(model, "poros_visits", False):
+        return 0
+    get_decoder = getattr(model, "get_decoder", None)
+    runner = getattr(get_decoder(), "poros_visit_runner", None) if get_decoder else None
+    manager = getattr(runner, "block_manager", None)
+    if manager is None:
+        return 0
+    kept = set(runner.kept_blocks())
+    visits = runner.block_visits()
+    blocks = [(b.block_id, int(b.weight_size_bytes), visits.get(b.block_id, 0))
+              for b in manager.blocks if b.block_id not in kept]
+    room = growth_room(device, budget=budget, longer=longer) or 0
+    if max_bytes is not None:
+        room = min(room, int(max_bytes))
+    kept_now = []
+    for block_id in visit_blocks_to_keep(blocks, room):
+        try:
+            runner.keep_blocks([block_id], device)
+        except torch.cuda.OutOfMemoryError:
+            # the room was measured, and the allocator still found none (fragmentation): the
+            # blocks kept so far stay, this one streams as before, and the cache is sized
+            # beside what was kept
+            manager.release_block(block_id)
+            torch.cuda.empty_cache()
+            logging.getLogger(__name__).warning(KEEP_STOPPED.format(
+                block=block_id, kept=len(kept_now)))
+            break
+        kept_now.append(block_id)
+    return sum(n for block_id, n, _ in blocks if block_id in set(kept_now))
 
 
 def store_nbytes(store) -> int:
@@ -155,16 +239,51 @@ def layer_nbytes(store) -> int:
                for layer in range(layout.num_layers))
 
 
-def sticky_layers(num_layers: int, layers_in_cache: int, streaming: int = 3) -> list[int]:
+def sticky_layers(num_layers: int, layers_in_cache: int, streaming: int = 3,
+                  prefer: Sequence[int] | None = None) -> list[int]:
     """The layers a cache of ``layers_in_cache`` layers keeps, spread evenly over the model:
     all but ``streaming`` of its layers (the layer computing and two in flight), so the layers
     it streams sit between ones it keeps and their copies overlap compute. A cache that holds
-    every layer keeps them all; one too small to keep any keeps none (plain LRU)."""
+    every layer keeps them all; one too small to keep any keeps none (plain LRU).
+
+    ``prefer``: layers a pass needs more than once (a looped decoder's loop layers,
+    ``repeated_layers``). They are kept first, spread evenly among themselves where not all fit,
+    and the rest of the room is spread over the other layers: a layer kept is copied in once,
+    where streamed it is copied in at every one of its visits."""
     if layers_in_cache >= num_layers:
         return list(range(num_layers))
     keep = max(0, layers_in_cache - streaming)
-    return [layer for layer in range(num_layers)
-            if (layer + 1) * keep // num_layers > layer * keep // num_layers]
+    if not prefer:
+        return _spread(list(range(num_layers)), keep)
+    first = sorted({int(layer) for layer in prefer if 0 <= int(layer) < num_layers})
+    if keep <= len(first):
+        return _spread(first, keep)
+    rest = [layer for layer in range(num_layers) if layer not in set(first)]
+    return sorted(first + _spread(rest, keep - len(first)))
+
+
+def _spread(layers: list[int], keep: int) -> list[int]:
+    """``keep`` of ``layers`` (in order), spread evenly over them."""
+    n = len(layers)
+    return [layer for i, layer in enumerate(layers) if (i + 1) * keep // n > i * keep // n]
+
+
+def repeated_layers(model) -> list[int] | None:
+    """The MoE layers (store ordinals) a forward of ``model`` visits more than once: a looped
+    decoder's loop layers (``segments``, poros.moe.inkling2.modeling). None for a decoder that
+    runs each layer once."""
+    if not getattr(model, "poros_visits", False):
+        return None
+    from poros.moe.modules import ManagedMoeBlock
+
+    decoder = model.get_decoder()
+    visits: dict[int, int] = {}
+    for layers, _ in decoder.segments():
+        for index in layers:
+            visits[index] = visits.get(index, 0) + 1
+    return sorted(block.layer_idx for index, n in visits.items() if n > 1
+                  for block in decoder.layers[index].modules()
+                  if isinstance(block, ManagedMoeBlock))
 
 
 def _headroom_frac() -> float:

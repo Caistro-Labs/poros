@@ -50,21 +50,28 @@ LATER_FIELDS = ("cuda_expandable_segments", "fill_uninitialized_memory", "moe_ex
                 "offload_boundaries", "offload_embeddings_and_head", "resident_blocks",
                 "eval_checkpoints", "group_by_length", "path", "path_reason", "ran_path",
                 "fused_compute", "ran_compute", "compute_reason", "eval_rows",
-                "moe_expert_format")
+                "moe_expert_format", "chunked_softcap_loss", "memory_efficient_attention",
+                "chunked_head")
 # Config fields since removed, at the value every Mac settled them to: no Mac ran block-major
 # accumulation (``path`` now says the loop).
 REMOVED_FIELDS = {"block_major_accumulation": False}
 # Plan fields added after the digest was recorded: path, the CUDA loop a plan assumed, None on a
 # Mac.
 LATER_PLAN_FIELDS = ("path",)
+# Catalog models added after the digest was recorded, each with no Mac row (the measured class
+# trains none of them: test_the_measured_class_is_byte_for_byte_as_before checks it).
+LATER_MODELS = ("thinkingmachines/Inkling-2-Mini",)
 
 
 def reference_digest() -> str:
-    """The measured class's rows, settled configs and plans, for every catalog model. The same
-    function, when the digest was recorded, gave ``REFERENCE_DIGEST``."""
+    """The measured class's rows, settled configs and plans, for every catalog model but those
+    added since (LATER_MODELS). The same function, when the digest was recorded, gave
+    ``REFERENCE_DIGEST``."""
     gpu = table.plan_gpu(REFERENCE)
     out = [gpu.model_dump(mode="json")]
     for e in catalog():
+        if e.id in LATER_MODELS:
+            continue
         rows = [{f: getattr(r, f) for f in BASE_ROW_FIELDS} for r in table.rows(e.id, REFERENCE)]
         cfg = PorosConfig(model_name_or_path=e.id, dataset="synthetic")
         plan = unified_plan(cfg, model_type=e.arch, gpu=gpu, download=None, host_free_gib=None)
@@ -190,6 +197,9 @@ def test_what_the_smallest_and_largest_macs_train(simulate):
 def test_the_measured_class_is_byte_for_byte_as_before(simulate):
     assert simulate("Apple M4", 10, 16) == REFERENCE
     assert reference_digest() == REFERENCE_DIGEST
+    # added since: Inkling 2 Mini's checked row, alone
+    assert [(r.seq, r.tier, r.evidence, r.default) for r in table.rows(LATER_MODELS[0], REFERENCE)
+            ] == [(128, "ssd", "checked", True)]
 
 
 def test_the_measured_class_keeps_its_figures():

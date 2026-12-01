@@ -65,19 +65,23 @@ class FileRows:
 
 class EmbedRows(nn.Module):
     """Input embeddings: the unique token rows, widened on the CPU, then one blit. Exact. A model
-    that scales its embeddings, as Gemma does, has them scaled here, in the fp32 it computes in."""
+    that scales its embeddings, as Gemma does, has them scaled here, in the fp32 it computes in.
+    ``embed_norm``: a looped decoder's embedding norm (Inkling 2 Mini's ``NormedEmbedding``), run
+    on the rows as its own forward runs it, after the lookup, on the device."""
 
-    def __init__(self, rows, *, scale: float | None = None):
+    def __init__(self, rows, *, scale: float | None = None, embed_norm: nn.Module | None = None):
         super().__init__()
         self.rows, self.scale = rows, scale
         self.weight = nn.Parameter(torch.empty(0, dtype=torch.float32), requires_grad=False)
+        self.embed_norm = embed_norm
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         unique, inverse = input_ids.cpu().unique(return_inverse=True)
         found = self.rows[unique].to(self.weight.dtype)
         if self.scale is not None:
             found = found * self.scale
-        return found[inverse].to(input_ids.device)
+        found = found[inverse].to(input_ids.device)
+        return found if self.embed_norm is None else self.embed_norm(found)
 
 
 class ChunkedHead(nn.Module):

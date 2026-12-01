@@ -311,6 +311,16 @@ None of these changes a value a run computes.
 | `POROS_AGENT`, `POROS_JOB` | set by Poros itself; leave unset |
 | `POROS_DEV_SIMULATE`, `POROS_DEV_SIMULATE_GPU`, `POROS_DEV_SIMULATE_LOAD`, `POROS_DEV_SIMULATE_STEP`, `POROS_DEV_SIMULATE_BOARD`, `POROS_DEV_MAC_MEMORY_GB`, `POROS_COMMIT` | development hooks; they train nothing real |
 
+### Kernel overrides
+
+Unlike the variables above, these select GPU kernels and can change the values a run computes.
+
+| Variable | Does |
+| --- | --- |
+| `POROS_LINEAR_ATTENTION` | The `linear_attention` setting is the usual way, and this variable does the same for dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs. Set `kernel` for Poros's GPU kernel, `reference` (or unset) for the standard implementation, or `windowed` for slower testing. Results differ from the standard implementation. See [Linear attention](training.md#linear-attention). |
+| `POROS_INKLING_ATTENTION` | Set to `fused` or `eager` to force Inkling 2 Mini's attention kernel on or off (by default Poros decides after a card check). For troubleshooting. |
+| `POROS_RELEASED_DECODER=torch` | Decodes NVFP4/MXFP8 weights with PyTorch instead of the GPU kernel. For troubleshooting. |
+
 ## Example commands
 
 The last column is how Poros reads each command.

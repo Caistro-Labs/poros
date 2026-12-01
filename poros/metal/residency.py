@@ -9,7 +9,9 @@ from poros.metal.nf4 import Nf4Linear
 class UnifiedBlockManager(BlockManager):
     """Points a layer's linears at bytes ``model.poros_source`` holds, and reads the next ahead.
 
-    The read order is known, so it is written down: a microstep goes up the layers and back down.
+    The read order is known, so it is written down: a microstep goes up the layers and back down,
+    or, for a decoder that runs some layers more than once a forward, through its visits and back
+    (``follow``).
     """
 
     def __init__(self, model, **kwargs):
@@ -25,11 +27,32 @@ class UnifiedBlockManager(BlockManager):
     def offload_all_to_cpu(self) -> None:
         pass
 
+    def follow(self, visits: list[int]) -> None:
+        """A forward that reads ``visits`` in that order, a layer once per visit (a looped
+        decoder's schedule): a microstep reads them so, then in reverse. Only what is read ahead
+        changes, never which bytes a layer computes with."""
+        self._order = [*visits, *reversed(visits)]
+        self._at = -1
+
     def _next_read(self, block_id: int) -> int:
         self._at = (self._at + 1) % len(self._order)
         if self._order[self._at] != block_id:  # off the schedule, as an evaluation is: back on it
-            self._at = block_id
-        return self._order[(self._at + 1) % len(self._order)]
+            self._at = self._order.index(block_id)  # up and down: block_id itself
+        ahead, kept = 1, getattr(self.source, "kept", None)
+        # past the layers the source keeps (FileLayers.keep), which no read brings: none kept,
+        # the next in order
+        while kept and ahead < len(self._order) and (
+                self._order[(self._at + ahead) % len(self._order)] in kept):
+            ahead += 1
+        return self._order[(self._at + ahead) % len(self._order)]
+
+    def keep(self, layers: list[int]) -> list[int]:
+        """Hold ``layers`` on the device for the whole run where the source can (the SSD store's
+        ``FileLayers.keep``); returns those it holds. Only where bytes come from changes."""
+        keep = getattr(self.source, "keep", None)
+        if keep is None or not layers:
+            return []
+        return keep(list(layers))
 
     def load_block_for_inference(self, block_id, device=None, stream=None) -> None:
         slab = self.source.acquire(block_id)

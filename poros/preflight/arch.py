@@ -31,7 +31,11 @@ from poros.core.errors import PorosError
 
 def support_of(model_type: Optional[str]) -> tuple[str, Optional[str]]:
     """(support level, entry) exactly as a run treats the model."""
-    from poros.core.arch_registry import user_asserted_arch_types, validated_arch_types
+    from poros.core.arch_registry import (
+        asserted_moe_types,
+        user_asserted_arch_types,
+        validated_arch_types,
+    )
 
     if model_type is None:
         return "unknown", None
@@ -39,6 +43,8 @@ def support_of(model_type: Optional[str]) -> tuple[str, Optional[str]]:
         return "validated", "moe"
     if model_type in validated_arch_types():
         return "validated", "dense"
+    if model_type in asserted_moe_types():  # a carried MoE family: its own route, on assertion
+        return "user_asserted", "moe"
     if model_type in user_asserted_arch_types():
         return "user_asserted", "dense"
     return "unsupported", "dense"
@@ -286,10 +292,12 @@ MAC_LOOPED_WORDS = (MAC_LOOPED, MAC_LOOPED_TARGET)
 
 
 def _looped_validated(model: Any) -> bool:
-    from poros.core.arch_registry import arch_status, registry_type
+    """Whether the family is validated where it trains (the registry's own status, whatever
+    this machine is): the words name Linux for a family validated on CUDA, also on a Mac."""
+    from poros.core.arch_registry import registry_type, validated_status
 
     kind = registry_type(model) if isinstance(model, dict) else model
-    return isinstance(kind, str) and arch_status(kind) == "validated"
+    return isinstance(kind, str) and validated_status(kind) == "validated"
 
 
 def mac_looped(model: Any) -> str:
@@ -316,6 +324,72 @@ MOE_TARGET = ("it is a mixture of experts Poros is adding but has not validated,
               "only a validated MoE family trains")
 
 
+# Why a carried MoE family, asserted,
+# is still refused before the download. Each is a ``not_trainable`` refusal's reason.
+#: config.json says the family, and the family's own config class cannot read it.
+CARRIED_CONFIG_UNREAD = ("config.json declares {model_type}, but Poros's config loader for this "
+                         "family could not read it ({error})")
+#: config.json says the family, and the checkpoint's tensor names are not the family's.
+CARRIED_NOT_ITS_WEIGHTS = ("config.json declares {model_type}, but the checkpoint's tensor names "
+                           "do not match any of its experts")
+
+
+class CarriedRefusedError(PorosError):
+    """A carried MoE family, asserted, that still does not train (``carried_refusal``): refused
+    before the download, whatever the assertion."""
+
+    code = "E_ARCH_UNSUPPORTED"
+
+
+def carried_refusal(model: str, model_type: str, revision: Optional[str] = None) -> str:
+    """Why a carried MoE family (``carried_moe_types``), asserted, still does not train, before
+    anything downloads: every reason but its not being validated, read with the family's own
+    rules (the dense route's weight and layout readings do not apply to it). "" where it trains.
+
+    * config.json must name this family (``registry_type``);
+    * the family's own config class must read it (Inkling 2 Mini: its loop bounds, its sizes);
+    * its checkpoint's tensor names, where they can be read without the weights (a folder's index
+      or headers, the Hub's safetensors metadata), must be the family's, and its experts in one
+      format (``poros.moe.inkling2.formats``: a mixed checkpoint is refused in its words).
+    Where the names cannot be read before the download, the load decides from its files."""
+    from poros.core.arch_registry import registry_type
+    from poros.core.errors import PorosError
+    from poros.plan.configs import read_model_config
+
+    raw = read_model_config(model, revision)
+    if not raw or registry_type(raw) != model_type:
+        return "its family could not be read"
+    from poros.moe import carried
+
+    try:
+        import importlib
+
+        # the decoder config the run builds (a wrapper's text_config, or the text config itself)
+        importlib.import_module(carried.CARRIED[model_type]).text_config_of(raw)
+    except ImportError:  # no transformers here: the load reads it, refused there in words
+        pass
+    except Exception as exc:  # its name alone: its words may be the config's
+        return CARRIED_CONFIG_UNREAD.format(model_type=model_type, error=type(exc).__name__)
+    from poros.moe.inkling2 import formats
+
+    if model_type not in formats.FAMILIES:
+        return ""
+    try:
+        names = formats.checkpoint_names(model, revision)
+    except PorosError as exc:  # a torn index or header: said in the format module's words
+        return exc.info.message
+    if names is None:
+        return ""
+    state = formats.checkpoint_state(names)
+    if state is None:
+        return CARRIED_NOT_ITS_WEIGHTS.format(model_type=model_type)
+    try:
+        formats.decide(state, None)
+    except PorosError as exc:  # experts quantized on some layers only: no one format holds them
+        return exc.info.message
+    return ""
+
+
 def no_flag_trains(model_type: Optional[str], raw: Optional[dict], *, unified: bool,
                    moe: Optional[bool] = None) -> str:
     """Why no flag trains ``model_type`` (its config.json ``raw``) here, off a Mac: a variant the
@@ -323,13 +397,14 @@ def no_flag_trains(model_type: Optional[str], raw: Optional[dict], *, unified: b
     not validated on ``poros.moe`` (its registry entry says so, or its config names experts). A
     dense target is no different from any dense family here. "" where ``--unvalidated``
     can train it, and on a Mac, whose own reasons are its own (``poros.cli.verbs.arch``), but
-    for a decoder that runs its layers as visits (MAC_LOOPED), which no Mac run trains.
+    for a decoder that runs its layers as visits that the Mac's path does not run (MAC_LOOPED,
+    ``poros.metal.refuses_looped``).
     ``moe``: whether its layers hold experts, where a reading of them says (else its config's
     names)."""
     from poros.core.arch_registry import arch_status, architectures, validated_arch_types
-    from poros.moe.carried import declares_visits
+    from poros.metal import refuses_looped
 
-    if unified and declares_visits(raw or model_type):  # validated or not: not on a Mac
+    if unified and refuses_looped(raw or model_type):  # validated or not: not on a Mac
         return mac_looped(raw or model_type)
     if unified or model_type is None:
         return ""

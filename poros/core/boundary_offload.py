@@ -7,7 +7,9 @@ forward and read once, in reverse block order, in the backward -- so they can
 live in pinned host RAM: copied down on a side stream after the forward
 consumes them, fetched back one block ahead on another side stream (not the
 weight-prefetch stream, so the compute stream never waits on a weight copy to
-get a boundary). Exact copies: no value changes.
+get a boundary). Exact copies: no value changes. A boundary larger than one slab (a long row)
+takes whole slabs in pieces, read back into one device tensor. The sequential loop parks its
+saved block inputs here too where ``offload_suffix_inputs_to_cpu`` is on (poros.core.blockwise).
 
 Host buffers are carved from page-locked slabs (``POROS_BOUNDARY_PIN`` or the
 process pin budget, ``poros.sss.pinning``), reused across updates. Once the host
@@ -44,7 +46,35 @@ class _Host:
         return self.buf[: self.nbytes].view(self.dtype).view(self.shape)
 
 
-Parked = Union[_Host, torch.Tensor]
+class _Pieces:
+    """A boundary larger than one slab, parked in whole-slab pieces in order (its bytes split at
+    slab size): the same bytes, read back into one device tensor."""
+
+    __slots__ = ("bufs", "shape", "dtype", "nbytes")
+
+    def __init__(self, bufs: List[torch.Tensor], shape: torch.Size, dtype: torch.dtype,
+                 nbytes: int) -> None:
+        self.bufs, self.shape, self.dtype, self.nbytes = bufs, shape, dtype, nbytes
+
+    def write(self, t: torch.Tensor) -> None:
+        """Copy ``t`` (contiguous) into the pieces, on the current stream."""
+        src = t.reshape(-1).view(torch.uint8)
+        off = 0
+        for buf in self.bufs:
+            buf.copy_(src[off:off + buf.numel()], non_blocking=True)
+            off += buf.numel()
+
+    def read(self, device: torch.device) -> torch.Tensor:
+        """The boundary on ``device``, copied back piece by piece on the current stream."""
+        out = torch.empty(self.nbytes, dtype=torch.uint8, device=device)
+        off = 0
+        for buf in self.bufs:
+            out[off:off + buf.numel()].copy_(buf, non_blocking=True)
+            off += buf.numel()
+        return out.view(self.dtype).view(self.shape)
+
+
+Parked = Union[_Host, _Pieces, torch.Tensor]
 
 
 SLAB_BYTES = 256 << 20  # a power of two: torch's host allocator locks exactly this much
@@ -199,20 +229,40 @@ class BoundaryOffload:
         keeps the device block alive until the copy has run.
         """
         nbytes = t.numel() * t.element_size()
-        buf = self._buffer(nbytes) if t.is_contiguous() else None
-        if buf is None:
+        host = self.park(t) if t.is_contiguous() else None
+        if host is None:
             self.stats["kept_on_device"] += 1
             return t
-        host = _Host(buf, t.shape, t.dtype, nbytes)
         cur = torch.cuda.current_stream(self.device)
         self.d2h.wait_stream(cur)
         self.d2h.wait_stream(self.h2d)  # a reused buffer's previous fetch has been read
         with torch.cuda.stream(self.d2h):
-            host.view().copy_(t, non_blocking=True)
+            if isinstance(host, _Pieces):
+                host.write(t)
+            else:
+                host.view().copy_(t, non_blocking=True)
         t.record_stream(self.d2h)
         self.stats["offloaded"] += 1
         self.stats["bytes_down"] += nbytes
         return host
+
+    def park(self, t: torch.Tensor) -> Optional[Union[_Host, _Pieces]]:
+        """Host room for ``t`` (contiguous): one buffer of a slab, or, for a boundary larger than
+        a slab (a long row: 13,107 tokens of a 5,120-wide fp32 hidden state), whole slabs in
+        pieces; None where the host grants no more (it stays on the device)."""
+        nbytes = t.numel() * t.element_size()
+        if nbytes <= SLAB_BYTES:
+            buf = self._buffer(nbytes)
+            return None if buf is None else _Host(buf, t.shape, t.dtype, nbytes)
+        bufs, left = [], nbytes
+        while left > 0:
+            buf = self._buffer(min(left, SLAB_BYTES))
+            if buf is None:
+                return None
+            bufs.append(buf)
+            left -= buf.numel()
+        self.stats["split"] = self.stats.get("split", 0) + 1
+        return _Pieces(bufs, t.shape, t.dtype, nbytes)
 
     def fetch(self, parked: Parked) -> torch.Tensor:
         """Start copying a parked boundary back; pass the result to :meth:`ready` before use."""
@@ -220,7 +270,8 @@ class BoundaryOffload:
             return parked
         self.h2d.wait_stream(self.d2h)  # the host copy must have landed
         with torch.cuda.stream(self.h2d):
-            t = parked.view().to(self.device, non_blocking=True)
+            t = (parked.read(self.device) if isinstance(parked, _Pieces)
+                 else parked.view().to(self.device, non_blocking=True))
         # The slab bytes are rewritten only next update, after d2h waits on h2d.
         return t
 

@@ -43,3 +43,16 @@ def fused_mask_digests(monkeypatch) -> dict:
 
     monkeypatch.setattr(fused, "_masks", probe)
     return got
+
+
+def hidden_card():
+    """A CPU test run as on a host without a GPU (tests/conftest.py's ``cpu_only``), in a
+    MonkeyPatch of its own, so a test that patches ``torch.cuda.is_available`` and undoes its
+    own patches keeps it. With a card present the engine computes on it (the trainer's device,
+    ``poros.patch.hf._resident_compute_device`` for a streamed model's resident set), so a test
+    that builds its model and inputs on the CPU would mix devices, or measure on the card."""
+    import torch
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(torch.cuda, "is_available", lambda: False)
+    return mp
