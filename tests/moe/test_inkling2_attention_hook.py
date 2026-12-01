@@ -38,9 +38,10 @@ from tests.moe.test_inkling2 import _prepared, _train  # noqa: E402
 FP32_GRADS, FP32_AFTER = 1e-5, 2e-3
 #: bf16: today's code rounds the scores, the bias and the probabilities to bf16, the tiled path
 #: keeps them in fp32, so the two differ by bf16 rounding. Relative L2 over all adapter gradients
-#: of the first update, and over all adapters after three (measured: 0.035 and 0.096); and fused
-#: bf16 is no farther from the fp32 run than eager bf16 is (measured: 0.745 against 0.748 and
-#: 0.292 against 0.292, mostly the weights' own bf16 rounding), within BF16_FACTOR.
+#: of the first update, and over all adapters after three (measured: 0.026 and 0.097); and fused
+#: bf16 is no farther from the fp32 run than eager bf16 is (measured: 0.529 against 0.528 and
+#: 0.231 against 0.230, mostly the weights' own bf16 rounding), within BF16_FACTOR. The same
+#: numbers on torch 2.10 and 2.14 (the bf16 model is the fp32 one rounded: _the_fp32_draws).
 BF16_GRADS, BF16_AFTER, BF16_FACTOR = 0.1, 0.25, 1.25
 
 @pytest.fixture(autouse=True)
@@ -125,7 +126,22 @@ def test_the_fused_context_builds_no_mask_and_no_distance(switch):
 
 def _three_updates(dtype, value, switch):
     switch(value)
-    return _train(_prepared(dtype, False, dropout=0.0))
+    m = _prepared(dtype, False, dropout=0.0)
+    if dtype != torch.float32:
+        _the_fp32_draws(m)
+    return _train(m)
+
+
+def _the_fp32_draws(m):
+    """Give a bf16 model the fp32 model's adapters, rounded. prepare_moe and randomize_lora_b
+    draw the adapters in the model's dtype, and torch's CPU generator draws bf16 differently by
+    release: 2.14 rounds the fp32 draws, 2.10 gives other numbers (relative L2 1.4 from the fp32
+    draws). Without this the bf16 cases would train another random model on each torch."""
+    want = dict(_prepared(torch.float32, False, dropout=0.0).named_parameters())
+    with torch.no_grad():
+        for name, param in m.named_parameters():
+            if param.requires_grad:
+                param.copy_(want[name])
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

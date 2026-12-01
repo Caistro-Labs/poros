@@ -307,7 +307,7 @@ def _qwen2_trainer(outdir, field):
 
 
 def test_a_bare_trainers_new_run_is_refused_and_its_resume_is_not(tmp_path, monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
 
     from tests.test_train_loop_cpu import _loader
 
@@ -485,6 +485,7 @@ print("clean")
 
 
 def test_unset_a_fresh_process_imports_and_records_nothing():
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")  # the child imports it
     kept = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
     done = subprocess.run([sys.executable, "-c", _UNSET], capture_output=True, text=True,
                           env={**kept, "PYTHONPATH": str(ROOT), "HF_HUB_OFFLINE": "1"})
@@ -527,6 +528,7 @@ print(json.dumps({"ran": config.ran_compute, "said": said}))
 @pytest.mark.parametrize("by", ["field", "variable"])
 @pytest.mark.parametrize("recorded", ["reference", None])
 def test_a_reference_or_unrecorded_resume_asked_for_the_kernel_never_loads_it(by, recorded):
+    pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")  # the child imports it
     from poros.train import compute as tc
 
     saved = {"ran_compute": ({"linear_attention": "reference", "linear_attention_reason": "r0"}

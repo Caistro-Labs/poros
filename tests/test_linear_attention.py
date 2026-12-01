@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pytest
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
-from poros.core import linear_attention as la
+torch = pytest.importorskip("torch")
+
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+from poros.core import linear_attention as la  # noqa: E402
 
 
 def _get_reference_fn():

@@ -665,6 +665,7 @@ def test_a_plan_request_takes_the_attention_the_trainer_decides_for_its_start(mo
     import json
     from pathlib import Path
 
+    pytest.importorskip("torch")
     from poros.plan import make
     from poros.plan.receipts import Request
     from poros.train.trainer import _run_attention

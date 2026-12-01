@@ -87,10 +87,10 @@ def test_buffered_fallback_when_odirect_is_refused(tmp_path, monkeypatch):
     path = _write(tmp_path, slabs)
     real_open = os.open
 
-    def refuse_direct(p, flags, *args):  # what overlay roots and old tmpfs do
+    def refuse_direct(p, flags, *args, **kwargs):  # what overlay roots and old tmpfs do
         if flags & getattr(os, "O_DIRECT", 0):
             raise OSError(22, "Invalid argument")
-        return real_open(p, flags, *args)
+        return real_open(p, flags, *args, **kwargs)  # dir_fd too: shutil.rmtree passes it
 
     monkeypatch.setattr(os, "open", refuse_direct)
     with SsdSource(path) as src:

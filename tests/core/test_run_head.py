@@ -157,7 +157,7 @@ def test_poros_run_above_the_rule_takes_the_chunked_head_and_matches_the_full_lo
     rule: as 1.0.0) and the chunked head (above it): equal to fp32 rounding, repeatable bit for
     bit, and the chunked run makes no fp32 tensor of a slice's [tokens, vocab] while the full
     one does."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from poros.core.fused import head
 
@@ -416,7 +416,7 @@ def test_a_recorded_chunked_head_is_refused_where_it_cannot_run(tmp_path, monkey
     """A checkpoint that recorded the chunked head, resumed or scored where it cannot run (a
     head that trains, one not computing in fp32, or no run head chosen here: off CUDA, a MoE
     model): refused with the reason, never the full logits in its place."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from poros.core.errors import PorosConfigError
 
@@ -468,7 +468,7 @@ def test_scoring_with_an_offloaded_head_copies_the_table_once(tmp_path, monkeypa
     """A compact (bf16) head held elsewhere, scored with the chunked run head: the log
     probabilities and the turn-end reads of every row share the one eval copy
     (DeviceHead.eval_weight), never a copy per call."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from poros.train import head as head_mod
     from poros.train import run
@@ -635,7 +635,7 @@ def test_scoring_copies_the_head_at_most_once_in_every_placement(tmp_path, monke
     eval copy every later call shares; an fp32 head where it computes is used as it is,
     whatever its values (an fp32 table whose values are bf16 ones included). Any tensor the
     size of the table made by an op (not a view) is counted."""
-    import torch
+    torch = pytest.importorskip("torch")
     from torch.utils._python_dispatch import TorchDispatchMode
 
     from poros.train import run

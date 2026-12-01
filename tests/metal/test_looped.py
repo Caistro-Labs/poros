@@ -84,11 +84,15 @@ def _lora(trainer) -> dict[str, nn.Parameter]:
 
 
 def _randomize(lora) -> None:
-    """lora_B starts at zero, and then no gradient of lora_A could be seen."""
+    """lora_B starts at zero, and then no gradient of lora_A could be seen. Drawn in fp32 and
+    rounded to each adapter's dtype: torch's CPU generator draws bf16 itself differently by
+    release (2.10 and 2.14 give other numbers), and the same adapters on every torch keep the
+    merged export's comparison on one model (on 2.10's bf16 draw the adapter moved the loss by
+    0.0002, below the merge's bf16 rounding)."""
     gen = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for param in lora.values():
-            param.copy_(0.03 * torch.randn(param.shape, generator=gen, dtype=param.dtype))
+            param.copy_(0.03 * torch.randn(param.shape, generator=gen, dtype=torch.float32))
 
 
 def _microstep(trainer, reference, pairs, batch):
@@ -376,15 +380,28 @@ def validated(monkeypatch):
         monkeypatch.setitem(registry._ARCHITECTURES, name, spec)
 
 
-def test_the_mac_path_trains_the_cuda_route_s_update_bit_for_bit(released, tmp_path,
-                                                                 validated):
+def _max_rel(got: torch.Tensor, want: torch.Tensor) -> float:
+    """The largest difference relative to the largest value (0 where both are all zeros)."""
+    got, want = got.detach().double(), want.detach().double()
+    return float((got - want).abs().max() / want.abs().max().clamp_min(1e-30))
+
+
+def _l2_rel(got: list, want: list) -> float:
+    """Relative L2 over every tensor of the two lists, flattened together."""
+    g = torch.cat([t.detach().double().flatten() for t in got])
+    w = torch.cat([t.detach().double().flatten() for t in want])
+    return float((g - w).norm() / w.norm().clamp_min(1e-30))
+
+
+def _two_routes(released, tmp_path, monkeypatch) -> list[dict]:
     """The released checkpoint on the Mac path's CPU double and on the CUDA route on the CPU
-    (poros.moe, experts held as NF4, the reference expert compute): the same 72 adapter tensors
-    by name and shape, the same initial bytes, and, update by update from there, the same
-    gradients and the same adapter and optimizer state, bit for bit. The two heads reduce the
-    loss in their own order (the Mac's whole fp32 logits, the CUDA route's chunked soft-capped
-    loss), so the loss values agree to rounding; the rows here hold 16 label tokens, a count
-    whose 1/n both scale by exactly."""
+    (poros.moe, experts held as NF4, the reference expert compute), three updates from the same
+    initial bytes, each update started on both from the Mac's adapters and optimizer state (so a
+    step's difference is measured, not three steps' compounded). Per update: whether the head's
+    logits are bit-equal; how far apart the two heads' gradients with respect to those fp32
+    logits are (``_max_rel``) and the losses (relative); and, relative L2 over all of them, the
+    adapter gradients and, after the step, the adapters and the optimizer state."""
+    from poros.core.fused import head as fused_head
     from poros.train.trainer import PorosTrainer
 
     source, _ = released
@@ -403,27 +420,108 @@ def test_the_mac_path_trains_the_cuda_route_s_update_bit_for_bit(released, tmp_p
     assert {n: p.shape for n, p in mine.items()} == {n: p.shape for n, p in theirs.items()}
     assert len(mine) == 6 * (4 + 8)
     assert all(torch.equal(p, theirs[n]) for n, p in mine.items())
-    for update in range(3):
-        for param in (*mine.values(), *theirs.values()):
-            param.grad = None
-        batch = lt.batch("right")
-        loss = mac._forward_blockwise_adapter_model(batch)
-        loss.backward()
-        mac._release_retained_forward_blocks()
-        want = cuda._forward_blockwise_adapter_model(batch)
-        want.backward()
-        assert abs(loss.item() - want.item()) <= 1e-6 * abs(want.item()), update
-        assert all(torch.equal(p.grad, theirs[n].grad) for n, p in mine.items()), update
-        mac._adapter_optimizer_step()
-        cuda._adapter_optimizer_step()
-        assert all(torch.equal(p, theirs[n]) for n, p in mine.items()), update
-        for name, param in mine.items():  # every entry: the moments, the remainder, the step
-            a, b = mac.optimizer.state[param], cuda.optimizer.state[theirs[name]]
-            assert a.keys() == b.keys(), (update, name)
-            assert ("remainder" in a) == (param.dtype == torch.bfloat16), (update, name)
-            for key in a:
-                assert (torch.equal(a[key], b[key]) if torch.is_tensor(a[key])
-                        else a[key] == b[key]), (update, name, key)
+
+    seen: dict = {}
+
+    def mac_logits(module, args, out):  # the Mac head's fp32 logits (the .float() it takes next
+        out = out.float()                # is then a no-op) and their gradient
+        seen["mac_logits"] = out.detach().clone()
+        out.register_hook(lambda g: seen.__setitem__("mac_grad", g.detach().clone()))
+        return out
+
+    real_ce = fused_head.softcap_ce_
+
+    def cuda_ce(lc, tgt, valid, softcap):  # the CUDA route's: in place, logits in, gradient out
+        seen["cuda_logits"], seen["valid"] = lc.detach().clone(), valid.clone()
+        total = real_ce(lc, tgt, valid, softcap)
+        seen["cuda_grad"] = lc.detach().clone()
+        return total
+
+    hook = mac._get_lm_head().register_forward_hook(mac_logits)
+    monkeypatch.setattr(fused_head, "softcap_ce_", cuda_ce)
+    out = []
+    try:
+        for update in range(3):
+            for param in (*mine.values(), *theirs.values()):
+                param.grad = None
+            seen.clear()
+            batch = lt.batch("right")
+            loss = mac._forward_blockwise_adapter_model(batch)
+            loss.backward()
+            mac._release_retained_forward_blocks()
+            want = cuda._forward_blockwise_adapter_model(batch)
+            want.backward()
+            n = seen["valid"].sum()  # the mean's divisor: the Mac's gradient carries 1/n
+            got = seen["mac_grad"].reshape(seen["cuda_grad"].shape) * n
+            row = dict(
+                logits_equal=torch.equal(seen["mac_logits"].reshape(seen["cuda_logits"].shape),
+                                         seen["cuda_logits"]),
+                logit_grad=_max_rel(got, seen["cuda_grad"]),
+                loss=abs(loss.item() - want.item()) / abs(want.item()),
+                grads=_l2_rel([p.grad for p in mine.values()], [theirs[k].grad for k in mine]))
+            mac._adapter_optimizer_step()
+            cuda._adapter_optimizer_step()
+            row["adapters"] = _l2_rel(list(mine.values()), [theirs[k] for k in mine])
+            sa, sb = [], []
+            for name, param in mine.items():  # every entry: the moments, the remainder, the step
+                a, b = mac.optimizer.state[param], cuda.optimizer.state[theirs[name]]
+                assert a.keys() == b.keys(), (update, name)
+                assert ("remainder" in a) == (param.dtype == torch.bfloat16), (update, name)
+                for key in a:
+                    if key != "step" and torch.is_tensor(a[key]) and a[key].is_floating_point():
+                        sa.append(a[key])
+                        sb.append(b[key])
+                    else:
+                        assert (torch.equal(a[key], b[key]) if torch.is_tensor(a[key])
+                                else a[key] == b[key]), (update, name, key)
+            row["state"] = _l2_rel(sa, sb)
+            out.append(row)
+            with torch.no_grad():  # the next update starts both routes from the Mac's state
+                for name, param in mine.items():
+                    theirs[name].copy_(param)
+                    a, b = mac.optimizer.state[param], cuda.optimizer.state[theirs[name]]
+                    for key in a:
+                        if torch.is_tensor(a[key]):
+                            b[key].copy_(a[key])
+                        else:
+                            b[key] = a[key]
+    finally:
+        hook.remove()
+    return out
+
+
+#: The two routes' heads are two implementations of the soft-capped cross-entropy: the Mac's
+#: whole logits through F.cross_entropy and autograd (exp of log_softmax; * 30, tanh_backward,
+#: / 30), the CUDA route's softcap_ce_ (exp(z - logsumexp(z)); * (1 - tanh^2)). Their fp32
+#: gradients with respect to the same logits differ by rounding in about a quarter of the
+#: elements (1,063 of 3,840 at update 0 on an x86 with AVX-512). Both cast that gradient to bf16
+#: before the head's backward GEMM, and the routes agreed bit for bit only where that rounding
+#: absorbed the difference: with ATen's scalar kernels (ATEN_CPU_CAPABILITY=default) one element
+#: sits on a bf16 rounding midpoint, rounds the other way, and the step differs from there. So
+#: the routes are held to each other within 3 times the worst measured over ATen's dispatch
+#: (default, avx2, avx512) x oneDNN's (SSE41, AVX2, the CPU's own), on torch 2.10.0 and 2.14.1,
+#: three updates each:
+#:   logit gradient 1.20e-7, loss 1.32e-7 (every setting);
+#:   adapter gradients 5.03e-3, adapters after the step 7.65e-3, optimizer state 5.84e-3
+#:   (ATen default only; 0 on every other setting).
+#: The logits are bit-equal on every setting. The public claim is narrower (docs/training.md:
+#: a Mac's results differ from a CUDA run's); each route against its own repeat, and streamed
+#: against resident, stay bit for bit in the tests above.
+CROSS_ROUTE = {"logit_grad": 3.6e-7, "loss": 4.0e-7, "grads": 1.6e-2, "adapters": 2.3e-2,
+               "state": 1.8e-2}
+
+
+def test_the_mac_path_trains_the_cuda_route_s_update_to_rounding(released, tmp_path, validated,
+                                                                  monkeypatch):
+    """The released checkpoint on the Mac path's CPU double and on the CUDA route on the CPU: the
+    same 72 adapter tensors by name and shape, the same initial bytes, bit-equal head logits,
+    and, update by update, the two heads' logit gradients, the loss, the adapter gradients, the
+    adapters and the optimizer state within CROSS_ROUTE (the optimizer's keys, the remainder of a
+    bf16 adapter and the step count equal)."""
+    for update, row in enumerate(_two_routes(released, tmp_path, monkeypatch)):
+        assert row["logits_equal"], update
+        for key, bound in CROSS_ROUTE.items():
+            assert row[key] < bound, (update, key, row)
 
 
 # -- Keeping the loop layers on the device -------------------------------------------------------

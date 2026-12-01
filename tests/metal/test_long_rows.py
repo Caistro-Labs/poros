@@ -40,6 +40,9 @@ from tests.metal import test_families as tf  # noqa: E402
 # fp32's rounding there; measured worst cases are in docs (MAC_LONGROW_BUILD.md): fp64 about 2e-7,
 # fp32 about 1e-6 (fp32 is what a Mac computes a dense model in).
 TOL = {torch.float64: 1e-6, torch.float32: 1e-5}
+#: fp32 log probability gradients over a 40,000-token vocabulary
+#: (test_logprobs_give_an_ignored_target_what_token_logprobs_gives says why).
+GRAD_TOL = 5e-5
 CAP = longrow.cap_bytes("apple-m4-10gpu-16gb")
 
 
@@ -781,7 +784,20 @@ def test_logprobs_give_an_ignored_target_what_token_logprobs_gives():
     got.sum().backward()
     assert torch.equal(b.grad[0, 3], torch.zeros(hidden)) and torch.equal(b.grad[0, 7],
                                                                            torch.zeros(hidden))
-    assert _rel(b.grad, a.grad) < TOL[torch.float32]
+    # The gradient, w[target] - softmax(w h) @ w over 40,000 rows, against fp64 and against
+    # token_logprobs'. In fp32 it rounds in the logits (up to 27 here: rounding them alone puts
+    # the gradient 6.5e-6 from fp64 on x86), and on an M4 in the softmax and the 40,000-term sum
+    # too (each up to 2.7e-5 there in a plain fp32 computation). Measured over eight seeds, each
+    # path against fp64 and the two against each other: x86 (torch 2.10 and 2.14) 4.9e-6 and
+    # 9.5e-6, an M4 (torch 2.15) 1.31e-5 and 1.78e-5; the macOS runner had the two 1.33e-5
+    # apart. TOL's 1e-5 is below that, so the gradient has its own bound, 2.8 times the worst
+    # measured.
+    w, h = head.rows.double(), h0.double()[0]
+    exact = torch.stack([torch.zeros(hidden, dtype=torch.float64) if tg < 0
+                         else w[tg] - torch.softmax(w @ h[i], 0) @ w
+                         for i, tg in enumerate(targets)])
+    assert _rel(b.grad[0], exact) < GRAD_TOL
+    assert _rel(b.grad, a.grad) < GRAD_TOL
 
 
 @pytest.mark.parametrize("bad", [-1, 40000, -101])
