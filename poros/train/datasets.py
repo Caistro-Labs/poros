@@ -338,7 +338,7 @@ def _load_and_tokenize(
         load_hub_dataset,
         resolve_dataset_spec,
     )
-    from poros.core.template_guard import TemplateBound, template_bound
+    from poros.core.template_guard import TemplateBound, template_bound  # noqa: F401
     from poros.core.tokenizer import load_tokenizer
 
     # Resolve the dataset spec BEFORE the tokenizer fetch so a bad spec fails

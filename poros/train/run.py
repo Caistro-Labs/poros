@@ -372,7 +372,8 @@ class Run:
         config._store_build_path = build_path
         from poros.preflight.resume import resumed_compute
 
-        resumed_compute(config, raw)  # the head and loss it ran: what the plan before the load sizes
+        # the head and loss it ran: what the plan before the load sizes
+        resumed_compute(config, raw)
         if "output_dir" not in settings:
             config.output_dir = str(_run_folder(ckpt))  # keep writing into the run's folder
         from poros.metal.longrow import adopt_checkpoint_here

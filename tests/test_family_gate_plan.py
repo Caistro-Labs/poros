@@ -114,7 +114,8 @@ def test_refused_reads_a_refusal_and_nothing_else(tmp_path):
         "error": {
             "code": "E_CONFIG",
             "exit_code": 2,
-            "message": f"path: fast trains block-major, which cannot ... with a decoder that {words}",
+            "message": (f"path: fast trains block-major, which cannot ... with a decoder that "
+                        f"{words}"),
         },
     }
     log = tmp_path / "log.txt"

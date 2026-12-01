@@ -33,9 +33,9 @@ import torch
 from torch import nn
 
 from poros.core.compute import (
-    HEAD_BY_LOSS,
-    HEAD_KEPT,
-    HEAD_UNRECORDED,
+    HEAD_BY_LOSS,  # noqa: F401
+    HEAD_KEPT,  # noqa: F401
+    HEAD_UNRECORDED,  # noqa: F401
     LINEAR_ATTENTION_PATH_RESUME_REFUSED,
     LINEAR_ATTENTION_PATH_RESUME_REMEDY,
 )

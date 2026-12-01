@@ -5,7 +5,8 @@ poros.core.compute.linear_attention_choice: unset, the transformers reference at
 probe passes (else the reference), =windowed the windowed path (bitwise where the
 row is a multiple of 64 tokens, else within about 1e-7); the MoE Qwen3.5 types stay on the
 reference. The trainer records it as ran_compute's linear_attention and
-linear_attention_reason, and a resume or an eval keeps the run's recorded mode (a checkpoint that recorded none stays on the reference)."""
+linear_attention_reason, and a resume or an eval keeps the run's recorded mode (a checkpoint
+that recorded none stays on the reference)."""
 
 from __future__ import annotations
 
@@ -910,9 +911,9 @@ def test_a_reopen_refuses_a_packed_call_as_the_uninterrupted_model_does(card):
     """A kernel installation whose first call took the reference rule (recorded windowed), and
     the same run reopened (windowed installed from its record): an uncached packed call is the
     same marked refusal on both, so the update is discarded either way."""
-    from poros.core.errors import PorosStackUnsupportedError
-
     import os
+
+    from poros.core.errors import PorosStackUnsupportedError
 
     os.environ[ENV] = "kernel"
     try:
@@ -1198,7 +1199,7 @@ def test_an_uncached_call_the_kernel_cannot_take_is_refused_decided_or_not(fake_
                                                                            decided):
     """A model installed on the kernel: a packed call or a four-dimensional mask, uncached, is
     refused (marked) whether the verdict is the kernel or not yet made, so a model never runs
-    two arithmetics; nothing reaches the model's own forward or the kernel."""
+    two kinds of arithmetic; nothing reaches the model's own forward or the kernel."""
     from poros.core.errors import PorosStackUnsupportedError
 
     model = _model()

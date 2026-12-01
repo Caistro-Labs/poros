@@ -5,7 +5,6 @@ the kernel verdict was made), on a trainer with a tiny PEFT Qwen3.5 model."""
 from __future__ import annotations
 
 import json
-import types
 
 import pytest
 

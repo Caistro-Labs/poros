@@ -91,8 +91,9 @@ def fused_attention() -> bool:
 
 # A fused call on another device, dtype or head size than the model's one
 # verdict was decided on.
-ATTENTION_CALL_CLASH = ("Attention was configured for {device} ({dtype}, head sizes {head_dims}), "
-                        "so a later call on {here} ({here_dtype}, head size {head_dim}) cannot run.")
+ATTENTION_CALL_CLASH = (
+    "Attention was configured for {device} ({dtype}, head sizes {head_dims}), "
+    "so a later call on {here} ({here_dtype}, head size {head_dim}) cannot run.")
 
 
 def _dtype_name(dtype: torch.dtype) -> str:

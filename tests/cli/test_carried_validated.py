@@ -83,7 +83,8 @@ NOT_ITS_WEIGHTS = ["model.layers.0.mlp.gate_proj.weight", "model.layers.0.self_a
 MIXED = [_EXPERTS.format(0), _EXPERTS.format(0) + "_scale", _EXPERTS.format(1)]
 RELEASED = [n for i in range(24) for n in (_EXPERTS.format(i), _EXPERTS.format(i) + "_scale")]
 CASES = [
-    ("weights", dict(names=NOT_ITS_WEIGHTS), "the checkpoint's tensor names do not match any of its experts"),
+    ("weights", dict(names=NOT_ITS_WEIGHTS),
+     "the checkpoint's tensor names do not match any of its experts"),
     ("mixed", dict(names=MIXED), "quantized on some layers and unquantized on others"),
     ("loop", dict(names=RELEASED, core_end=7), "could not read it (ValueError)"),
 ]
@@ -169,7 +170,8 @@ def test_the_route_refuses_it_too_for_poros_run_and_the_trainer(home, monkeypatc
             def preflight(entry, model_json, model_type):
                 pass
 
-    with pytest.raises(CarriedRefusedError, match="the checkpoint's tensor names do not match any of its experts"):
+    with pytest.raises(CarriedRefusedError,
+                       match="the checkpoint's tensor names do not match any of its experts"):
         route(Trainer, str(model), Startup())
     assert route(Trainer, str(_with_names(home / "released", RELEASED)), Startup()) == "moe"
     assert Trainer._routed_asserted is None  # validated: no on-card check

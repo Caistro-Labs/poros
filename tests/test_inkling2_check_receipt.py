@@ -1,7 +1,7 @@
-"""The larger card's check of one gate receipt (docs/validation/int/4090/inkling2/larger_card/scripts/
-check_receipt.py) on made-up receipts: the expert compute and the attention each arm ran must be
-the ones asked, from each arm's own record; a missing record, both arms on the torch tiling, or
-arms that differ FAIL."""
+"""The larger card's check of one gate receipt
+(docs/validation/int/4090/inkling2/larger_card/scripts/check_receipt.py) on made-up receipts:
+the expert compute and the attention each arm ran must be the ones asked, from each arm's own
+record; a missing record, both arms on the torch tiling, or arms that differ FAIL."""
 
 from __future__ import annotations
 

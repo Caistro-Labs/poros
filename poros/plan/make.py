@@ -2,7 +2,7 @@
 or unknown (with why), and the fit verdict the preflight reads (``poros.preflight.fit``).
 Torch-free."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import dataclasses
 from typing import TYPE_CHECKING, Optional
@@ -622,10 +622,11 @@ def make_plan(
         if base is not None:
             at = ("the length its rows reach" if rows_reach(cfg)
                   else f"the max_seq_length cap ({cfg.max_seq_length:,}): shorter rows park less")
-            host = Figure(value=_ceil1(base + parked), unit="GiB", source="estimated",
-                          receipt=host.receipt or "config.json",
-                          method=(f"{host.method if host.value is not None else 'the frozen layers in NF4'}"
-                                  f"; + {parked:.2f} GiB of saved block inputs in host RAM, at {at}"))
+            host = Figure(
+                value=_ceil1(base + parked), unit="GiB", source="estimated",
+                receipt=host.receipt or "config.json",
+                method=(f"{host.method if host.value is not None else 'the frozen layers in NF4'}"
+                        f"; + {parked:.2f} GiB of saved block inputs in host RAM, at {at}"))
             if host_free_gib is not None and host.value > host_free_gib:
                 host_fits = None  # it may not fit: a warning, never a refusal
                 host_basis = INPUTS_PAST_HOST.format(gib=host.value, free=host_free_gib)

@@ -422,7 +422,7 @@ def _torch_tiled_backward(
     sinks: torch.Tensor,
     out: torch.Tensor,
     m: torch.Tensor,
-    l: torch.Tensor,
+    l: torch.Tensor,  # noqa: E741
     grad_out: torch.Tensor,
     scaling: float,
     window: int | None,
@@ -601,7 +601,7 @@ class _TorchTiledAttention(torch.autograd.Function):
         block_m: int,
         block_n: int,
     ) -> torch.Tensor:
-        out, m, l = _torch_tiled_forward(
+        out, m, l = _torch_tiled_forward(  # noqa: E741
             q, k, v, bias_logits, sinks, scaling, window, pad_mask, block_m, block_n
         )
         ctx.save_for_backward(q, k, v, bias_logits, sinks, out, m, l, pad_mask)
@@ -613,7 +613,7 @@ class _TorchTiledAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):
-        q, k, v, bias_logits, sinks, out, m, l, pad_mask = ctx.saved_tensors
+        q, k, v, bias_logits, sinks, out, m, l, pad_mask = ctx.saved_tensors  # noqa: E741
         if grad_out.dtype != q.dtype:
             grad_out = grad_out.to(q.dtype)
         needs = tuple(bool(x) for x in ctx.needs_input_grad[:5])
@@ -928,7 +928,7 @@ if triton is not None:
         ]
     )
     def _bwd_preprocess_kernel(
-        O,
+        O,  # noqa: E741
         DO,
         SINK,
         M_IN,
@@ -1142,7 +1142,8 @@ if triton is not None:
         n_lo = tl.maximum(m_start - window + 1, 0) if HAS_WINDOW else 0
         n_hi = tl.minimum(m_start + BLOCK_M, T)
 
-        # Off-band keys on global layers have i - j >= E and j < i: skip bias loads and dBias writes.
+        # Off-band keys on global layers have i - j >= E and j < i: skip bias loads and dBias
+        # writes.
         if not HAS_WINDOW:
             raw_fast_end = tl.minimum(m_start, m_start - E + 1)
             n_fast_end = (tl.maximum(raw_fast_end, 0) // BLOCK_N) * BLOCK_N
@@ -1537,7 +1538,8 @@ if triton is not None:
                         other=0.0,
                     )
                     do = tl.load(
-                        do_base + offs_m_i64[:, None] * stride_dot + offs_d_i64[None, :] * stride_dod,
+                        do_base + offs_m_i64[:, None] * stride_dot
+                        + offs_d_i64[None, :] * stride_dod,
                         mask=mask_md,
                         other=0.0,
                     )
@@ -1741,7 +1743,7 @@ def _triton_backward(
     sinks: torch.Tensor,
     out: torch.Tensor,
     m: torch.Tensor,
-    l: torch.Tensor,
+    l: torch.Tensor,  # noqa: E741
     grad_out: torch.Tensor,
     scaling: float,
     window: int | None,
@@ -1985,7 +1987,7 @@ class _TritonAttention(torch.autograd.Function):
         window: int | None,
         pad_mask: torch.Tensor | None,
     ) -> torch.Tensor:
-        out, m, l, saved_pad = _triton_forward(
+        out, m, l, saved_pad = _triton_forward(  # noqa: E741
             q, k, v, bias_logits, sinks, scaling, window, pad_mask
         )
         ctx.save_for_backward(q, k, v, bias_logits, sinks, out, m, l, saved_pad)
@@ -1995,7 +1997,7 @@ class _TritonAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor):
-        q, k, v, bias_logits, sinks, out, m, l, saved_pad = ctx.saved_tensors
+        q, k, v, bias_logits, sinks, out, m, l, saved_pad = ctx.saved_tensors  # noqa: E741
         if grad_out.dtype != q.dtype:
             grad_out = grad_out.to(q.dtype)
         needs = tuple(bool(x) for x in ctx.needs_input_grad[:5])

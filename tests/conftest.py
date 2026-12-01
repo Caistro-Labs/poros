@@ -409,7 +409,8 @@ def inkling_carried(monkeypatch):
     import poros.core.arch_registry as registry
 
     for name in ("inkling2_loop", "inkling2_loop_text"):
-        spec = dataclasses.replace(registry._BUILTIN_ARCHITECTURES[name], status="target", parity="")
+        spec = dataclasses.replace(registry._BUILTIN_ARCHITECTURES[name], status="target",
+                                   parity="")
         monkeypatch.setitem(registry._BUILTIN_ARCHITECTURES, name, spec)
         monkeypatch.setitem(registry._ARCHITECTURES, name, spec)
 

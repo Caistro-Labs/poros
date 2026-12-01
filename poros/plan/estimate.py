@@ -3,7 +3,7 @@
 loop (``path_extra``, ``token_bytes``), and the upper bound a measured run of the same model
 puts on another setting of it (``_upper``, from config.json's sizes). Torch-free."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import dataclasses
 import math

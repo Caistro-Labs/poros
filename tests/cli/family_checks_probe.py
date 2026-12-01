@@ -6,11 +6,12 @@ For every family in the built-in registry, a stand-in Hub id whose default branc
 revision hold a config.json each (a Hugging Face cache with both snapshots, offline): the pin the
 same snapshot as the default branch, the default branch the family and the pin a qwen2, and the
 reverse; each without and with --unvalidated. And an uncatalogued qwen2 whose label count passes
-the bounded resolver's limit, pinned at the default branch's own snapshot, also with --detach. Each run is `poros train run.yaml --yes --json`
-on the simulated RTX 4090 (POROS_DEV_SIMULATE), stopped once the family checks are done (after
-command.arch_refusal). The recorded calls: preflight.arch.resolve_model_type, train_cmd's
-_family_gate and _assert_family, command.unvalidated_refusal, preflight.arch.carried_refusal and
-asserted_only, command.arch_refusal.
+the bounded resolver's limit, pinned at the default branch's own snapshot, also with --detach.
+Each run is `poros train run.yaml --yes --json` on the simulated RTX 4090 (POROS_DEV_SIMULATE),
+stopped once the family checks are done (after command.arch_refusal). The recorded calls:
+preflight.arch.resolve_model_type, train_cmd's _family_gate and _assert_family,
+command.unvalidated_refusal, preflight.arch.carried_refusal and asserted_only,
+command.arch_refusal.
 
 Run against another tree (how the reference was made):
 

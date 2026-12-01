@@ -17,7 +17,8 @@ for line in open(log, errors="replace"):
             err = json.loads(line)
         except ValueError:
             pass
-body = err.get("error") if isinstance(err.get("error"), dict) else {}  # poros.error.v1: {"error": {...}}
+# poros.error.v1: {"error": {...}}
+body = err.get("error") if isinstance(err.get("error"), dict) else {}
 steps = 0
 events = run_dir / "events.jsonl"
 if events.exists():

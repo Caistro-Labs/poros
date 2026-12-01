@@ -61,10 +61,10 @@ def test_off_a_mac_the_registry_says_validated_and_carries_nothing(monkeypatch):
 
 def test_the_status_names_evidence_that_is_in_the_repo():
     import poros.core.arch_registry as registry
+    from tests.benchmark_logs import benchmark_log  # the logs live in the companion repository
 
-    root = Path(registry.__file__).resolve().parents[2]
-    assert (root / registry.INKLING_EVIDENCE).is_file()
-    assert (root / registry.INKLING_MAC_EVIDENCE).is_file()
+    assert benchmark_log(registry.INKLING_EVIDENCE).is_file()
+    assert benchmark_log(registry.INKLING_MAC_EVIDENCE).is_file()
     for name in TYPES:
         spec = registry._BUILTIN_ARCHITECTURES[name]
         assert (spec.status, spec.parity, spec.entry, spec.mac) == ("validated", "0.00e+00",

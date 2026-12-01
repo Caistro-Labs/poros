@@ -116,7 +116,7 @@ def _window_bounds(
 
 
 def _alloc_bht_zeros(x: torch.Tensor) -> torch.Tensor:
-    """Allocate zeros matching the reference input-gradient layout (contiguous [B, H, T, ...] transposed)."""
+    """Allocate zeros matching the reference input-gradient layout (contiguous [B, H, T, ...] transposed)."""  # noqa: E501
     return torch.zeros_like(
         x.transpose(1, 2), memory_format=torch.contiguous_format
     ).transpose(1, 2)
@@ -824,7 +824,8 @@ class _ModuleWindowedFn(torch.autograd.Function):
                             if mask_w is not None
                             else h_w_in
                         )
-                        # Preserve forward creation order (qkv, z, b, a) for autograd reduction order.
+                        # Preserve forward creation order (qkv, z, b, a) for autograd reduction
+                        # order.
                         mq_raw_top = module.in_proj_qkv(h_w_eff).transpose(1, 2)
                         z_top = module.in_proj_z(h_w_eff).reshape(
                             batch_size, win_len, -1, module.head_v_dim
@@ -3299,7 +3300,8 @@ def _kernel_window_backward(
             num_stages=1,
         )
 
-        # L is dead after triangular inversion and M is dead after state sweep; reuse across launches.
+        # L is dead after triangular inversion and M is dead after state sweep; reuse across
+        # launches.
         dL_v = ws["L"]
         dM_acc = ws["M"]
         dbeta_v = torch.empty((B, H, N, 64), dtype=torch.float32, device=device)

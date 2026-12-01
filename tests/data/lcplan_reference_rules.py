@@ -1,3 +1,4 @@
+# ruff: noqa: E501 -- each reference is a function's verbatim source, one string per line
 """The trainer's decisions as they stood before the long-row plan touched them, verbatim:
 b7df188e1 (the release) where the release has the function, else 1e9a3a969 (the work
 branch this piece is on). tests/test_plan_long_rows.py runs each beside the current one

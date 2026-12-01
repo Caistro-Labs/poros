@@ -10,7 +10,7 @@ for a run and its plan alike.
 
 from __future__ import annotations
 
-import importlib.util
+import importlib.util  # noqa: F401
 from typing import Any, Optional
 
 from poros.core.errors import PorosConfigError

@@ -290,8 +290,10 @@ def test_kernels_run_twice_bitwise_equal(dtype, window, padded):
     prev_det = torch.are_deterministic_algorithms_enabled()
     torch.use_deterministic_algorithms(True)
     try:
-        r1 = _run_fwd_bwd(ak.triton_attend, q0, k0, v0, bias0, sinks0, dout, SCALING, window, pad_mask)
-        r2 = _run_fwd_bwd(ak.triton_attend, q0, k0, v0, bias0, sinks0, dout, SCALING, window, pad_mask)
+        r1 = _run_fwd_bwd(ak.triton_attend, q0, k0, v0, bias0, sinks0, dout, SCALING, window,
+                          pad_mask)
+        r2 = _run_fwd_bwd(ak.triton_attend, q0, k0, v0, bias0, sinks0, dout, SCALING, window,
+                          pad_mask)
     finally:
         torch.use_deterministic_algorithms(prev_det)
 

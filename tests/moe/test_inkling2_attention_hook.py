@@ -446,8 +446,9 @@ def _trainer(model, tmp_path, monkeypatch, card_check=None):
                               _same_run=lambda ckpt: [], global_step=0, _run_id=None,
                               card_check=card_check, block_manager=None)
     trainer.compute = RunCompute(trainer)
-    trainer.keep_recorded_compute = lambda c, resume: checkpointing._Checkpointing.keep_recorded_compute(
-        trainer, c, resume=resume)
+    trainer.keep_recorded_compute = (
+        lambda c, resume: checkpointing._Checkpointing.keep_recorded_compute(
+            trainer, c, resume=resume))
     return trainer
 
 
@@ -498,7 +499,8 @@ def test_a_resume_on_a_card_that_decides_another_path_says_so_once(switch, fresh
         m(input_ids=tiny.ids()).logits.sum()
     record = config.ran_compute["inkling_attention"]
     assert record["path"] == "torch" and record["path_was"] == "kernel"
-    assert len([r for r in caplog.records if "while this GPU's check selected the" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records
+                if "while this GPU's check selected the" in r.getMessage()]) == 1
 
 
 def test_the_mode_is_the_loaded_model_s_not_the_process_s(switch, fresh_probe, tmp_path,
@@ -641,7 +643,8 @@ def test_an_explicit_matching_resume_still_compares_the_old_path(switch, fresh_p
         m(input_ids=tiny.ids()).logits.sum()
     record = trainer.config.ran_compute["inkling_attention"]
     assert record["path"] == "torch" and record["path_was"] == "kernel"
-    assert len([r for r in caplog.records if "while this GPU's check selected the" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records
+                if "while this GPU's check selected the" in r.getMessage()]) == 1
 
 
 @pytest.mark.parametrize("setting,recorded,want", [
@@ -789,7 +792,8 @@ def test_a_decided_model_compares_the_path_a_fused_load_recorded(switch, fresh_p
         m(input_ids=tiny.ids()).logits.sum()
     record = trainer.config.ran_compute["inkling_attention"]
     assert record["path"] == "torch" and record["path_was"] == "kernel"
-    assert len([r for r in caplog.records if "while this GPU's check selected the" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records
+                if "while this GPU's check selected the" in r.getMessage()]) == 1
 
 
 def test_an_eval_on_another_card_warns_once(switch, fresh_probe, tmp_path, monkeypatch, caplog):
@@ -808,7 +812,8 @@ def test_an_eval_on_another_card_warns_once(switch, fresh_probe, tmp_path, monke
         _Checkpointing.load_checkpoint(trainer, str(ckpt), load_optimizer=False, load_rng=False)
         m(input_ids=tiny.ids()).logits.sum()  # the adapter's pass
     assert trainer.config.ran_compute["inkling_attention"]["path_was"] == "kernel"
-    assert len([r for r in caplog.records if "while this GPU's check selected the" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records
+                if "while this GPU's check selected the" in r.getMessage()]) == 1
 
 
 def test_a_direct_resume_onto_another_checked_attention_says_what_to_do(

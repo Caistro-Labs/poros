@@ -930,13 +930,16 @@ def test_a_bound_from_a_receipt_of_another_head_never_replaces_the_runs_own_esti
     plan = _planner()
     kw = dict(path="sequential", offload_embeddings_and_head=True)
     monkeypatch.setattr(make, "_calibrated", lambda *a, **k: None)
-    bound = plan(_told(_cfg(512, loop=None, **kw), loop="classic")).peak_vram_allocated  # the receipts'
+    # the receipts'
+    bound = plan(_told(_cfg(512, loop=None, **kw), loop="classic")).peak_vram_allocated
     high = bound.value + 5.0
     monkeypatch.setattr(make, "_calibrated", lambda *a, **k: Figure(
         value=high, unit="GiB", source="estimated", method="stand-in", receipt="config.json"))
-    assert plan(_told(_cfg(512, loop=None, **kw), loop="classic")).peak_vram_allocated.value == bound.value
+    assert (plan(_told(_cfg(512, loop=None, **kw), loop="classic")).peak_vram_allocated.value
+            == bound.value)
     for told in ({"loop": "sft"}, {"loop": "dpo"}, {"head": "full"}):
-        assert plan(_told(_cfg(512, loop=None, **kw), **told)).peak_vram_allocated.value == high, told
+        assert (plan(_told(_cfg(512, loop=None, **kw), **told)).peak_vram_allocated.value
+                == high), told
     assert make._receipt_shape("qwen3.8-27b-rtx3090-oasst1") == ("chunked", False)
     assert make._receipt_shape("recipe-prefer-rtx4090") == ("full", True)
     assert make._receipt_shape("recipe-big-72b-fast-rtx4090") == ("full", False)
@@ -1533,10 +1536,10 @@ def test_a_witness_is_a_row_the_run_trains_on(tmp_path, monkeypatch, held_long):
     """A recipe run that holds a row out (eval_rows 1, by seed): the gate proves nothing (which
     row the split takes is the run's own); at the load, from the data it built and split as the
     run splits it, the length is reached only where a row it trains on fills it."""
+    import random
+
     from poros import data as pdata
     from poros.cli.commands import train as cli_train
-
-    import random
 
     rows = [{"text": "short " * 30} for _ in range(60)]
     picked = random.Random(0).sample(range(60), 1)[0]  # the row the run's split holds out
@@ -2998,10 +3001,9 @@ def test_the_peft_probe_never_raises_and_a_failure_is_no_peft(fresh_probe, monke
     """The probe's child timing out, failing to start, exiting non-zero, or importing another
     PEFT than this process would (or saying no file): no PEFT, its reason recorded, cached;
     never an exception."""
+    import importlib.util
     import subprocess
     from types import SimpleNamespace
-
-    import importlib.util
 
     if importlib.util.find_spec("peft") is None:  # found, not imported: the child is what fails
         pytest.skip("no PEFT here")
@@ -3309,8 +3311,8 @@ def test_the_load_rechecks_on_the_resolved_path_and_the_loads_own_evidence(fresh
     assert seen["at"] == 2048
     assert cfg.path in (None, "efficient")
     # and on the resolved path the re-check finds the measured placement and takes no action
-    monkeypatch.setattr(cli_train, "_not_the_measured_compute", lambda c, mc=None: "the loader takes "
-                        "native adapters")
+    monkeypatch.setattr(cli_train, "_not_the_measured_compute",
+                        lambda c, mc=None: "the loader takes native adapters")
     at = cfg.model_copy(deep=True)
     at._reached_length = 2048
     dropped = real(cfg, at, F.planner_here("qwen3_5", Q27))
@@ -3325,7 +3327,6 @@ def test_a_coverage_dropped_at_the_load_is_said_and_refused_as_the_gate_does(fre
     pytest.importorskip("torch")
     from poros.cli.commands import train as cli_train
     from poros.core import compute
-    from poros.core.card import named_card
 
     monkeypatch.setattr(compute, "triton_installed", lambda: True)
     from poros.core.arch_registry import registry_type

@@ -649,7 +649,7 @@ def _plan_gate(cfg: "PorosConfig", model_type: Optional[str], force: bool,
     """Refuse (exit 3) a run that cannot fit the GPU or host RAM, before the download.
     ``attention``: a looped decoder's decided attention, which the plan judges."""
 
-    from poros.cli import views
+    from poros.cli import views  # noqa: F401
     from poros.plan.configs import read_model_config
     from poros.preflight.fit import check, planner_here
 
@@ -1048,7 +1048,7 @@ def _the_loads_files(asked: "PorosConfig", here, model_type: Optional[str], *,
     fetch, kept for this attempt's load), the planner on its config.json, the family it names
     (registry_type, as the trainer routes it), and its tokenizer files. Otherwise no file of the
     load is known, and the gate's planner plans with no measured run covering it."""
-    from poros.core import compute
+    from poros.core import compute  # noqa: I001
 
     from poros.cli.ui import simulate
 

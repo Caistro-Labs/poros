@@ -15,7 +15,7 @@ import pytest
 torch = pytest.importorskip("torch")
 modeling = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
 
-from tests.linear_attention_padding_cases import CASES, T, T_PARTIAL, both  # noqa: E402
+from tests.linear_attention_padding_cases import CASES, T_PARTIAL, T, both  # noqa: E402
 
 
 def _check(batch, left, right, level, length):

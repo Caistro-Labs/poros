@@ -37,6 +37,12 @@ def home(tmp_path, monkeypatch):
     shutil.copy(REAL, repo / "snapshots" / REVISION / "config.json")
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))
+    # huggingface_hub reads its cache folder once, at import: the variables alone would leave
+    # the run reading this machine's own cache (a runner's is empty, a developer's may hold it)
+    import huggingface_hub.constants
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))
     import poros.core.env
 
     monkeypatch.setattr(poros.core.env, "host_ram_free", lambda: 64.0)

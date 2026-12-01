@@ -490,7 +490,6 @@ def test_no_room_on_the_disk_for_the_slice_is_refused_before_it_is_cut(base, tmp
     from collections import namedtuple
 
     from poros.core.errors import PorosDiskError
-    from poros.moe import card_check
 
     usage = namedtuple("usage", "total used free")
     monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10, 10, 0))
@@ -505,7 +504,6 @@ def test_no_room_on_the_disk_for_the_slice_is_refused_before_it_is_cut(base, tmp
 @pytest.mark.parametrize("stop", [OSError(28, "No space left on device"), KeyboardInterrupt()],
                          ids=["full disk", "interrupt"])
 def test_a_cut_that_stops_leaves_no_slice_behind(base, tmp_path, monkeypatch, small_card, stop):
-    from poros.moe import card_check
     from poros.moe.inkling2 import slice as slicer
 
     def partly(src, dst, layers, experts):

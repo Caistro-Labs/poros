@@ -14,7 +14,7 @@ pytest.importorskip("triton")
 
 from poros.core import linear_attention as la  # noqa: E402
 from tests import linear_attention_padding_cases as cases  # noqa: E402
-from tests.linear_attention_padding_cases import CASES, T, T_PARTIAL, both  # noqa: E402
+from tests.linear_attention_padding_cases import CASES, T_PARTIAL, T, both  # noqa: E402
 
 
 def _close(name, got, want, atol, rtol):

@@ -6,7 +6,6 @@ the receipts' own defaults. Torch-free."""
 from __future__ import annotations
 
 import functools
-
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional

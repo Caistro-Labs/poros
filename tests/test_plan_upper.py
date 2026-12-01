@@ -605,9 +605,9 @@ def _fresh_attention_setting(monkeypatch) -> None:
 
 def test_a_looped_cell_bounds_a_plan_only_at_its_own_attention(monkeypatch):
     """Through make_plan: an Inkling 2 Mini RTX 4090 cell of a fused run (1 x 8, 1,024 tokens)
-    planted below the measured ones gives a shorter fused run its upper bound, and gives none to a run the trainer decides eager
-    for, or to one with POROS_INKLING_ATTENTION set to eager (_upper checks the looped attention,
-    as matches and _holds_no_more do)."""
+    planted below the measured ones gives a shorter fused run its upper bound, and gives none to
+    a run the trainer decides eager for, or to one with POROS_INKLING_ATTENTION set to eager
+    (_upper checks the looped attention, as matches and _holds_no_more do)."""
     import json
     import os
     from pathlib import Path

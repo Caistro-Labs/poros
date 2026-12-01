@@ -107,7 +107,8 @@ def test_oracle_matches_eager_float64(window, seq, batch, padded):
     heads, kv_heads, dim, extent = 6, 2, 12, 13
     scaling = dim**-0.5
     q0, k0, v0, bias0, sinks0, dout = _make_inputs(
-        batch, heads, kv_heads, seq, dim, extent, torch.float64, seed=101 + seq, transposed_views=True
+        batch, heads, kv_heads, seq, dim, extent, torch.float64, seed=101 + seq,
+        transposed_views=True
     )
     pad_mask = _padded_batch3_mask(seq) if padded else None
 

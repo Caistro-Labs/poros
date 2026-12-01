@@ -167,7 +167,8 @@ def no_download(monkeypatch):
 
 
 CASES = [
-    ("weights", dict(names=NOT_ITS_WEIGHTS), "the checkpoint's tensor names do not match any of its experts"),
+    ("weights", dict(names=NOT_ITS_WEIGHTS),
+     "the checkpoint's tensor names do not match any of its experts"),
     ("mixed", dict(names=MIXED), "quantized on some layers and unquantized on others"),
     ("loop", dict(names=RELEASED, core_end=7), "could not read it (ValueError)"),
 ]

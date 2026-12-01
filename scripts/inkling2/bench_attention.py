@@ -44,9 +44,12 @@ def _is_oom(exc: BaseException) -> bool:
 
 def _make_inputs(seq: int, dtype: torch.dtype, device: torch.device):
     gen = torch.Generator(device=device).manual_seed(0)
-    q = (torch.randn((BATCH, HEADS, seq, HEAD_DIM), generator=gen, device=device, dtype=dtype) * 0.5).requires_grad_(True)
-    k = (torch.randn((BATCH, KV_HEADS, seq, HEAD_DIM), generator=gen, device=device, dtype=dtype) * 0.5).requires_grad_(True)
-    v = (torch.randn((BATCH, KV_HEADS, seq, HEAD_DIM), generator=gen, device=device, dtype=dtype) * 0.5).requires_grad_(True)
+    q = (torch.randn((BATCH, HEADS, seq, HEAD_DIM), generator=gen, device=device,
+                      dtype=dtype) * 0.5).requires_grad_(True)
+    k = (torch.randn((BATCH, KV_HEADS, seq, HEAD_DIM), generator=gen, device=device,
+                      dtype=dtype) * 0.5).requires_grad_(True)
+    v = (torch.randn((BATCH, KV_HEADS, seq, HEAD_DIM), generator=gen, device=device,
+                      dtype=dtype) * 0.5).requires_grad_(True)
     # Match the transposed layout produced by the relative-position and sink projections.
     bias = (
         torch.randn((BATCH, seq, HEADS, REL_EXTENT), generator=gen, device=device, dtype=dtype)
@@ -55,7 +58,8 @@ def _make_inputs(seq: int, dtype: torch.dtype, device: torch.device):
     sinks = (
         torch.randn((BATCH, seq, HEADS), generator=gen, device=device, dtype=dtype) * 0.5
     ).transpose(1, 2).unsqueeze(-1).detach().requires_grad_(True)
-    dout = torch.randn((BATCH, HEADS, seq, HEAD_DIM), generator=gen, device=device, dtype=dtype) * 0.5
+    dout = torch.randn((BATCH, HEADS, seq, HEAD_DIM), generator=gen, device=device,
+                       dtype=dtype) * 0.5
     return q, k, v, bias, sinks, dout
 
 

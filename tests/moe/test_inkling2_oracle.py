@@ -108,7 +108,7 @@ def test_the_decoder_matches_the_official_one(tmp_path, shape):
     assert _rel(out.logits, ref["logits"]) < RTOL
     params = dict(m.named_parameters())
     assert ref["grads"].keys() == params.keys()
-    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in params.items()), RTOL)
+    _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in params.items()), RTOL)
 
 
 #: bf16. Both decoders in bf16 are far from the fp32 truth on these random weights (logits 17%
@@ -179,7 +179,7 @@ def test_right_padding_matches_the_official_one(tmp_path, shape):
     real = mask.bool()
     assert _rel(out.loss, ref["loss"]) < RTOL
     assert _rel(out.logits[real], ref["logits"][real]) < RTOL
-    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), RTOL)
+    _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), RTOL)
 
 
 @pytest.mark.parametrize("held", ["released", "nf4"])
@@ -280,7 +280,7 @@ def test_poros_training_matches_the_official_one_with_its_adapters(tmp_path):
             key = f"{prefix}.mlp.experts.poros_lora.{leaf.removeprefix('lora_')}"
         mine[key] = param.grad
     assert mine.keys() == ref["grads"].keys()
-    worst = _within(((_rel(g, ref["grads"][n]), n) for n, g in mine.items()), RTOL)
+    _within(((_rel(g, ref["grads"][n]), n) for n, g in mine.items()), RTOL)
 
 
 @pytest.mark.skipif(not TINY_CHECKPOINT, reason="POROS_INKLING_TINY_CHECKPOINT not set")
@@ -317,7 +317,7 @@ def test_the_released_format_converts_as_transformers_loads_it(tmp_path):
     out.loss.backward()
     rtol = RTOL_RELEASED if config.hidden_size == RELEASED_HIDDEN else RTOL
     assert _rel(out.logits, ref["logits"]) < rtol
-    worst = _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), rtol)
+    _within(((_rel(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()), rtol)
 
 
 def _float64_here(monkeypatch):
@@ -325,7 +325,6 @@ def _float64_here(monkeypatch):
     its modeling module's float32 read as float64 and Tensor.float made Tensor.double, for this
     test only."""
     import poros.moe.inkling2.modeling as modeling
-
     from tests.moe.inkling2_oracle import _Float64Torch
 
     monkeypatch.setattr(modeling, "torch", _Float64Torch())
@@ -353,8 +352,8 @@ def test_the_decoder_in_float64_is_the_official_one(tmp_path, shape, monkeypatch
     assert _rel64(out.logits, ref["logits"]) < FLOAT64_RTOL
     params = dict(m.named_parameters())
     assert ref["grads"].keys() == params.keys()
-    worst = _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in params.items()),
-                    FLOAT64_RTOL)
+    _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in params.items()),
+            FLOAT64_RTOL)
 
 
 @pytest.mark.skipif(not TINY_CHECKPOINT, reason="POROS_INKLING_TINY_CHECKPOINT not set")
@@ -391,6 +390,6 @@ def test_the_released_format_in_float64_is_the_official_one(tmp_path, monkeypatc
     out.loss.backward()
     assert _rel64(out.loss, ref["loss"]) < FLOAT64_RTOL
     assert _rel64(out.logits, ref["logits"]) < FLOAT64_RTOL
-    worst = _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()),
-                    FLOAT64_RTOL)
+    _within(((_rel64(p.grad, ref["grads"][n]), n) for n, p in m.named_parameters()),
+            FLOAT64_RTOL)
 
