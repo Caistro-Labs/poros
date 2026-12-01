@@ -59,18 +59,6 @@ pytest
 [Contributing](https://github.com/Caistro-Labs/poros/blob/main/CONTRIBUTING.md) says how to report
 a bug, a hardware result or an idea.
 
-## Install 1.0.1 nightly
-
-Poros 1.0.1 adds Inkling 2 Mini on Linux NVIDIA GPUs and Macs, plus an opt-in linear attention kernel
-for dense Qwen3.5, 3.6, and 3.8 models. Until it reaches PyPI, install it from GitHub's `nightly`
-branch (`pip install poros-train` still installs 1.0.0).
-
-```bash
-pip install git+https://github.com/Caistro-Labs/poros@nightly
-```
-
-On a Mac, run `uv pip install git+https://github.com/Caistro-Labs/poros@nightly` inside the [`uv` setup](mac.md#install-and-train).
-
 ## The latest from main
 
 PyPI has the stable releases. To install what is on `main` today:
