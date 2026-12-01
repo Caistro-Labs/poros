@@ -5,6 +5,7 @@ the receipts' own defaults. Torch-free."""
 
 from __future__ import annotations
 
+import functools
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -15,7 +16,7 @@ from poros.core.card import (
     _norm,
     fused_rank_reason,
 )
-from poros.core.compute import choose
+from poros.core.compute import choose, dense_fused, json_logit_softcap
 from poros.core.config import train_path
 from poros.core.fused_tiles import rope_kernel_head_dim
 from poros.core.schemas import PlanBound, PlanGpu, PlanNearest
@@ -42,7 +43,7 @@ _OTHER_GPU = {
 # scripts that wrote them set these). Any other value plans as unknown.
 _RECEIPT_DEFAULTS = (
     "torch_dtype", "freeze_embeddings", "freeze_lm_head", "lora_target_modules", "lora_bias",
-    "enable_prefetch", "offload_suffix_inputs_to_cpu", "adapter_backend",
+    "enable_prefetch", "adapter_backend",
     "attn_implementation", "debug_memory",
     "moe_expert_grouping",
 )
@@ -108,6 +109,24 @@ def _grows_request(req: Any) -> bool:
     return req.entry == "moe" and req.path == "fast" and req.expert_cache is None
 
 
+def _sizes_to_free(req: Any) -> bool:
+    """A looped decoder's request on the sequential loop with moe_expert_cache_gib unset: its
+    expert cache, one layer at least, grows into what its card leaves free (poros.train.compute),
+    so a receipt of it holds where at least the VRAM its run could hold is free."""
+    return (req.entry == "moe" and req.path == "sequential"
+            and req.looped_attention is not None and req.expert_cache is None)
+
+
+def _one_layer(c: dict) -> bool:
+    """Whether receipt ``c``'s expert cache ended at one layer, the least a run holds: the least
+    any run of its model that records its cache ended with (the held-back runs record it)."""
+    cache = c["fields"].get("expert_cache_size", {}).get("value")
+    return cache is not None and cache == min(
+        (x["fields"]["expert_cache_size"]["value"] for x in _cells.HELD_BACK + _cells.CELLS
+        if x["key"]["model"] == c["key"]["model"] and "expert_cache_size" in x["fields"]),
+        default=None)
+
+
 # A run's VRAM budget (poros.sss.tune.vram_budget: free plus its own reserved, measured once the
 # model has loaded) is below the free VRAM a plan reads before the process starts by at least its
 # CUDA context, a few hundred MiB on any card measured: a plan reading at most this much more free
@@ -154,11 +173,60 @@ def _key_value(key: dict, name: str) -> Any:
         return key.get("moe_compute", "reference")
     if name == "fused_compute":  # every receipt before poros.core.fused ran PEFT's modules
         return key.get("fused_compute", False)
-    if name == "offload":
-        return bool(key.get("offload", False))
+    if name in ("offload", "host_inputs"):
+        return bool(key.get(name, False))
     if name in ("expert_cache", "dequant_cache"):
         return key.get(name)
+    if name == "attention":  # every receipt before the choice ran the math backend
+        return key.get(name, "math")
+    if name == "loss":  # before the choice: the full logits, a looped decoder's chunked loss
+        return key.get(name) or ("chunked" if _looped_key(key) else "full")
+    if name == "head":  # what that run computed: the fused compute's chunked head on a dense
+        # model whose logits are not soft-capped, else the full logits; a recipe's run took the
+        # full logits (cells._recipe_shape)
+        return key.get(name) or ("chunked" if key.get("fused_compute")
+                                 and key.get("entry") == "dense"
+                                 and not capped(str(key.get("model", ""))) else "full")
+    if name == "pair":  # one row a pass, but a pair recipe's run; "any": a cell of both
+        held = key.get(name, False)
+        return held if held == "any" else bool(held)
+    if name == "looped_attention":  # a looped decoder's (Request.looped_attention); others: None
+        return key.get("looped_attention")
     return key[name]
+
+
+#: Whether a model's logits are soft-capped, as a plan read it from the config.json the run itself
+#: has (note_capped): first, before what this machine's cache or Poros's shipped facts hold.
+_CAPPED_SEEN: dict = {}
+
+
+def note_capped(model: str, is_capped: bool) -> None:
+    """What a plan read of ``model``'s config.json: its logits soft-capped or not (capped)."""
+    _CAPPED_SEEN[str(model)] = bool(is_capped)
+
+
+def capped(model: str) -> bool:
+    """Whether ``model``'s LM head logits are soft-capped: as a plan read the run's own config.json
+    (note_capped), else as this machine's cache or the shipped facts hold it (_capped)."""
+    seen = _CAPPED_SEEN.get(str(model))
+    return seen if seen is not None else _capped(str(model))
+
+
+@functools.lru_cache(maxsize=64)
+def _capped(model: str) -> bool:
+    """Whether ``model``'s LM head logits are soft-capped (final_logit_softcapping in its
+    config.json, as this machine or Poros's shipped facts hold it): no chunked head takes
+    them."""
+    from poros.plan.configs import cached_model_config
+
+    c = cached_model_config(model) or {}
+    return json_logit_softcap(c) is not None  # any value set is a cap, as the trainer reads it
+
+
+def _looped_key(key: dict) -> bool:
+    """Whether a receipt key is a looped decoder's (Inkling 2 Mini), whose loss was always the
+    chunked soft-capped one."""
+    return "inkling-2" in str(key.get("model", "")).lower()
 
 
 # Key fields each figure does not depend on (every figure must be listed).
@@ -220,11 +288,39 @@ class Request:
     # None: the path's default (a key without one ran it)
     expert_cache: Optional[float] = None
     dequant_cache: Optional[int] = None
+    # offload_suffix_inputs_to_cpu on the sequential loop (the only loop that reads it): its saved
+    # block inputs in host RAM; a key without it kept them on the GPU
+    host_inputs: bool = False
+    # the attention kernel the run resolves (poros.core.compute.attention_choice); a key without
+    # one ran the math backend, as every receipt before the choice did
+    attention: str = "math"
+    # the head's loss: "chunked" (the soft-capped loss a chunk of rows at a time) or "full"; a
+    # key without one ran the full logits, a looped decoder's the chunked loss (_key_value)
+    loss: str = "full"
+    # the LM head the run's loop takes ("chunked": the fused compute's; "full": the whole
+    # logits, poros.Run's or PEFT's modules') and whether a pass holds a pair (chosen and
+    # rejected), as the run's caller told them (PorosConfig.tell_loop / tell_head); None: not
+    # told, and not keyed (a key without them: _key_value's defaults)
+    head: Optional[str] = None
+    pair: Optional[bool] = None
+    # a request of the release's plan (poros.plan.make.as_released): it matches and is bounded as
+    # b7df188e1 matched, by the fields it had (none of _SINCE_RELEASE). Never a key's own field
+    released: bool = False
+    # a looped decoder's attention (Inkling 2 Mini): the mode its run trains on, "fused" or
+    # "eager", as the trainer's one decision gives it for this start (make_plan's
+    # looped_attention: poros train's, from the setting, the checkpoint the run opens, the
+    # folder's newest unless the run replaces it, else the card's check), "undecided" where the
+    # plan was given none; None for any other model. A cell of such a model is reused only by a
+    # run of the same mode: a key without one, or "undecided", matches no looped run.
+    looped_attention: Optional[str] = None
 
     @classmethod
     def of(cls, cfg: "PorosConfig", entry: str, *, cuda: bool = True,
            silu_experts: bool = True, triton: Optional[bool] = True,
-           cap: Optional[tuple] = None, rope_head_dim: Optional[int] = None) -> "Request":
+           cap: Optional[tuple] = None, rope_head_dim: Optional[int] = None,
+           attention: str = "math", loss: str = "full", head: Optional[str] = None,
+           pair: Optional[bool] = None, peft: Optional[bool] = True,
+           looped: bool = False, looped_attention: Optional[str] = None) -> "Request":
         """The key ``cfg`` asks for; ``cuda=False`` for a Mac's plan, where no MoE run takes the
         fused compute (it is CUDA's), ``silu_experts=False`` for a model whose experts the fused
         compute cannot run (poros.moe.arch.experts_silu), ``triton`` whether the run's machine
@@ -237,12 +333,16 @@ class Request:
         # the compute a run takes (poros.core.compute, the trainer's own decision); "auto" -- the
         # model's layers decide -- is fused wherever silu_experts says the experts qualify
         choice = choose(cfg, entry=entry, cuda=cuda, triton=triton, silu_experts=silu_experts)
-        fused = dense and choice.fused
+        # a dense run's: the one decision the trainer takes (poros.core.compute.dense_fused),
+        # the adapters as the loader will choose them (``peft``: whether PEFT is there; None,
+        # this machine's), the card's capability at the rank where known
+        fused = dense and dense_fused(
+            cfg, cuda=cuda, triton=triton, peft=peft,
+            rank_reason=(fused_rank_reason(cap, cfg.lora_rank, head_dim=rope_head_dim)
+                         if cuda and cap is not None else None)).fused
         moe = {"auto": "fused"}.get(choice.moe_expert, choice.moe_expert) \
             if entry == "moe" else "reference"
         if cuda and cap is not None:
-            if fused and fused_rank_reason(cap, cfg.lora_rank, head_dim=rope_head_dim):
-                fused = False
             if moe == "fused" and fused_rank_reason(cap, cfg.lora_rank, entry="moe"):
                 moe = "reference"
         return cls(
@@ -266,10 +366,38 @@ class Request:
             # read by block-major alone (the sequential loop reads nothing of it)
             dequant_cache=cfg.nf4_dequant_cache_mb
             if dense and train_path(cfg) != "sequential" else None,
+            host_inputs=bool(cfg.offload_suffix_inputs_to_cpu) and dense
+            and train_path(cfg) == "sequential",
+            attention=attention, loss=loss, head=head, pair=pair,
+            looped_attention=(looped_attention or "undecided") if looped else None,
         )
 
     def matches(self, key: dict, *, ignore: tuple = ()) -> bool:
-        return all(_key_value(key, k) == v for k, v in vars(self).items() if k not in ignore)
+        skip = (*ignore, "released", *(_SINCE_RELEASE if self.released else ()),
+                *(k for k in ("head", "pair") if getattr(self, k) is None))
+        return all(_key_value(key, k) == v or (k == "pair" and _key_value(key, k) == "any")
+                   for k, v in vars(self).items() if k not in skip)
+
+
+#: Request fields b7df188e1 had none of: a released request matches and bounds without them.
+_SINCE_RELEASE = ("host_inputs", "attention", "loss", "head", "pair")
+
+
+def holds_no_less(asked: dict, key: dict, *, shape: bool = True) -> bool:
+    """Whether a run keyed ``asked`` holds at least what one keyed ``key`` held in what the
+    receipt key adds since the release (both receipt keys or a request's fields): the math
+    attention backend's score matrices over a leaner kernel's, the full logits over the chunked
+    loss; with ``shape``, the full logits over the chunked head and a pair over one row too (an
+    upper bound sizes those two from config.json instead: estimate._upper). Equal is always so."""
+    def v(k: dict, name: str) -> Any:
+        return _key_value(k, name)
+
+    told = all(k.get(f, "") is not None for k in (asked, key) for f in ("head", "pair"))
+    return ((v(asked, "attention") == v(key, "attention") or v(asked, "attention") == "math")
+            and (v(asked, "loss") == v(key, "loss") or v(asked, "loss") == "full")
+            and (not shape or not told  # an untold request's head and rows: not ordered
+                 or ((v(asked, "head") == v(key, "head") or v(asked, "head") == "full")
+                     and (v(asked, "pair") or not v(key, "pair")))))
 
 
 # Knobs peak VRAM never decreases in. load_strategy and selfcheck are ordered
@@ -328,13 +456,18 @@ def _holds_no_more(small: dict, large: dict, path: str, entry: str) -> bool:
     some measured pair (_FUSED_OVER_PEFT)."""
     def v(k: dict, name: str) -> Any:
         return _key_value(k, name) if name in ("moe_compute", "fused_compute", "offload",
-                                               "expert_cache", "dequant_cache") else k[name]
+                                               "expert_cache", "dequant_cache",
+                                               "host_inputs") else k[name]
 
+    released = small.get("released") or large.get("released")  # as b7df188e1 compared them
     return (v(small, "fused_compute") == v(large, "fused_compute")
             and v(small, "moe_compute") == v(large, "moe_compute")
+            and _key_value(small, "looped_attention") == _key_value(large, "looped_attention")
             and _split_le((small["batch"], small["grad_accum"]),
                           (large["batch"], large["grad_accum"]), path, entry)
             and (v(small, "offload") or not v(large, "offload"))
+            and (released or v(small, "host_inputs") or not v(large, "host_inputs"))
+            and (released or holds_no_less(large, small))
             and _cap_le(v(small, "expert_cache"), v(large, "expert_cache"))
             and (path == "sequential" or _cap_le(v(small, "dequant_cache"),
                                                  v(large, "dequant_cache"))))
@@ -354,7 +487,10 @@ def bound(req: Request, gpu: PlanGpu) -> Optional[PlanBound]:
     split, tables and caches.
     """
     free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
-    same = [c for c in _cells.here(gpu.name) if c["key"]["model"] == req.model
+    # a run whose cache grows to what its card leaves (_sizes_to_free): the held-back runs too,
+    # each a floor of a run with no more free, on any card (poros.plan.make's by_budget)
+    held = [c for c in _cells.HELD_BACK if _sizes_to_free(req)]
+    same = [c for c in _cells.here(gpu.name) + held if c["key"]["model"] == req.model
             and c["key"]["quantization"] == req.quantization and c["key"]["entry"] == req.entry
             and _key_path(c["key"]) == req.path and "peak_vram_allocated" in c["fields"]]
 
@@ -363,8 +499,13 @@ def bound(req: Request, gpu: PlanGpu) -> Optional[PlanBound]:
 
     def floor(c: dict) -> bool:  # its allocated peak is at least what any card needs
         # not a cache grown to its card: a run with less free VRAM grows a smaller one, so its
-        # peak is no floor of any run's, even on its own card (a refusal takes a fixed cache's)
-        return not _grows_to_card(c["key"])
+        # peak is no floor of any run's, even on its own card (a refusal takes a fixed cache's);
+        # nor, for a run whose cache grows to what its card leaves (_sizes_to_free), a run that
+        # could hold more than is free here and grew it past one layer
+        budget = c["fields"].get("vram_budget", {}).get("value")
+        return not _grows_to_card(c["key"]) and not (
+            _sizes_to_free(req) and budget is not None
+            and budget > free + _BUDGET_MATCH and not _one_layer(c))
 
     if any(here(c) and req.matches(c["key"]) for c in same):
         return None
@@ -453,9 +594,11 @@ def nearest(req: Request, gpu: Optional[PlanGpu]) -> Optional[PlanNearest]:
 
     c = min(same, key=score)
     peak = c["fields"].get("peak_vram_allocated", {}).get("value")
-    return PlanNearest(receipt=c["id"], gpu=c["key"]["gpu"], peak_gib=peak,
-                       differs={k: [getattr(req, k), c["key"][k]] for k in keys
-                                if c["key"][k] != getattr(req, k)})
+    differs = {k: [getattr(req, k), c["key"][k]] for k in keys if c["key"][k] != getattr(req, k)}
+    if _key_value(c["key"], "looped_attention") != req.looped_attention:  # a looped decoder's
+        differs["looped_attention"] = [req.looped_attention,
+                                       _key_value(c["key"], "looped_attention")]
+    return PlanNearest(receipt=c["id"], gpu=c["key"]["gpu"], peak_gib=peak, differs=differs)
 
 
 def _no_run(req: Optional[Request], gpu: Optional[PlanGpu]) -> str:

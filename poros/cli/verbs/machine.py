@@ -278,6 +278,13 @@ def run(action: MachineAction, ctx: Context) -> MachineOutput:
     return out
 
 
+# With no GPU: why, and why `recipes` is next (it says which machines each certified recipe
+# ran on, as the card's gpu row does)
+NO_GPU = "training {needs}, and this machine has none"
+# (the command is named by `next` in its own form: `poros recipes`, or `poros agents recipes`)
+NO_GPU_NEXT = "run recipes to see each certified recipe and the machines it was certified on"
+
+
 def why(verdict: str, checks: list[DoctorCheck], gpu: Optional[PlanGpu]) -> tuple[str, list[str]]:
     """A verdict that is not a plain ready, for a result: why in a line, as the card's head and
     its rows say it to a person, and the commands that act on it. With no GPU nothing installed
@@ -288,8 +295,7 @@ def why(verdict: str, checks: list[DoctorCheck], gpu: Optional[PlanGpu]) -> tupl
     if verdict == "ready":
         return "", []
     if gpu is None:
-        return (f"training {_needs_gpu()}, and this machine has none",
-                ["poros recipes"])
+        return (f"{NO_GPU.format(needs=_needs_gpu())}; {NO_GPU_NEXT}", ["poros recipes"])
     wrong = sorted((c for c in checks if c.status in ("error", "warn")),
                    key=lambda c: c.status != "error")  # what stops a run first
     stack = [c.name for c in wrong if c.name in _ML]  # one install brings them all

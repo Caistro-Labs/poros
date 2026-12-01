@@ -67,9 +67,7 @@ def train_recipe(trainer: Any, cfg: Any, choice: Any, resume_from: Optional[str]
     from poros.preflight.resume import data_record
 
     trainer._data_record = data_record(data)  # beside each checkpoint: a resume reads the same
-    if held is None and not (resume_from and whole_pairs(cfg, data)):
-        # by seed: a resume holds out the same rows
-        data, held = data.holdout(cfg.eval_split, cfg.eval_rows)
+    data, held = training_split(cfg, data, held, resume_from)
     data.group_by_length = bool(cfg.group_by_length)  # after the split: the rows that train
     noted = []
     if choice.shape == "chats" and (end_id := turn_end(tok)) is not None:
@@ -108,6 +106,8 @@ def train_recipe(trainer: Any, cfg: Any, choice: Any, resume_from: Optional[str]
             **({"path_reason": cfg.path_reason} if cfg.path_reason else {}),
             "offload_embeddings_and_head": bool(cfg.offload_embeddings_and_head),
             **({"offload_reason": cfg.offload_reason} if cfg.offload_reason else {}),
+            **({"inputs_reason": cfg.inputs_reason} if cfg.inputs_reason else {}),
+            **({"block_size_reason": cfg.block_size_reason} if cfg.block_size_reason else {}),
             **trainer.compute.record(),  # fused_compute, the MoE expert compute and why
             # pairs whose two sides train as the same tokens: they teach nothing (read, not run)
             **({"same_pairs": pdata.same_pairs(data)} if data.pairs else {}),
@@ -132,6 +132,16 @@ def train_recipe(trainer: Any, cfg: Any, choice: Any, resume_from: Optional[str]
     out = main(run, data, steps=steps, stop=should_stop, **extra)
     return with_eval(out if isinstance(out, dict) else run.metrics,
                      _evals(trainer), _start(trainer), _changed(trainer))
+
+
+def training_split(cfg: Any, data: Any, held: Any, resume_from: Optional[str]) -> tuple:
+    """(the rows a recipe run trains on, its held-out rows), as the run splits its data: by seed
+    (a resume holds out the same rows), none where an eval file holds them out (``held`` given),
+    and none for a pairs run that began before DPO held pairs out (whole_pairs). The run and
+    poros train's decision at the load (poros.cli.commands.train._redecide) both split here."""
+    if held is None and not (resume_from and whole_pairs(cfg, data)):
+        return data.holdout(cfg.eval_split, cfg.eval_rows)
+    return data, held
 
 
 def whole_pairs(cfg: Any, data: Any) -> bool:

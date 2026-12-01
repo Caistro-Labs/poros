@@ -36,12 +36,12 @@ layers from the drive, here an external USB4 SSD.
 |---|---|---|---|---|---|
 | `mac-first-run` | Qwen2.5-0.5B-Instruct | 256 | 2.3 GiB | 0.7 | 16 |
 | `mac-7b` | Qwen2.5-7B-Instruct | 256 | 4.4 GiB | 5.6 | 16 |
-| `mac-support` | Qwen2.5-7B-Instruct | 512 | 5.4 GiB | 9.9 | 16 |
+| `mac-support` | Qwen2.5-7B-Instruct | 512 | 5.4 GiB | 10.0 | 16 |
 | `mac-voice` | Qwen2.5-7B-Instruct | 512 | 5.4 GiB | 9.9 | 16 |
-| `mac-prefer` | Qwen2.5-7B-Instruct | 512 | 6.2 GiB | 18.7 | 16 |
-| `mac-moe` | Qwen3-30B-A3B-Instruct-2507 (MoE) | 128 | 9.2 GiB | 18.4 | 16 |
-| `mac-32b` | Qwen2.5-32B-Instruct | 128 | 7.2 GiB | 17.7 | 8 |
-| `mac-72b` | Qwen2.5-72B-Instruct | 128 | 11.4 GiB | 41.1 | 6 |
+| `mac-prefer` | Qwen2.5-7B-Instruct | 512 | 6.4 GiB | 18.9 | 16 |
+| `mac-moe` | Qwen3-30B-A3B-Instruct-2507 (MoE) | 128 | 9.1 GiB | 18.5 | 16 |
+| `mac-32b` | Qwen2.5-32B-Instruct | 128 | 7.2 GiB | 17.9 | 8 |
+| `mac-72b` | Qwen2.5-72B-Instruct | 128 | 11.4 GiB | 41.0 | 6 |
 
 A step's time is the median of the steps after the first.
 

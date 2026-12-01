@@ -33,22 +33,23 @@ def _key(kernel: Any, kw: Dict[str, Any]) -> Tuple[Any, ...]:
     return (kernel, const, dev)
 
 
-def launch(kernel: Any, grid: Any, *args: Any, **kw: Any) -> None:
+def launch(kernel: Any, grid: Any, *args: Any, **kw: Any) -> Any:
     """``kernel[grid](*args, **kw)``, with fewer pipeline stages where the card's shared memory
-    is short of ``kw["num_stages"]`` (default 3)."""
+    is short of ``kw["num_stages"]`` (default 3). Returns what the launch returns (the compiled
+    binary it ran, which a caller may record)."""
     key = _key(kernel, kw)
     stages = _STAGES.get(key, kw.pop("num_stages", DEFAULT_STAGES))
     kw.pop("num_stages", None)
     while True:
         try:
-            kernel[grid](*args, num_stages=stages, **kw)
+            compiled = kernel[grid](*args, num_stages=stages, **kw)
         except OutOfResources:
             if stages <= 1:
                 raise
             stages -= 1
             continue
         _STAGES[key] = stages
-        return
+        return compiled
 
 
 def stages_used() -> Dict[str, int]:

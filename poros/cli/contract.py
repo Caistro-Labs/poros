@@ -193,7 +193,7 @@ def _as_agent_command(text: str) -> str:
             kept.append(raw)
         i += 1
     foreground = kept[2:3] == ["train"] or kept[2:4] == ["run", "continue"]
-    if _waiting and foreground and "--wait" not in said:
+    if _waiting and foreground and "--wait" not in said and not {"--help", "-h"} & set(said):
         kept.append("--wait")
     return " ".join(kept)
 

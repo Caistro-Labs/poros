@@ -20,7 +20,6 @@ from poros.core.config import train_path
 from poros.core.errors import (
     PorosCancelledError,
     PorosConfigError,
-    PorosOOMError,
     PorosStepCheckError,
 )
 from poros.core.events import PorosEvent
@@ -192,10 +191,17 @@ class _Loop(_TrainerState):
                     self._release_retained_forward_blocks()
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                    raise PorosOOMError(
-                        block_size=config.block_size,
-                        seq_len=config.max_seq_length,
-                    ) from exc
+                    from poros.train.compute import out_of_memory
+
+                    raise out_of_memory(self, block_size=config.block_size,
+                                        seq_len=config.max_seq_length) from exc
+                except BaseException as exc:
+                    if getattr(exc, "poros_kernel_failed", False):
+                        # a compute kernel failed after its card check passed: nothing switches
+                        # path in a run, and the update's gradients go with it
+                        self.optimizer.zero_grad(set_to_none=True)
+                        self._release_retained_forward_blocks()
+                    raise
 
                 avg_loss = float(accumulated_loss) / G
                 if self._witness is not None:
@@ -291,7 +297,7 @@ class _Loop(_TrainerState):
             from poros.metal.watchdog import is_mps_oom, oom_error
 
             if is_mps_oom(exc):
-                raise oom_error(self) from exc
+                raise oom_error(self, exc=exc) from exc
 
     # ── Forward pass ───────────────────────────────────────────────────
 
@@ -384,16 +390,29 @@ class _Loop(_TrainerState):
         update ends, as block-major leaves them."""
         if self.keyed_rng is not None:
             self.keyed_rng.end()
-        if self._sss_pass_shapes:  # the SSD store's sequential update, for the expert cache
+        self.release_visit_outputs()
+        if self._sss_pass_shapes:  # a sequential update that sizes the expert cache
             shapes, self._sss_pass_shapes = self._sss_pass_shapes, []
             self.compute.cache_after_update(self.model, shapes)
         self._ran_loop(block_major=False)
 
+    def release_visit_outputs(self) -> None:
+        """A looped decoder's visits keep their expert outputs from a forward to its backward
+        (poros.moe.inkling2.visits): drop any still held, at the end of an update's passes and
+        when a pass fails between the two. Other models keep none."""
+        decoder = getattr(self.model, "get_decoder", None) if self.model is not None else None
+        runner = getattr(decoder(), "poros_visit_runner", None) if decoder is not None else None
+        if runner is not None:
+            runner.release_outputs()
+
     def sss_pass_begins(self, batch: Dict[str, torch.Tensor]) -> None:
         """A sequential pass of one micro-batch begins (the classic loop's and ``poros.Run``'s):
-        on a MoE model's SSD store the expert cache is sized before it -- before update 2's first
-        pass, on update 1 measured through its step -- and its shape kept for ``end_passes``."""
-        if self._sss_source is not None and self.block_manager is None:  # a MoE SSD store
+        on a MoE model's SSD store, or a looped decoder's on either store (it trains only in this
+        loop, and its loop layers' experts are needed at every pass), the expert cache is sized
+        before it -- before update 2's first pass, on update 1 measured through its step -- and
+        its shape kept for ``end_passes``."""
+        grows = self._sss_source is not None or getattr(self.model, "poros_visits", False)
+        if grows and self.block_manager is None:  # a MoE SSD store, or a looped decoder
             shape = block_major._shape(batch)
             self.compute.cache_before_update(self.model, [shape])
             self._sss_pass_shapes.append(shape)
@@ -408,8 +427,13 @@ class _Loop(_TrainerState):
         """Micro-batch g of G: forward, then ``loss / G`` backward. Returns the loss, detached."""
         self.before_pass(g)
         self.sss_pass_begins(batch)
-        loss = self._forward_blockwise_adapter_model(batch)
-        (loss / G).backward()
+        try:
+            loss = self._forward_blockwise_adapter_model(batch)
+            (loss / G).backward()
+        except BaseException:
+            self.release_visit_outputs()
+            abandon_visit_witness(self)
+            raise
         self.sss_pass_ends()
         out = loss.detach()
         # One pool on a Mac: a loss still bound through the next forward keeps its graph, and
@@ -607,6 +631,12 @@ class _Loop(_TrainerState):
     def _adapter_optimizer_step(self) -> None:
         """Run one optimizer step with gradient clipping."""
         assert self.optimizer is not None
+        if getattr(self, "_card_check_due", None) is not None:  # built without the check
+            from poros.core.errors import PorosStepCheckError
+            from poros.moe.card_check import UNCHECKED, UNCHECKED_FIX
+
+            raise PorosStepCheckError(UNCHECKED.format(model_type=self._card_check_due),
+                                      remediation=UNCHECKED_FIX)
         if getattr(self, "_unreached_params", None):  # after the first update: fail closed
             reached = [n for n, p in self._unreached_params if p.grad is not None]
             self._unreached_params = []
@@ -795,6 +825,12 @@ class _Loop(_TrainerState):
                                 logits = self._logits_from_hidden(hidden)
                                 loss = self._compute_loss(logits, labels)
                             del hidden
+                        elif (self.head.softcap_loss is not None
+                              and batch.get("labels") is not None):
+                            # the chunked soft-capped loss training takes (a looped decoder's
+                            # always): no [tokens, vocab] logits here either
+                            loss, each = self._eval_softcap_loss(
+                                batch, rows=row_losses is not None)
                         else:
                             outputs = self.model(**batch)
                             logits = (outputs.logits if hasattr(outputs, "logits")
@@ -820,6 +856,24 @@ class _Loop(_TrainerState):
                 math.exp(eval_loss) if math.isfinite(eval_loss) else float("inf")
             ),
         }, rows
+
+    def _eval_softcap_loss(self, batch: Dict[str, torch.Tensor], *,
+                           rows: bool = False) -> Tuple[torch.Tensor, Optional[List[float]]]:
+        """A MoE model's held-out loss through the chunked soft-capped loss its training takes
+        (``DeviceHead.loss`` with ``softcap_loss``: the decoder's final norm output, then the head
+        a chunk of rows at a time), so a score holds no more logits than a training step; the
+        same function as training's, so equal to it on the same rows. ``rows``: each row's own
+        mean loss too (``poros eval``; a row with none scored: nan)."""
+        hidden = self.model.get_decoder()(
+            input_ids=batch["input_ids"], attention_mask=batch.get("attention_mask"),
+        ).last_hidden_state
+        labels = batch["labels"]
+        loss = self.head.loss(hidden, labels, normed=True)
+        each = None
+        if rows:
+            each = [float(self.head.loss(hidden[i:i + 1], labels[i:i + 1], normed=True))
+                    for i in range(hidden.shape[0])]
+        return loss, each
 
     def _eval_loss_in_chunks(self, hidden: torch.Tensor, labels: torch.Tensor, *,
                              rows: bool = False) -> Tuple[torch.Tensor, List[float]]:
@@ -939,3 +993,13 @@ def _row_losses(logits: torch.Tensor, labels: Optional[torch.Tensor]) -> List[fl
 def _named(held: Optional[str]) -> Dict[str, str]:
     """An eval event's ``held``: which held-out rows it scored, where known."""
     return {"held": held} if held else {}
+
+
+def abandon_visit_witness(engine: Any) -> None:
+    """A pass failed: a looped decoder's visit witness (poros.moe.inkling2.witness), where the
+    run has one, gives up that update's kept outputs and counts. Nothing where it has none."""
+    model = getattr(engine, "model", None)
+    decoder = getattr(model, "get_decoder", None) if model is not None else None
+    runner = getattr(decoder(), "poros_visit_runner", None) if decoder is not None else None
+    if getattr(runner, "witness", None) is not None:
+        runner.witness.abandon()

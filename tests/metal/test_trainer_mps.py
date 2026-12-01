@@ -385,8 +385,13 @@ def test_both_oom_forms_map_wherever_they_arrive(fake_mps, monkeypatch, exc, att
         _oom_at(tr, monkeypatch, attr, exc)
         with pytest.raises(PorosOOMError) as raised:
             tr.train(_loader(torch, cfg.vocab_size), steps=3)
-        assert "This Mac ran out of memory at step 0" in str(raised.value)
-        assert "poros runs continue" in raised.value.info.remediation
+        if isinstance(exc, torch.OutOfMemoryError):  # a command buffer: the machine short of memory
+            assert "This Mac ran out of memory at step 0" in str(raised.value)
+            assert "poros runs continue" in raised.value.info.remediation
+        else:  # the allocator's cap: a shorter row, never closing apps
+            assert f"{watchdog.CAP_WHY} at step 0" in str(raised.value)
+            assert "--seq-len" in raised.value.info.remediation
+            assert "Close other apps" not in raised.value.info.remediation
         assert "block_size" not in str(raised.value)
         assert raised.value.info.fix == {}
         assert raised.value.__cause__ is exc

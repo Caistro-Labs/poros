@@ -53,6 +53,10 @@ def test_the_trainer_resumes_bitwise(validated, tmp_path):
     resumed = _trainer(base, tmp_path, max_steps=4, gradient_accumulation_steps=2)
     resumed.train(_loader(3), resume_from=str(tmp_path / "checkpoint-2"))
     assert resumed.history.losses == full.history.losses[3:]
+    # the restored optimizer state counts as a step for the cache's sizing (RunCompute
+    # state_restored): the resume's first update already holds it, then each update's step
+    assert resumed.compute._steps == 1 + len(resumed.history.losses)
+    assert full.compute._steps == len(full.history.losses)
     after = dict(resumed.model.named_parameters())
     trained = [(n, p) for n, p in full.model.named_parameters() if p.requires_grad]
     assert any(".adapter.lora_" in n for n, _ in trained)
@@ -309,14 +313,60 @@ def test_released_is_refused_where_the_checkpoint_has_none(validated, tmp_path, 
 
 
 def test_a_partly_quantized_checkpoint_is_refused(validated, tmp_path, monkeypatch):
-    from poros.core.errors import PorosConfigError
+    """Validated, the family's own checks (poros.preflight.arch.carried_refusal) refuse the folder
+    at the trainer's start, before the load: E_ARCH_UNSUPPORTED, in the check's words."""
+    from poros.preflight.arch import CarriedRefusedError
 
     monkeypatch.delenv("POROS_INKLING_EXPERTS", raising=False)
     base = tmp_path / "base"
     base.mkdir()
     tiny.write_released(base, quantize={0, 1})
-    with pytest.raises(PorosConfigError, match="quantized on some layers and unquantized"):
+    with pytest.raises(CarriedRefusedError,
+                       match="quantized on some layers and unquantized") as err:
         _trainer(base, tmp_path / "run")
+    assert err.value.code == "E_ARCH_UNSUPPORTED"
+
+
+@pytest.fixture
+def cli_home(tmp_path, monkeypatch):
+    """tests/cli/test_unvalidated.py's home: a simulated RTX 4090, JSON out, no Hub."""
+    import poros.core.env
+    from tests.cli import test_unvalidated as dense
+
+    monkeypatch.setattr(poros.core.env, "host_ram_free", lambda: 64.0)
+    yield from dense.home.__wrapped__(tmp_path, monkeypatch)
+
+
+@pytest.mark.cuda_host(reason="a CUDA host's route: on a Mac the family asks for --unvalidated")
+def test_poros_train_refuses_a_partly_quantized_checkpoint_in_its_words(
+        validated, cli_home, monkeypatch):
+    """The same folder through `poros train`: exit 4 with E_ARCH_UNSUPPORTED and the check's own
+    words, before anything loads; never an internal error."""
+    import json
+
+    import huggingface_hub
+    from typer.testing import CliRunner
+
+    import poros.moe.load
+    from poros.cli.main import app as typer_app
+
+    def never(*a, **k):
+        raise AssertionError("weights were asked for before the refusal")
+
+    monkeypatch.setattr(poros.moe.load, "load_moe_streamed", never)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", never)
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.delenv("POROS_INKLING_EXPERTS", raising=False)
+    base = cli_home / "base"
+    base.mkdir()
+    tiny.write_released(base, quantize={0, 1})
+    config = cli_home / "run.yaml"
+    config.write_text(json.dumps({"model_name_or_path": str(base), "dataset": "synthetic",
+                                  "max_steps": 2, "output_dir": str(cli_home / "out")}))
+    said = CliRunner().invoke(typer_app, ["train", str(config), "--yes", "--json"])
+    obj = json.loads([x for x in said.stdout.splitlines() if x.startswith("{")][-1])
+    assert said.exit_code == 4 and obj["error"]["code"] == "E_ARCH_UNSUPPORTED", obj
+    assert "quantized on some layers and unquantized" in obj["error"]["message"], obj
 
 
 @pytest.mark.parametrize("kind", ["dense", "moe"])
@@ -625,6 +675,7 @@ def test_a_checkpoint_whose_names_do_not_read_is_refused_naming_the_file(
     words that name the file, before anything loads, not with a KeyError or a JSON error."""
     from poros.core.errors import PorosConfigError
     from poros.moe.inkling2.export import export_merged
+    from poros.preflight.arch import CarriedRefusedError
 
     monkeypatch.delenv("POROS_INKLING_EXPERTS", raising=False)
     base = tmp_path / "base"
@@ -643,9 +694,10 @@ def test_a_checkpoint_whose_names_do_not_read_is_refused_naming_the_file(
         data = bytearray(bad.read_bytes())
         data[8:24] = b"\x00garbage\xff\xfe!!!!!!!"
         bad.write_bytes(bytes(data))
-    with pytest.raises(PorosConfigError, match=str(bad.name)) as err:
-        _trainer(base, tmp_path / "run", torch_dtype="float32")
+    with pytest.raises(CarriedRefusedError, match=str(bad.name)) as err:  # validated: its own
+        _trainer(base, tmp_path / "run", torch_dtype="float32")  # checks, at the trainer's start
     assert "cannot be read" in str(err.value) and str(bad) in str(err.value)
+    assert err.value.code == "E_ARCH_UNSUPPORTED"
     with pytest.raises(PorosConfigError, match=str(bad.name)):
         export_merged(
             str(base),

@@ -195,10 +195,10 @@ def _check_verdict(model: str, model_type: Optional[str], status: str,
     from poros.plan.configs import read_model_config
     from poros.preflight.arch import mac_looped, no_flag_trains
 
-    if unified and model_type is not None:  # a looped decoder, validated or not: not on a Mac
-        from poros.moe.carried import declares_visits
+    if unified and model_type is not None:  # a looped decoder the Mac's path does not run
+        from poros.metal import refuses_looped
 
-        if declares_visits(model_type):
+        if refuses_looped(model_type):
             return mac_looped(model_type), []
     if model_type is None or status in ("validated", "could-not-resolve"):
         return "", []

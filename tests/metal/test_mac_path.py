@@ -987,7 +987,9 @@ def test_a_run_on_mps_names_either_oom_for_a_mac(checkpoint, tmp_path, monkeypat
     monkeypatch.setattr(batch, "tensors", lambda device: batch._build("cpu"))
     monkeypatch.setattr(engine.config, "max_seq_length", 8)
     monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
-    with pytest.raises(PorosOOMError, match="This Mac ran out of memory"):
+    said = ("This Mac ran out of memory" if isinstance(error, torch.OutOfMemoryError)
+            else watchdog.CAP_WHY)
+    with pytest.raises(PorosOOMError, match=said):  # a command buffer; the allocator's cap
         run.forward_backward(batch)
 
 

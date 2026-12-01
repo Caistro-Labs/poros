@@ -10,13 +10,13 @@ in the runs folder they link to.
 
 What Poros trains on hardware people own:
 
-- **A 72B on one 24 GB card.** The built-in `big-72b` recipe trains Qwen2.5-72B-Instruct on an RTX 4090 with 18.2 GiB of GPU memory (VRAM) reserved.
-  It needs about 45 GiB of system RAM (peak 45.2 GiB, measured on a machine with 59.6 GiB). A step takes 19.5 s. Qwen2.5-72B's 4-bit weights alone are 41.4 GiB. Qwen2.5-72B and its Instruct model are under the Qwen license; Poros itself is Apache-2.0.
+- **A 72B on one 24 GB card.** The built-in `big-72b` recipe trains Qwen2.5-72B-Instruct on an RTX 4090 with 18.1 GiB of GPU memory (VRAM) reserved.
+  It needs about 45 GiB of system RAM (peak 45.1 GiB, measured on a machine with 59.6 GiB). A step takes 19.5 s. Qwen2.5-72B's 4-bit weights alone are 41.4 GiB. Qwen2.5-72B and its Instruct model are under the Qwen license; Poros itself is Apache-2.0.
 - **A 30B MoE on an 8 GB laptop.** A measured run of the built-in `moe-30b-8gb` recipe (certified on the RTX 4090) trained Qwen3-30B-A3B-Instruct-2507 on an RTX 4060 Laptop GPU with
   6.0 GiB of VRAM reserved and 6.4 GiB of host RAM, at LoRA rank 8 and rows of 256 tokens.
   A step of 8 rows took 13.6 s. Its expert store was built on the laptop.
 - **A 72B on a 16 GB Mac.** The built-in `mac-72b` recipe trains Qwen2.5-72B-Instruct on an M4 Mac with 16 GB at 11.4 GiB of peak memory, with
-  rows of 128 tokens. A step takes 41.1 s.
+  rows of 128 tokens. A step takes 41.0 s.
 
 The head-to-head runs, Poros and Unsloth on the same RTX 4090. Lower is better in every column.
 
@@ -76,23 +76,23 @@ Every built-in recipe's certified run on the release build.
 | Machine | Recipe | Model | Step time | Memory (GPU) | Host RAM |
 |---|---|---|---:|---:|---:|
 | RTX 4090 | `first-run` | Qwen2.5-0.5B-Instruct | 2.3 s | 1.5 GiB | 2.5 GiB |
-| RTX 4090 | `support` | Qwen2.5-7B-Instruct | 2.9 s | 7.3 GiB | 7.3 GiB |
+| RTX 4090 | `support` | Qwen2.5-7B-Instruct | 2.9 s | 7.3 GiB | 7.2 GiB |
 | RTX 4090 | `voice` | Qwen2.5-7B-Instruct | 2.9 s | 7.3 GiB | 7.3 GiB |
-| RTX 4090 | `prefer` | Qwen2.5-7B-Instruct | 3.5 s | 9.7 GiB | 7.3 GiB |
-| RTX 4090 | `big-32b` | Qwen2.5-32B-Instruct | 8.3 s | 12.8 GiB | 19.2 GiB |
-| RTX 4090 | `moe-30b` | Qwen3-30B-A3B-Instruct-2507 | 4.6 s | 8.9 GiB | 19.9 GiB |
-| RTX 4090 | `moe-30b-ssd` | Qwen3-30B-A3B-Instruct-2507 | 4.3 s | 21.6 GiB | 11.2 GiB |
-| RTX 4090 | `moe-30b-8gb` | Qwen3-30B-A3B-Instruct-2507 | 15.8 s | 5.7 GiB | 7.4 GiB |
-| RTX 4090 | `big-72b` | Qwen2.5-72B-Instruct | 19.5 s | 18.2 GiB | 45.2 GiB |
+| RTX 4090 | `prefer` | Qwen2.5-7B-Instruct | 3.5 s | 9.6 GiB | 7.3 GiB |
+| RTX 4090 | `big-32b` | Qwen2.5-32B-Instruct | 8.3 s | 13.0 GiB | 19.2 GiB |
+| RTX 4090 | `moe-30b` | Qwen3-30B-A3B-Instruct-2507 | 4.6 s | 9.0 GiB | 19.8 GiB |
+| RTX 4090 | `moe-30b-ssd` | Qwen3-30B-A3B-Instruct-2507 | 4.2 s | 21.6 GiB | 10.1 GiB |
+| RTX 4090 | `moe-30b-8gb` | Qwen3-30B-A3B-Instruct-2507 | 15.6 s | 5.7 GiB | 6.8 GiB |
+| RTX 4090 | `big-72b` | Qwen2.5-72B-Instruct | 19.5 s | 18.1 GiB | 45.1 GiB |
 | RTX 4090 | `big-72b-fast` | Qwen2.5-72B-Instruct | 15.8 s | 21.7 GiB | 42.9 GiB |
 | M4 Mac, 16 GB | `mac-first-run` | Qwen2.5-0.5B-Instruct | 0.7 s | 2.3 GiB (unified) | - |
-| M4 Mac, 16 GB | `mac-support` | Qwen2.5-7B-Instruct | 9.9 s | 5.4 GiB (unified) | - |
+| M4 Mac, 16 GB | `mac-support` | Qwen2.5-7B-Instruct | 10.0 s | 5.4 GiB (unified) | - |
 | M4 Mac, 16 GB | `mac-voice` | Qwen2.5-7B-Instruct | 9.9 s | 5.4 GiB (unified) | - |
-| M4 Mac, 16 GB | `mac-prefer` | Qwen2.5-7B-Instruct | 18.7 s | 6.2 GiB (unified) | - |
+| M4 Mac, 16 GB | `mac-prefer` | Qwen2.5-7B-Instruct | 18.9 s | 6.4 GiB (unified) | - |
 | M4 Mac, 16 GB | `mac-7b` | Qwen2.5-7B-Instruct | 5.6 s | 4.4 GiB (unified) | - |
-| M4 Mac, 16 GB | `mac-32b` | Qwen2.5-32B-Instruct | 17.7 s | 7.2 GiB (unified) | - |
-| M4 Mac, 16 GB | `mac-moe` | Qwen3-30B-A3B-Instruct-2507 | 18.4 s | 9.2 GiB (unified) | - |
-| M4 Mac, 16 GB | `mac-72b` | Qwen2.5-72B-Instruct | 41.1 s | 11.4 GiB (unified) | - |
+| M4 Mac, 16 GB | `mac-32b` | Qwen2.5-32B-Instruct | 17.9 s | 7.2 GiB (unified) | - |
+| M4 Mac, 16 GB | `mac-moe` | Qwen3-30B-A3B-Instruct-2507 | 18.5 s | 9.1 GiB (unified) | - |
+| M4 Mac, 16 GB | `mac-72b` | Qwen2.5-72B-Instruct | 41.0 s | 11.4 GiB (unified) | - |
 | RTX 4060 Laptop | `first-run` | Qwen2.5-0.5B-Instruct | 1.4 s | 1.5 GiB | 2.5 GiB |
 
 ## Architectures checked

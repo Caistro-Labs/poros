@@ -10,7 +10,7 @@ for a run and its plan alike.
 
 from __future__ import annotations
 
-import importlib.util
+import importlib.util  # noqa: F401
 from typing import Any, Optional
 
 from poros.core.errors import PorosConfigError
@@ -25,9 +25,9 @@ def _adapter_reason(peft_adapters: bool) -> Optional[str]:
     """Why the dense fused compute cannot take these adapters, or None: it computes PEFT's LoRA
     over NF4. One rule, read from the config before the download (preflight) and from the
     loaded model after it (install_dense)."""
-    if not peft_adapters:
-        return "the fused compute needs PEFT adapters"
-    return None
+    from poros.core.compute import adapter_fused_reason
+
+    return adapter_fused_reason("peft" if peft_adapters else None)
 
 
 def _rank_reason(trainer: Any, entry: str, model_json: Optional[dict],
@@ -61,11 +61,9 @@ def refuse(trainer: Any, entry: str, model_json: Optional[dict] = None,
     if entry == "dense":
         if cfg.fused_compute is not True:
             return
-        choice = choose(cfg, entry="dense", cuda=cuda)
-        why = choice.blocked
-        if why is None:
-            why = _adapter_reason(cfg.adapter_backend != "native"
-                                  and importlib.util.find_spec("peft") is not None)
+        from poros.core.compute import dense_fused
+
+        why = dense_fused(cfg, cuda=cuda).why  # the adapters as the loader will choose them
         if why is not None:
             raise PorosConfigError(f"fused_compute=True cannot run here: {why}.",
                                    remediation="Set fused_compute: false (PEFT's modules).")

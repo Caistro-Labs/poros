@@ -548,3 +548,66 @@ synthetic_steps = 20
 evidence = "checked"
 receipt = "docs/validation/metal/m4_16gb/receipts/gemma-4-26b-a4b-it-s128/gate-repeat.json"
 macos_build = "26B123"
+
+# ---- Inkling 2 Mini (inkling2_loop) ----------------------------------------
+
+[[model]]
+id = "thinkingmachines/Inkling-2-Mini"
+arch = "inkling2_loop"
+family = "inkling"
+size = "26b"
+variant = "instruct"
+entry = "moe"
+evidence = "validated"
+receipt = "docs/validation/int/4090/inkling2/release/rtxpro6000_b1/RESULT.txt"  # the family gate's inkling2_loop row, whole model, on the release commit (RTX PRO 6000)
+
+# What a release must ship for it. scripts/release.py check-pending reads the tree alone: no
+# PENDING anywhere, the cell at this full key with every measured field numeric, the shape
+# signature with its loop. tests/test_catalog.py checks the evidence: the receipt is the family
+# gate's whole-model inkling2_loop row with a passing moe-gate, its file ends FAILS=0, and it
+# states gate_commit, the commit the gate ran on. Its lab's mark is not a record: without one,
+# /models names the lab in words, and the release ships.
+[model.requires]
+gate = true
+gate_commit = "58ca8ddbb5343a34c75a680e48877ee5d080b351"  # the commit the gate row ran on
+cell_fields = ["peak_vram_allocated", "peak_vram_reserved", "peak_host_ram", "s_per_step"]
+# the default request's key fields that are empty (TOML has no null): the cell must hold them so
+cell_null = ["block_size", "load_strategy", "expert_cache", "dequant_cache"]
+shape = "looped"
+
+# The plain command's plan key on an RTX 4090 (`poros train <it> --data FILE`, the attention
+# variable unset, so the card's check decides fused): every field poros/plan/receipts.py's match reads, as the default request has it
+# (tests/test_catalog.py holds this table to the request poros.plan.make.make_plan builds).
+[model.requires.cell]
+model = "thinkingmachines/Inkling-2-Mini"
+gpu = "RTX 4090"
+quantization = "nf4"
+seq_len = 1024
+batch = 1
+grad_accum = 8
+lora_rank = 16
+lora_dropout = 0.0
+selfcheck = false
+entry = "moe"
+path = "sequential"
+moe_compute = "fused"
+fused_compute = false
+offload = false
+host_inputs = false
+attention = "math"  # the dense attention kernel; a MoE run's key says math
+loss = "chunked"
+head = "full"
+pair = false
+looped_attention = "fused"  # the mode the run's setup decides on an RTX 4090
+
+[[model.metal]]
+device_class = "apple-m4-10gpu-16gb"
+seq = 128
+default = true
+tier = "ssd"
+grad_accum = 1
+save_steps = 50
+synthetic_steps = 20
+evidence = "checked"
+receipt = "docs/validation/metal/m4_16gb/receipts/inkling-2-mini-s128/gate-repeat.json"
+macos_build = "26B131"

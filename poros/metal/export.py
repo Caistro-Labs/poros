@@ -8,6 +8,7 @@ no limit, and the output keeps the base's names, shards and index, so plain tran
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -44,12 +45,25 @@ def merged(config: Any, adapter_dir: Path, output_dir: Path) -> None:
     from safetensors.torch import load_file, save_file
     from transformers import AutoConfig
 
-    from poros.metal import experts, same_base, settle
+    from poros.metal import experts, runs_visits, same_base, settle
     from poros.metal.load import fetch
     from poros.metal.pack import skeleton
     from poros.moe.export import _merge, copy_base_files, export_merged
+    from poros.plan.configs import read_model_config
     from poros.train.streamed_load import _key_remapper, _shard_map
 
+    raw = read_model_config(config.model_name_or_path, config.model_revision) or {}
+    if runs_visits(raw):  # a looped decoder's run: its family's own merge
+        from poros.core.arch_registry import asserted_inside, registry_type
+
+        # the store's place and the base's revision as its run settled them; a merge trains
+        # nothing, so the family's not being validated does not stop it here
+        with asserted_inside(registry_type(raw)):
+            settle(config)
+        source, _, revision = fetch(config, weights=True)
+        same_base(config.model_revision, revision, adapter_dir, config.model_name_or_path)
+        _merge_looped(config, source, adapter_dir, output_dir)
+        return
     settle(config)
     source, _, revision = fetch(config, weights=True)
     same_base(config.model_revision, revision, adapter_dir, config.model_name_or_path)
@@ -94,3 +108,131 @@ def merged(config: Any, adapter_dir: Path, output_dir: Path) -> None:
                         tensors[name] = _merge(tensors[name], a, b, scaling, torch.bfloat16)
             save_file(tensors, stage / shard, metadata={"format": "pt"})
         copy_base_files(source, stage)
+
+
+def _merge_looped(config: Any, source: Path, adapter_dir: Path, output_dir: Path) -> None:
+    """A looped decoder's run on a Mac (poros.moe.inkling2): its experts' and attention's
+    adapters (``adapter_weights.pt``, as the CUDA route saves them) merged against the experts
+    as the run held them (its recorded ``moe_expert_format``, NF4 on a Mac). A base in the
+    release's layout goes to the family's own exporter; a save of the decoder under its own names
+    (which only a Mac trains) is merged here, in those names (``_merge_native``)."""
+    import torch
+
+    from poros.train.streamed_load import _shard_map
+
+    if Path(output_dir).resolve() == Path(source).resolve():
+        raise ValueError(f"refusing to merge into the base model's own folder: {source}")
+    adapter = torch.load(adapter_dir / "adapter_weights.pt", weights_only=True)
+    scaling, dtype = config.lora_alpha / config.lora_rank, getattr(torch, config.torch_dtype)
+    codec = getattr(config, "moe_expert_format", None)
+    names = [n for ns in _shard_map(str(source)).values() for n in ns]
+    if not any(n.startswith("model.llm.") for n in names):
+        _merge_native(source, adapter, Path(output_dir), scaling, dtype, codec)
+        return
+    from poros.moe.inkling2.export import export_merged
+
+    export_merged(str(source), adapter, str(output_dir), scaling=scaling, dtype=dtype,
+                  expert_codec=codec)
+
+
+_NATIVE_EXPERTS = re.compile(r"model\.layers\.\d+\.mlp\.experts\.(gate_up_proj|down_proj)")
+# Why a run on a decoder's own save, recorded as holding
+# its experts other than as NF4, is not merged (every Mac run on such a base held them as NF4).
+NATIVE_NOT_NF4 = ("This run recorded expert format {codec}, but this base uses nf4 on a Mac: merge "
+                  "stopped because these are not the weights the adapter trained on")
+NATIVE_NOT_NF4_FIX = ("Export the adapter alone with --format adapter from a run, or use the "
+                      "adapter folder directly without merging.")
+
+
+def _merge_native(source: Path, adapter: dict, output_dir: Path, scaling: float, dtype: Any,
+                  codec: Any) -> None:
+    """The decoder's own save (``save_pretrained`` of ``Inkling2LoopForCausalLM``: fused
+    ``experts.gate_up_proj`` / ``down_proj`` and ``self_attn.*_proj.linear.weight``, under the
+    names the adapter has) with the adapter folded in, as the family's exporter folds it: each
+    expert the weight the run saw (its NF4 round trip) plus ``scaling * B @ A``, each adapted
+    attention linear its weight plus the same, in fp32, rounded once; every other tensor copied.
+    One tensor at a time is held. The adapter must be exactly this base's: both factors of every
+    expert projection and of every attention linear the run attaches (the family's
+    ``ATTENTION_TARGETS``), and nothing else. The run must record nf4, as every Mac run on such a
+    base holds its experts; the round trip is bf16's, as the pack's is."""
+    import json
+
+    import torch
+    from safetensors import safe_open
+
+    from poros.moe.export import copy_base_files
+    from poros.moe.inkling2 import codec as codecs
+    from poros.moe.inkling2.export import (
+        _EXPERT_FACTORS,
+        _nbytes,
+        _seen,
+        _ShardWriter,
+        _torch_dtype,
+    )
+    from poros.moe.inkling2.modeling import Inkling2LoopForCausalLM
+    from poros.train.export import merge_weight, room_for, staged_output
+    from poros.train.streamed_load import _shard_map
+
+    if codec not in {c.value for c in codecs.ExpertCodec}:
+        from poros.core.errors import PorosConfigError
+
+        raise PorosConfigError(
+            "This run does not record how it held Inkling 2 Mini's experts (moe_expert_format: "
+            f"{codec!r}), so the weights it trained against cannot be told: no merge.",
+            remediation="Export the adapter, or merge a run that records moe_expert_format.")
+    if codec != codecs.ExpertCodec.NF4.value:
+        from poros.core.errors import PorosConfigError
+
+        raise PorosConfigError(NATIVE_NOT_NF4.format(codec=codec) + ".",
+                               remediation=NATIVE_NOT_NF4_FIX)
+    shards = _shard_map(str(source))
+    names = sorted(n for ns in shards.values() for n in ns)
+    experts = {n: n.rpartition(".experts.")[0] + ".adapter" for n in names
+               if _NATIVE_EXPERTS.fullmatch(n)}
+    targets = tuple(f"{t}.weight" for t in Inkling2LoopForCausalLM.ATTENTION_TARGETS)
+    attention = {n: n[: -len(".weight")] for n in names
+                 if n.startswith("model.layers.") and n.endswith(targets)}
+    expected = {f"{prefix}.{factor}" for n, prefix in experts.items()
+                for factor in _EXPERT_FACTORS[n.rpartition(".")[2]]}
+    expected |= {f"{m}.lora_{x}" for m in attention.values() for x in "AB"}
+    if not expected <= adapter.keys() or adapter.keys() - expected:
+        raise ValueError(
+            f"the adapter does not match {source}'s expert and attention LoRA: missing "
+            f"{sorted(expected - adapter.keys())[:3]}, unexpected "
+            f"{sorted(adapter.keys() - expected)[:3]}")
+    plan: dict = {}
+    for shard, shard_names in sorted(shards.items()):
+        with safe_open(str(source / shard), framework="pt") as f:
+            plan[shard] = {}
+            for name in sorted(shard_names):
+                piece = f.get_slice(name)
+                kept = _torch_dtype(piece.get_dtype())
+                plan[shard][name] = (dtype if name in experts else kept,
+                                     tuple(piece.get_shape()))
+    room_for(sum(_nbytes(*spec) for specs in plan.values() for spec in specs.values()),
+             output_dir)
+    with staged_output(output_dir) as stage:
+        index = {}
+        for shard, specs in plan.items():
+            writer = _ShardWriter(Path(stage, shard), specs)
+            with safe_open(str(source / shard), framework="pt") as f:
+                for name in specs:
+                    tensor = f.get_tensor(name)
+                    if name in experts:
+                        a_name, b_name = _EXPERT_FACTORS[name.rpartition(".")[2]]
+                        a = adapter[f"{experts[name]}.{a_name}"]
+                        b = adapter[f"{experts[name]}.{b_name}"]
+                        tensor = torch.stack([  # the NF4 round trip of bf16, as the pack's
+                            merge_weight(_seen(tensor[e], codec, torch.bfloat16), a[e], b[e],
+                                         scaling, dtype)
+                            for e in range(tensor.shape[0])]).contiguous()
+                    elif name in attention:
+                        module = attention[name]
+                        tensor = merge_weight(tensor, adapter[f"{module}.lora_A"],
+                                              adapter[f"{module}.lora_B"], scaling, tensor.dtype)
+                    writer.write(name, tensor)
+                    index[name] = shard
+            writer.close()
+        copy_base_files(source, stage)
+        Path(stage, "model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": dict(sorted(index.items()))}, indent=2))

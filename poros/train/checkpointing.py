@@ -490,7 +490,21 @@ class _Checkpointing(_TrainerState):
                 "The adapter at %s trained with lora_alpha %s, and this run has %s: its weights "
                 "act at another strength from the first step. Set lora_alpha to %s to start "
                 "where it stopped.", start, was, self.config.lora_alpha, was)
-        self.load_checkpoint(start, load_optimizer=False, load_rng=False)
+        # a new run: its own attention kernel, not the one the adapter's run took
+        ran = getattr(getattr(self, "compute", None), "ran", {})
+        kernel, why = ran.get("attention"), ran.get("attention_reason")
+        # weights only: no compute of the adapter's run is restored (its expert compute and its
+        # attention modes stay this run's own, as decided at setup)
+        self._weights_only = True
+        try:
+            self.load_checkpoint(start, load_optimizer=False, load_rng=False)
+        finally:
+            self._weights_only = False
+        if kernel is not None and self.compute.ran.get("attention") != kernel:
+            self.compute.apply_attention(kernel, why)
+        if getattr(self, "compute", None) is not None:  # a new run: its own kernel may move
+            self.compute.attention_pinned = False
+            self.compute.run_head_pinned = False
         return start
 
     def _stepped_state_kept(self, ckpt: Path, saved: Any) -> None:
@@ -563,6 +577,33 @@ class _Checkpointing(_TrainerState):
                                    "stepped with, or start a new run from its adapter "
                                    "(--from <checkpoint>).")
 
+    def keep_recorded_compute(self, ckpt: "str | Path", *, resume: bool) -> None:
+        """What the run at ``ckpt`` computed with, for a resume or an eval of it: its attention
+        kernel (a dense model; a Mac's long-row paths), its soft-capped head's loss,
+        poros.Run's head and its Gated DeltaNet mode, read once from its poros_config.json
+        (poros.train.compute: ``keep_checkpoint_attention``, ``keep_checkpoint_head_loss``,
+        ``keep_checkpoint_run_head``, ``keep_checkpoint_linear_attention``). A looped decoder's
+        expert compute is restored beside it, in ``load_checkpoint``.
+        Called by ``load_checkpoint``, and by ``poros eval`` before it scores the base."""
+        try:
+            saved = json.loads((Path(ckpt) / "poros_config.json").read_text())
+        except (OSError, ValueError):
+            saved = None
+        compute = getattr(self, "compute", None)
+        if compute is None:  # an engine built without one: nothing was chosen to keep
+            return
+        if getattr(self, "block_manager", None) is not None:
+            compute.keep_checkpoint_attention(saved)
+            if getattr(self, "_metal", False):  # a Mac's long-row paths: as its run computed them
+                from poros.metal.chunked import keep_checkpoint_long_rows
+
+                keep_checkpoint_long_rows(self, saved)
+        compute.keep_checkpoint_head_loss(saved, resume=resume)
+        compute.keep_checkpoint_run_head(saved, resume=resume)
+        if getattr(self, "block_manager", None) is not None:
+            # and the Gated DeltaNet mode it took, from the same read
+            compute.keep_checkpoint_linear_attention(saved, resume=bool(resume))
+
     def load_checkpoint(
         self,
         checkpoint_dir: str,
@@ -582,6 +623,10 @@ class _Checkpointing(_TrainerState):
             load_optimizer: Restore optimizer state (set False to fine-tune
                 from the saved weights with a fresh optimizer).
             load_rng: Restore torch / CUDA RNG state and ``global_step``.
+
+        A dense model takes the attention kernel the checkpoint's run recorded (a resume, an
+        eval); a new run started from the adapter (``init_adapter``) keeps its own. Within
+        ``start_from_adapter`` (weights only) no compute of the checkpoint's run is restored.
         """
         assert self.model is not None
         ckpt = Path(checkpoint_dir)
@@ -598,8 +643,23 @@ class _Checkpointing(_TrainerState):
             )
         # a resume: the run the checkpoint was, on its base
         unverified = self._same_run(ckpt) if load_optimizer and load_rng else []
+        if getattr(self.model, "poros_visits", False) and not getattr(self, "_weights_only",
+                                                                      False):
+            try:  # a looped decoder's expert compute its run took: a resume and an eval keep it
+                saved = json.loads((ckpt / "poros_config.json").read_text())
+            except (OSError, ValueError):
+                saved = None
+            self.compute.keep_checkpoint_experts(saved)
+        if not getattr(self, "_weights_only", False):
+            self.keep_recorded_compute(ckpt, resume=load_optimizer and load_rng)
         if load_optimizer and self.optimizer is not None:
             self._same_update_rule(ckpt)
+        # an Inkling 2 run's attention as its checkpoint recorded it (a resume, an eval; not a
+        # new run from the adapter: start_from_adapter): refused now, taken once the load is done
+        compute = getattr(self, "compute", None)
+        take_attention = (compute.checkpoint_attention(ckpt, resume=load_optimizer and load_rng)
+                          if compute is not None and not getattr(self, "_weights_only", False)
+                          else None)
 
         # 1. Adapter weights (PEFT dir layout or native .pt state dict).
         native_weights = ckpt / "adapter_weights.pt"
@@ -668,6 +728,15 @@ class _Checkpointing(_TrainerState):
             self._stepped_state_kept(ckpt, saved_state)
             self.optimizer.load_state_dict(saved_state)
             del saved_state
+            # what the optimizer holds now decides the expert cache's sizing, both ways: moments
+            # (a checkpoint saved after a step) are in the next update's peak, so it sizes; none
+            # (one saved before the first step, poros.Run's save("start"), opened fresh or
+            # rewound to) is a fresh run's start
+            moments = any(bool(held) for held in getattr(self.optimizer, "state", {}).values())
+            compute = getattr(self, "compute", None)
+            decide = getattr(compute, "state_restored" if moments else "state_cleared", None)
+            if decide is not None:
+                decide()
 
         # 2b. LR scheduler state (keep the warmup/decay curve aligned to the
         # resumed step). Missing state under an active scheduler is the same
@@ -741,6 +810,8 @@ class _Checkpointing(_TrainerState):
             writer.emit(PorosEvent(event_type="resume", step=self.global_step + 1,
                                    data={"checkpoint": str(ckpt),
                                          **({"unverified": unverified} if unverified else {})}))
+        if take_attention is not None:
+            take_attention()
         logger.info(
             "Restored checkpoint from %s (resuming at step %d)",
             checkpoint_dir, self.global_step,

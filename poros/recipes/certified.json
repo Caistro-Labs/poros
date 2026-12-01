@@ -1,7 +1,7 @@
 {
  "schema": "poros.certified.v1",
- "release": "1.0.0",
- "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71",
+ "release": "1.0.1",
+ "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7",
  "certifier": "Caistro Labs",
  "generated_by": "scripts/certify/generate.py from scripts/certify/sources.toml",
  "recipes": {
@@ -30,15 +30,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 2.3174,
+    "s_per_step": 2.3086,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 1.48,
+    "gpu_memory_used_gib": 1.447,
     "torch_reserved_peak_gib": 1.445,
     "torch_allocated_peak_gib": 1.296,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 2.401,
+    "host_ram_peak_gib": 2.402,
     "receipt": "docs/validation/recipes/rtx4090/first-run",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    },
    {
     "machine": {
@@ -64,15 +64,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 1.3737,
+    "s_per_step": 1.4324,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": 1.643,
     "torch_reserved_peak_gib": 1.445,
     "torch_allocated_peak_gib": 1.296,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 2.479,
+    "host_ram_peak_gib": 2.481,
     "receipt": "docs/validation/recipes/rtx4060-laptop/first-run",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "support": [
@@ -100,15 +100,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 2.9276,
+    "s_per_step": 2.92,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 7.234,
+    "gpu_memory_used_gib": 7.268,
     "torch_reserved_peak_gib": 7.226,
     "torch_allocated_peak_gib": 6.386,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 7.216,
+    "host_ram_peak_gib": 7.144,
     "receipt": "docs/validation/recipes/rtx4090/support",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "voice": [
@@ -136,15 +136,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 2.8861,
+    "s_per_step": 2.8765,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 7.307,
-    "torch_reserved_peak_gib": 7.265,
+    "gpu_memory_used_gib": 7.287,
+    "torch_reserved_peak_gib": 7.246,
     "torch_allocated_peak_gib": 6.386,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 7.216,
+    "host_ram_peak_gib": 7.218,
     "receipt": "docs/validation/recipes/rtx4090/voice",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "prefer": [
@@ -172,15 +172,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 3.4994,
+    "s_per_step": 3.4975,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 9.695,
-    "torch_reserved_peak_gib": 9.654,
+    "gpu_memory_used_gib": 9.541,
+    "torch_reserved_peak_gib": 9.498,
     "torch_allocated_peak_gib": 7.376,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 7.221,
+    "host_ram_peak_gib": 7.223,
     "receipt": "docs/validation/recipes/rtx4090/prefer",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "big-32b": [
@@ -208,15 +208,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 8.2733,
+    "s_per_step": 8.2787,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 12.773,
-    "torch_reserved_peak_gib": 12.707,
+    "gpu_memory_used_gib": 13.002,
+    "torch_reserved_peak_gib": 12.903,
     "torch_allocated_peak_gib": 11.143,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 19.115,
+    "host_ram_peak_gib": 19.117,
     "receipt": "docs/validation/recipes/rtx4090/big-32b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "big-72b": [
@@ -245,15 +245,15 @@
     "ran_path": "efficient",
     "ran_offload": true,
     "updates": 16,
-    "s_per_step": 19.5039,
+    "s_per_step": 19.5092,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 18.295,
-    "torch_reserved_peak_gib": 18.156,
+    "gpu_memory_used_gib": 18.236,
+    "torch_reserved_peak_gib": 18.097,
     "torch_allocated_peak_gib": 11.845,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 45.113,
+    "host_ram_peak_gib": 45.025,
     "receipt": "docs/validation/recipes/rtx4090/big-72b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "big-72b-fast": [
@@ -283,15 +283,15 @@
     "ran_path": "fast",
     "ran_offload": true,
     "updates": 16,
-    "s_per_step": 15.768,
+    "s_per_step": 15.7698,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": 21.279,
     "torch_reserved_peak_gib": 21.672,
     "torch_allocated_peak_gib": 18.278,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 42.864,
+    "host_ram_peak_gib": 42.891,
     "receipt": "docs/validation/recipes/rtx4090/big-72b-fast",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "moe-30b": [
@@ -318,15 +318,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 4.6069,
+    "s_per_step": 4.5759,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 8.959,
-    "torch_reserved_peak_gib": 8.892,
+    "gpu_memory_used_gib": 8.979,
+    "torch_reserved_peak_gib": 8.912,
     "torch_allocated_peak_gib": 8.261,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 19.849,
+    "host_ram_peak_gib": 19.762,
     "receipt": "docs/validation/recipes/rtx4090/moe-30b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "moe-30b-ssd": [
@@ -358,15 +358,15 @@
     "ran_path": "fast",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 4.2782,
+    "s_per_step": 4.2001,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 21.576,
-    "torch_reserved_peak_gib": 21.568,
+    "gpu_memory_used_gib": 21.537,
+    "torch_reserved_peak_gib": 21.529,
     "torch_allocated_peak_gib": 19.044,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 11.183,
+    "host_ram_peak_gib": 10.013,
     "receipt": "docs/validation/recipes/rtx4090/moe-30b-ssd",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "moe-30b-8gb": [
@@ -393,15 +393,15 @@
     "ran_path": "efficient",
     "ran_offload": false,
     "updates": 16,
-    "s_per_step": 15.7954,
+    "s_per_step": 15.6257,
     "s_per_step_rule": "median of updates 2..N",
-    "gpu_memory_used_gib": 5.658,
-    "torch_reserved_peak_gib": 5.65,
+    "gpu_memory_used_gib": 5.672,
+    "torch_reserved_peak_gib": 5.631,
     "torch_allocated_peak_gib": 5.074,
     "memory_peak_gib": null,
-    "host_ram_peak_gib": 7.345,
+    "host_ram_peak_gib": 6.761,
     "receipt": "docs/validation/recipes/rtx4090/moe-30b-8gb",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-72b": [
@@ -428,15 +428,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 6,
-    "s_per_step": 41.0642,
+    "s_per_step": 41.0112,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 11.342,
+    "memory_peak_gib": 11.346,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-72b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-32b": [
@@ -463,15 +463,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 8,
-    "s_per_step": 17.7419,
+    "s_per_step": 17.8818,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 7.198,
+    "memory_peak_gib": 7.191,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-32b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-moe": [
@@ -498,15 +498,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 18.3809,
+    "s_per_step": 18.5481,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 9.142,
+    "memory_peak_gib": 9.066,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-moe",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-7b": [
@@ -533,15 +533,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 5.6362,
+    "s_per_step": 5.6198,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 4.369,
+    "memory_peak_gib": 4.373,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-7b",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-first-run": [
@@ -568,15 +568,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 0.7177,
+    "s_per_step": 0.7185,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 2.273,
+    "memory_peak_gib": 2.274,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-first-run",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-prefer": [
@@ -603,15 +603,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 18.6991,
+    "s_per_step": 18.9463,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 6.191,
+    "memory_peak_gib": 6.392,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-prefer",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-support": [
@@ -638,15 +638,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 9.9399,
+    "s_per_step": 9.9653,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 5.382,
+    "memory_peak_gib": 5.386,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-support",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ],
   "mac-voice": [
@@ -673,15 +673,15 @@
     "ran_path": "sequential",
     "ran_offload": null,
     "updates": 16,
-    "s_per_step": 9.9472,
+    "s_per_step": 9.9421,
     "s_per_step_rule": "median of updates 2..N",
     "gpu_memory_used_gib": null,
     "torch_reserved_peak_gib": null,
     "torch_allocated_peak_gib": null,
-    "memory_peak_gib": 5.383,
+    "memory_peak_gib": 5.386,
     "host_ram_peak_gib": null,
     "receipt": "docs/validation/recipes/m4-16gb/mac-voice",
-    "commit": "1a8d7e912b166c373fcfec862ad7297221d33a71"
+    "commit": "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
    }
   ]
  },

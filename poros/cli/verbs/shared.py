@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from poros.cli.schemas import Choice, Figure, PlanOutput, Question
 from poros.cli.verbs.mac import mac_row, trainable
 from poros.cli.words import models as model_words
+from poros.core.errors import PorosConfigError
 from poros.core.refusal import Refusal
 from poros.preflight.disk import disk_text  # noqa: F401 (the one way a size on disk is said)
 
@@ -71,6 +72,10 @@ def support(model_type: Optional[str]) -> tuple[str, Optional[str]]:
         return "validated", "moe"
     if model_type in validated_arch_types():
         return "validated", "dense"
+    from poros.core.arch_registry import asserted_moe_types
+
+    if model_type in asserted_moe_types():  # a carried MoE family: its own route, on assertion
+        return "user_asserted", "moe"
     if model_type in user_asserted_arch_types():
         return "user_asserted", "dense"
     return "unsupported", "dense"
@@ -88,12 +93,22 @@ def evidence_note(e: model_words.Entry) -> str:
 PLAN_KEYS = ("path", "per_device_batch_size", "gradient_accumulation_steps", "block_size",
              "offload_embeddings_and_head", "moe_expert_cache_gib", "nf4_dequant_cache_mb",
              "fused_compute", "moe_expert_compute", "freeze_embeddings", "freeze_lm_head",
-             "lora_target_modules", "preserve_rng_state", "store_options")
+             "lora_target_modules", "preserve_rng_state", "store_options",
+             # the run head's and the soft-capped loss's settings (poros.Run's head)
+             "chunked_head", "chunked_softcap_loss",
+             # a dense Qwen3.5 model's linear attention: read by the plan's note alone
+             "linear_attention")
 
 
 def _plan_keys(said: Optional[dict]) -> dict:
     """The settings a train card (or a fit) was given that its plan reads (PLAN_KEYS)."""
     return {k: v for k, v in (said or {}).items() if k in PLAN_KEYS and v not in (None, "")}
+
+
+class PathRefused(PorosConfigError):
+    """A path the run refuses before its download (a looped decoder's block-major path while
+    its visit-major loop is off): raised for a path set by you; a comparison of paths
+    (``path_plans``) leaves it out."""
 
 
 def plan_for(
@@ -111,6 +126,9 @@ def plan_for(
     path_settings: Optional[dict] = None,
     config_json: bool = False,
     held: bool = False,
+    loop: Optional[str] = None,
+    released: bool = False,
+    shape: Optional[str] = None,
 ) -> PlanOutput:
     """The plan for one model on this machine, at the default rank and length unless given.
 
@@ -119,7 +137,11 @@ def plan_for(
     size still to fetch (the inspect stage only), and reads config.json; ``config_json`` reads
     that alone (what sizes a block-major path's estimate), as a plan beside a downloading one
     does. On a Mac the table fills what is left unsaid, and ``steps`` is what the total time
-    is for.
+    is for. ``loop``: the loop the run trains, as poros train resolves it (poros.recipes.choose:
+    "classic", a recipe, a loop file), told to the plan (PorosConfig.tell_loop) so a receipt
+    stands only for a run of its head and rows a pass; None: the engine's own classic loop.
+    ``released``: planned on the release's figures and rules (poros.plan.make.released), what
+    a run decides its path and tables on at a cap (auto_path).
     """
     from poros.core.config import PorosConfig
     from poros.plan.configs import cached_model_config, download_size, read_model_config
@@ -162,7 +184,32 @@ def plan_for(
            **({} if ctx.unified else _plan_keys(path_settings)),
            **({"store": store, "store_path": store_path} if store == "ssd" else {})},
     )
+    if loop:
+        cfg.tell_loop(loop)
+    if shape:  # the data's shape as the recipe resolved it: a pair file passes two rows
+        cfg._data_shape = shape
+    if released:
+        from poros.plan.make import released as _released
+
+        cfg = _released(cfg)
     asked = cfg.model_copy(update={"model_name_or_path": model_id})
+    from poros.core import config as core_config
+
+    if (not ctx.unified and not core_config.VISIT_MAJOR_ENABLED
+            and core_config._looped({"model_type": model_type})
+            and (path_settings or {}).get("path") in ("efficient", "fast")):
+        # a looped decoder's block-major path, set (never on a Mac, which does not apply it):
+        # the refusal the run would give before its download (its visit-major loop is off),
+        # here, before any plan or card is made of it. Its config.json is read for this alone,
+        # as the plan below reads it, so the refusal gives the run's own reason; every other
+        # model, and the Mac, reads its files where and when it did before
+        from poros.preflight.start import path_refusal_error
+
+        said = (read_model_config(model_id) if download or config_json
+                else cached_model_config(model_id))
+        err = path_refusal_error(cfg, said or {"model_type": model_type})
+        if err is not None:
+            raise PathRefused(err.info.message, remediation=err.info.remediation)
     disk, fetched = "", None
     if download and mac_row(model_id, ctx) is not None:
         from poros.metal.store import built, survey, use
@@ -261,36 +308,44 @@ def path_plans(model_id: str, ctx: "Context", **plan: Any) -> dict[str, PlanOutp
     for p in paths_for(plan.get("store", "ram")):
         try:
             out[p] = plan_for(model_id, ctx, **plan, path_settings={**said, **path_config(p)})
-        except ValueError:  # a path the config refuses (poros.core.config.path_refusal)
+        except (ValueError, PathRefused):  # a path the config or the run refuses
             continue
     return out
 
 
-def auto_path(first: PlanOutput, plan: Callable[[str], PlanOutput]) -> PlanOutput:
+def auto_path(first: PlanOutput, plan: Callable[..., PlanOutput]) -> PlanOutput:
     """The plan of the path a run that leaves ``path`` unset takes, from ``first``, its plan with
-    path unset; ``plan(path)`` plans a path at the same settings. As the run decides it
+    path unset; ``plan(path, released=False)`` plans a path at the same settings
+    (``released``: on the release's figures and rules). As the run decides it
     (poros.preflight.fit.path_to_fit): where its path falls short of host RAM, or of the GPU (a
     peak past it, or an estimate), and another path fits, that one, its ``path_reason`` saying
-    why (path_why)."""
+    why (path_why). A card plans at a cap (no data read), so the path is decided as the run's
+    gate decides a cap's: on the release's figures."""
     from poros.core.config import PorosConfig
+    from poros.plan.make import as_released
     from poros.preflight.fit import path_to_fit
 
     if first.path is None:  # a Mac: one loop
         return first
-    plans = {first.path: first}
+    plans = {(first.path, False): first, (None, False): first}
+    import inspect
+
+    # a planner that cannot plan on the release's figures plans on its own
+    takes = "released" in inspect.signature(plan).parameters
 
     def planned(c: PorosConfig) -> PlanOutput:
-        if c.path is None:
-            return first
-        if c.path not in plans:
-            plans[c.path] = plan(c.path)
-        return plans[c.path]
+        key = (c.path, as_released(c) and takes)
+        if key not in plans:
+            plans[key] = plan(c.path, released=True) if key[1] else plan(c.path)
+        return plans[key]
 
     unset = PorosConfig(model_name_or_path=first.model, dataset="synthetic")
     other = path_to_fit(unset, planned)
     if other is None:
         return first
-    return plans[other[0]].model_copy(update={"path_reason": other[1]})
+    if (other[0], False) not in plans:
+        plans[(other[0], False)] = plan(other[0])
+    return plans[(other[0], False)].model_copy(update={"path_reason": other[1]})
 
 
 def path_why(p: PlanOutput) -> str:

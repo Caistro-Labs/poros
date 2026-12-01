@@ -88,10 +88,13 @@ Poros does not train on, `here.reason`.
 
 - **Every refusal comes before the download, in seconds**: the output folder, the data, the
   recipe, the resume, the family, the GPU, GPU memory and host RAM, the disk. Read the `poros.error.v1` object.
-- **The check adapts, then refuses.** What you left unset adapts first: the embedding table and LM head
-  move to host RAM (`offload_reason`), then another training path (`path_reason`). `block_size` is
-  never changed for you. It refuses only where the check finds every path past the card
-  (`E_OOM_PREDICTED`); `--force` / `check_fit=False` trains anyway.
+- **The check adapts, then refuses.** What you left unset adapts: the embedding table and LM head
+  move to host RAM (`offload_reason`), then another training path (`path_reason`). On a dense model
+  on an NVIDIA GPU, the check can also move the sequential path's saved block inputs to host RAM
+  (`inputs_reason`) and, as its last step, lower a `block_size` you left unset from 4 to 2, then 1
+  (`block_size_reason`; a smaller block is slower). A `block_size` you set is never changed. When
+  the check finds every path past the card, it refuses (`E_OOM_PREDICTED`); `--force` /
+  `check_fit=False` trains anyway.
 - **Training paths**: `efficient` (default), `fast`, `fast+cache` (MoE on the SSD store) and
   `sequential` train the same update. Set with `path=fast`, `path: fast` or `path="fast"`. `fast+cache` is a
   command-line shorthand (`path=fast+cache`); in a config or in Python it is `path: fast` with

@@ -30,6 +30,18 @@ DERIVED = "derived from its config, never measured on this Mac"
 DERIVED_SAYS = ("a row derived from its config: its lengths are the nearest model's of its kind, "
                 "its memory and disk arithmetic on its shapes, none of it measured")
 PLANNED = "derived for this Mac from an M4 with 16 GB; unknown until a run here measures it"
+# Long rows (poros.metal.longrow.check_terms): what the floor counts of attention and the loss, and
+# the longest length the same arithmetic allows where it refuses.
+LONG_ROWS_SAYS = "calculated with attention running {attention} and loss running {loss}"
+LONGEST_SAYS = "the plan allows up to {seq:,} tokens on this Mac"
+MEASURED_LONGEST_SAYS = ("the longest measured training run on a Mac of this class was {seq:,} "
+                         "tokens")
+MEASURED_FAILED_SAYS = ("measured training on a Mac of this class failed at {failed:,} tokens, "
+                        "while {seq:,} tokens was the longest that succeeded")
+MEASURED_TRAINED_SAYS = ("measured training on a Mac of this class succeeded at {seq:,} tokens, "
+                         "covering this length")
+NO_LENGTH_SAYS = "the plan does not allow even {seq} tokens on this Mac"
+LENGTH_STEP = 64  # the lengths the longest is searched among
 PLANNED_SAYS = ("a row derived for this Mac's memory from an M4 with 16 GB: its memory is "
                 "arithmetic on what runs there held, and its speed unknown until a run here "
                 "measures it")
@@ -53,6 +65,55 @@ def _planned_fit(cfg: "PorosConfig", gpu: PlanGpu, reserve: float,
         return False, (f"{said}, {on_gpu / GB_PER_GIB:.1f} GiB of it on the GPU, past the "
                        f"{gpu.working_set_gib:.1f} GiB macOS lets it hold")
     return None, f"{said}, not measured here; {pool}"
+
+
+def floor_for(cfg: "PorosConfig", seq: Optional[int] = None,
+              cap: Optional[int] = None) -> tuple[float, str]:
+    """(GiB a dense run of ``cfg`` at ``seq`` tokens holds at least, by arithmetic, what of it the
+    long-row terms say): the table's floor with attention and the loss as the run's rule will
+    compute them (poros.metal.longrow.check_terms), on a Mac whose GPU may hold ``cap`` bytes (the
+    planned class's; None: this Mac's). A model whose config cannot be read, or a MoE one, keeps
+    the table's floor."""
+    from poros.metal import longrow
+
+    seq = cfg.max_seq_length if seq is None else seq
+    floor = table.floor_gb(cfg.model_name_or_path, seq)
+    at = cfg.model_copy(update={"max_seq_length": seq}) if seq != cfg.max_seq_length else cfg
+    terms = longrow.check_terms(
+        at, cap=cap, per_token_gb=floor - table.floor_gb(cfg.model_name_or_path, 0))
+    if terms is None:
+        return floor / GB_PER_GIB, ""
+    extra, decision = terms
+    said = LONG_ROWS_SAYS.format(
+        attention="a chunk of queries at a time" if decision.attention else "whole",
+        loss="a chunk of logits at a time" if decision.loss else "whole")
+    return (floor + extra) / GB_PER_GIB, said
+
+
+def longest_allowed(cfg: "PorosConfig", reserve: float, total: float,
+                    cap: Optional[int] = None) -> Optional[int]:
+    """The longest length below ``cfg``'s, in steps of LENGTH_STEP, whose floor this check allows
+    (the rule changes paths with the length, so the floor is not monotonic: every step is read)."""
+    for seq in range(cfg.max_seq_length - LENGTH_STEP, LENGTH_STEP - 1, -LENGTH_STEP):
+        if floor_for(cfg, seq, cap)[0] + reserve <= total:
+            return seq
+    return None
+
+
+def longest_here(cfg: "PorosConfig") -> tuple[Optional[int], bool]:
+    """(the length to name in a run's own error on this Mac (the reference off a Mac), whether a
+    run measured it): the longest a run here trained at where one did, else ``longest_allowed``."""
+    import platform
+
+    from poros.metal import device_class, longrow
+
+    here = device_class() if platform.machine() == "arm64" else table.REFERENCE
+    edge = longrow.measured_edge(cfg, here)
+    if edge and edge[0] < cfg.max_seq_length:
+        return edge[0], True
+    memory = table.memory_of(here)
+    return longest_allowed(cfg, table.os_reserve_gb(memory) / GB_PER_GIB, memory / 2**30,
+                           longrow.cap_bytes(here)), False
 
 
 def held_where_read(cfg: "PorosConfig", row: Any) -> bool:
@@ -123,11 +184,29 @@ def unified_plan(
             basis += ("; that is an estimate: drop store=ram, and this Mac reads its layers from "
                       "the SSD, or try it anyway with --force")
     elif not refused:
-        floor = table.floor_gb(cfg.model_name_or_path, cfg.max_seq_length) / GB_PER_GIB
+        from poros.metal import longrow
+
+        cap = longrow.cap_bytes(here_class)  # the planned Mac's, not this machine's
+        floor, long_rows = floor_for(cfg, cap=cap)
         how = ", by arithmetic on its config" if derived else ""
-        if floor + reserve > gpu.total_gib:
+        how += f", {long_rows}" if long_rows else ""
+        edge = longrow.measured_edge(cfg, here_class)
+        seq = cfg.max_seq_length
+        if edge and edge[1] is not None and seq >= edge[1]:  # a run here measured it past
             fits = False
-            basis = f"needs at least {floor:.1f} GiB at {cfg.max_seq_length} tokens{how}; {pool}"
+            basis = (MEASURED_FAILED_SAYS.format(failed=edge[1], seq=edge[0])
+                     + f" ({longrow.MEASURED_RECEIPT}); {pool}")
+        elif edge and seq <= edge[0] and floor + reserve > gpu.total_gib:
+            # the floor would refuse what a run here trained: the run decides (and says so)
+            basis = (MEASURED_TRAINED_SAYS.format(seq=edge[0])
+                     + f" ({longrow.MEASURED_RECEIPT}); {pool}")
+        elif floor + reserve > gpu.total_gib:
+            fits = False
+            basis = f"needs at least {floor:.1f} GiB at {seq} tokens{how}; {pool}"
+            longest = edge[0] if edge else longest_allowed(cfg, reserve, gpu.total_gib, cap)
+            words = MEASURED_LONGEST_SAYS if edge else LONGEST_SAYS
+            basis += "; " + (words.format(seq=longest) if longest
+                             else NO_LENGTH_SAYS.format(seq=LENGTH_STEP))
         elif derived:
             basis = (f"needs at least {floor:.1f} GiB at {cfg.max_seq_length} tokens{how}, "
                      f"not measured; {pool}")

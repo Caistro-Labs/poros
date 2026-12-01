@@ -132,9 +132,19 @@ class EvalOutput(Output):
     simulated: bool = False
     support: Optional[str] = None
     model_type: Optional[str] = None
+    # an Inkling 2 eval scored in another attention than its checkpoint trained in (the setting
+    # POROS_INKLING_ATTENTION honoured), in words; left out where there is none
+    attention: Optional[str] = None
     # --show: rows' words, for the terminal alone (EvalSample); never in --json, as nothing a file
     # says may reach an agent
     samples: list[Any] = Field([], exclude=True)
+
+    @model_serializer(mode="wrap")
+    def _said(self, handler):  # no return type: one would replace the fields in its JSON Schema
+        out = handler(self)
+        if out.get("attention") is None:
+            out.pop("attention", None)  # an eval's JSON as before the field existed
+        return out
 
 
 @dataclass

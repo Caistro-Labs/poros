@@ -207,12 +207,8 @@ def chats(
     """
     items, numbers = [], []
     for n, row in _rows(source):
-        turns = _turns(row, n)
-        if turns is None:  # a question with no answer: nothing to learn
-            continue
-        seq, weights = _render_chat(tokenizer, turns, train_on)
-        item = _datum(seq, weights, length, n)
-        if any(item.weights):  # with its answer cut away at ``length``: nothing to learn
+        item = chat_item(tokenizer, row, n, train_on=train_on, length=length)
+        if item is not None:
             items.append(item)
             numbers.append(n)
     out = Data(items, batch_size=batch_size, seed=seed, pad_id=_pad(tokenizer),
@@ -233,11 +229,7 @@ def text(
     """Plain text rows (``text``, or ``field``): every token is scored."""
     items = []
     for n, row in _rows(source):
-        value = row.get(field)
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"row {n} has no {field!r} text")
-        seq = _encode(tokenizer, value, special=True) + _eos(tokenizer)
-        items.append(_datum(seq, [1.0] * len(seq), length, n))
+        items.append(text_item(tokenizer, row, n, length=length, field=field))
     return Data(items, batch_size=batch_size, seed=seed, pad_id=_pad(tokenizer),
                 kind=f"text:{field}:{length}")
 
@@ -257,22 +249,55 @@ def pairs(
     """
     items, numbers = [], []
     for n, row in _rows(source):
-        for key in ("prompt", "chosen", "rejected"):
-            if key not in row:
-                raise ValueError(f"row {n} has no {key!r}")
-        prompt = _as_turns(row["prompt"], "user", n)
-        both = []
-        for key in ("chosen", "rejected"):
-            answer = _as_turns(row[key], "assistant", n)
-            seq, weights = _render_answer(tokenizer, prompt, answer)
-            both.append(_datum(seq, weights, length, n))
-        if all(any(item.weights) for item in both):  # a side cut away leaves nothing to prefer
-            items.append(tuple(both))
+        both = pair_items(tokenizer, row, n, length=length)
+        if both is not None:
+            items.append(both)
             numbers.append(n)
     out = Data(items, batch_size=batch_size, seed=seed, pad_id=_pad(tokenizer),
                pairs=True, kind=f"pairs:{length}")
     out.numbers = numbers
     return out
+
+
+def chat_item(tokenizer: Any, row: Dict[str, Any], n: int, *, train_on: TrainOn = "answers",
+              length: int = 2048) -> Optional["Datum"]:
+    """One conversation as ``chats`` trains it, cut at ``length``; None where it keeps none: a
+    question with no answer, or its answer cut away. The builder's own rule, and poros train's
+    proof of a length (poros.cli.verbs.train_data.proven_length)."""
+    turns = _turns(row, n)
+    if turns is None:  # a question with no answer: nothing to learn
+        return None
+    seq, weights = _render_chat(tokenizer, turns, train_on)
+    item = _datum(seq, weights, length, n)
+    return item if any(item.weights) else None  # its answer cut away at ``length``
+
+
+def text_item(tokenizer: Any, row: Dict[str, Any], n: int, *, length: int = 2048,
+              field: str = "text") -> "Datum":
+    """One text row as ``text`` trains it, cut at ``length``."""
+    value = row.get(field)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"row {n} has no {field!r} text")
+    seq = _encode(tokenizer, value, special=True) + _eos(tokenizer)
+    return _datum(seq, [1.0] * len(seq), length, n)
+
+
+def pair_items(tokenizer: Any, row: Dict[str, Any], n: int, *,
+               length: int = 2048) -> Optional[tuple]:
+    """One preference row as ``pairs`` trains it, chosen and rejected each cut at ``length``;
+    None where a side's answer is cut away (nothing to prefer)."""
+    for key in ("prompt", "chosen", "rejected"):
+        if key not in row:
+            raise ValueError(f"row {n} has no {key!r}")
+    prompt = _as_turns(row["prompt"], "user", n)
+    both = []
+    for key in ("chosen", "rejected"):
+        answer = _as_turns(row[key], "assistant", n)
+        seq, weights = _render_answer(tokenizer, prompt, answer)
+        both.append(_datum(seq, weights, length, n))
+    if all(any(item.weights) for item in both):  # a side cut away leaves nothing to prefer
+        return tuple(both)
+    return None
 
 
 def same_pairs(data: Data) -> int:

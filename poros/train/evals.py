@@ -178,13 +178,15 @@ def scoring_out_of_memory(engine: Any, rows: int, length: int,
         engine._release_retained_forward_blocks()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+        from poros.train.compute import with_reference_remedy
+
         said = f"{rows} row{'s' * (rows != 1)}"
-        raise PorosOOMError(
+        raise with_reference_remedy(PorosOOMError(
             "GPU out of memory while scoring the held-out rows.",
             seq_len=length if rows == 1 and caller != "run" else None,
             remediation=(f"A score runs one batch at a time through the model, here {said} of "
                          f"up to {length} tokens. " + OOM_ADVICE[caller]),
-        ) from exc
+        ), engine) from exc
     except RuntimeError as exc:  # mps: the allocator's out of memory is a plain RuntimeError
         engine._raise_if_mps_oom(exc)
         raise

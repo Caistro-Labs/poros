@@ -4,14 +4,15 @@
 sequential loop (``PorosTrainer._forward_blockwise_adapter_model``) and block-major accumulation's
 head (``poros.train.block_major``), so the two compute it the same way, op for op:
 
-* a ``poros.moe`` model with the fused MoE head (``moe_fused``):
-  ``poros.core.fused.head.head_loss``, the final norm first unless ``hidden`` is its output
-  already (``normed``);
+* a ``poros.moe`` model with the fused MoE head (``moe_fused``), or with the chunked soft-capped
+  loss (``softcap_loss``: always for a looped decoder, ``poros.moe.inkling2``; for another
+  soft-capped head where ``chunked_softcap_loss`` is set): ``poros.core.fused.head.head_loss``,
+  the final norm first unless ``hidden`` is its output already (``normed``);
 * a ``poros.moe`` model otherwise: its own loss of its logits (``hf_loss``, what its forward with
   labels computes);
 * a dense model: ``poros.core.fused.head.HeadCrossEntropy`` where the fused compute ran and the
-  head is a plain linear with no soft-capping (``fused_dense_loss``), else the logits and
-  ``PorosTrainer._compute_loss``.
+  head is a plain linear with no soft-capping, or a soft-capped one with ``softcap_loss`` set
+  (``fused_dense_loss``), else the logits and ``PorosTrainer._compute_loss``.
 
 ``_Head`` (mixed into PorosTrainer) is the head on the model: the final norm, the LM head,
 soft-capping, the logits of the last block's output and the shifted cross-entropy.
@@ -47,6 +48,12 @@ class DeviceHead:
         self._trainer = trainer
         #: the fused MoE head runs (set where the fused MoE extras are installed)
         self.moe_fused = False
+        #: the soft cap of a head whose loss runs a chunk of rows at a time with the cap
+        #: (poros.core.fused.head.softcap_ce_); None: not on (RunCompute.install_head_loss)
+        self.softcap_loss: Optional[float] = None
+        #: poros.Run's LM head (RunCompute.install_run_head, poros.core.compute.head_choice):
+        #: "chunked", the per-token log probabilities a chunk of rows at a time; "full", the logits
+        self.run_head = "full"
         #: the offloaded head's device copy for the current update (None: none)
         self.weight_device: Optional[torch.Tensor] = None
         #: an upload begun and not yet waited on (block-major lands it if an update is given up)
@@ -90,7 +97,7 @@ class DeviceHead:
         already applied, as a MoE model's decoder returns it)."""
         t = self._trainer
         if getattr(t.model, "_poros_moe_store", None) is not None:
-            if self.moe_fused:
+            if self.moe_fused or self.softcap_loss is not None:
                 return self.moe_loss(hidden, labels, normed=normed)
             if normed:
                 raise ValueError("a MoE model's own loss takes the final norm's input")
@@ -104,15 +111,21 @@ class DeviceHead:
                  normed: bool) -> torch.Tensor:
         """The fused MoE path's loss (``poros.core.fused.head.head_loss``): the final norm
         (unless ``hidden`` is its output already), then the LM head and the cross-entropy a
-        chunk of rows at a time."""
+        chunk of rows at a time; soft-capped where ``softcap_loss`` is set, and then a head held
+        elsewhere (host RAM) is copied to the hidden state's device and the hidden state takes
+        the head's dtype, as ``_logits_from_hidden`` does."""
         from poros.core.fused import head
 
         t = self._trainer
+        if self.softcap_loss is not None:
+            hidden, weight = self.moe_head_inputs(hidden, normed=normed)
+            return head.head_loss(hidden, weight, labels, softcap=self.softcap_loss)
         if not normed:
             final_norm = t._get_final_norm()
             if final_norm is not None:
                 hidden = final_norm(hidden)
-        return head.head_loss(hidden, t._get_lm_head().weight, labels)
+        weight = t._get_lm_head().weight
+        return head.head_loss(hidden, weight, labels, softcap=self.softcap_loss)
 
     def hf_loss(self, logits: torch.Tensor, labels: Any) -> torch.Tensor:
         """The loss a ``poros.moe`` model's own forward computes from ``logits`` (HF's
@@ -126,16 +139,22 @@ class DeviceHead:
     def fused_dense_applies(self, hidden: torch.Tensor, labels: Optional[torch.Tensor]) -> bool:
         """Whether a dense model's training loss goes through poros.core.fused.head (a chunk of
         rows at a time): the fused compute ran, on CUDA, the head a plain fp32 linear with no
-        soft-capping, labels given. Its eval pass then scores in chunks too
-        (``_eval_loss_in_chunks``), so it never holds more than a training step's head does."""
+        soft-capping (or with it, where ``softcap_loss`` is set: ``chunked_softcap_loss``),
+        labels given. Its eval pass then scores in chunks too (``_eval_loss_in_chunks``), so it
+        never holds more than a training step's head does."""
+        from poros.core.compute import classic_head
+
         t = self._trainer
         if (not t.compute.fused_ran or labels is None or t._metal
-                or hidden.device.type != "cuda" or t._final_logit_softcapping() is not None
+                or hidden.device.type != "cuda"
                 or getattr(t.model, "_poros_moe_store", None) is not None):
             return False
         lm_head = t._get_lm_head()
-        return (isinstance(lm_head, nn.Linear) and lm_head.bias is None
-                and t._table_dtype(lm_head.weight) == torch.float32)
+        plain = (isinstance(lm_head, nn.Linear) and lm_head.bias is None
+                 and t._table_dtype(lm_head.weight) == torch.float32)
+        return classic_head(fused=True, capped=t._final_logit_softcapping() is not None,
+                            loss_chunked=self.softcap_loss is not None,
+                            plain=plain) == "chunked"  # the plan's rule too
 
     def fused_dense_loss(self, hidden: torch.Tensor,
                          labels: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -143,9 +162,19 @@ class DeviceHead:
         and cross-entropy a chunk of rows at a time) when the fused compute ran and the head is a
         plain fp32 linear with no soft-capping; else None (the caller takes the logits and
         ``_compute_loss``)."""
-        t = self._trainer
         if not self.fused_dense_applies(hidden, labels):
             return None
+        hidden, weight = self.dense_head_inputs(hidden)
+        from poros.core.fused.head import HeadCrossEntropy
+
+        if self.softcap_loss is None:
+            return HeadCrossEntropy.apply(hidden, weight, labels)
+        return HeadCrossEntropy.apply(hidden, weight, labels, float(self.softcap_loss))
+
+    def dense_head_inputs(self, hidden: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The dense fused head's inputs from the last block's output: the final norm's output
+        in fp32, and the LM head's weight on that device as every placement multiplies it."""
+        t = self._trainer
         lm_head = t._get_lm_head()
         final_norm = t._get_final_norm()
         if final_norm is not None:
@@ -163,9 +192,53 @@ class DeviceHead:
             weight = weight.to(torch.bfloat16)
         elif weight.dtype != torch.float32 and not self.values_bf16():
             weight = weight.float()
-        from poros.core.fused.head import HeadCrossEntropy
+        return hidden, weight
 
-        return HeadCrossEntropy.apply(hidden, weight, labels)
+    @property
+    def chunked_run(self) -> bool:
+        """Whether poros.Run takes its log probabilities through the chunked head: a loss that
+        runs in chunks (``softcap_loss``) or the run head chosen chunked (``run_head``)."""
+        return self.softcap_loss is not None or self.run_head == "chunked"
+
+    def plain_head_inputs(self, hidden: torch.Tensor, *,
+                          normed: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The chunked run head's inputs on a dense model (``run_head`` "chunked", no chunked
+        loss): the final norm's output (``normed``: already) in the head's compute dtype (fp32)
+        and its weight on that device in that dtype, as ``_logits_from_hidden`` takes them, so
+        each chunk's logits are the full logits' GEMM over fewer rows. An offloaded head is the
+        update's uploaded copy in training and the eval copy (``eval_weight``, made once) when
+        scoring, never a copy per row or per turn-end read."""
+        t = self._trainer
+        if not normed:
+            final_norm = t._get_final_norm()
+            if final_norm is not None:
+                hidden = final_norm(hidden)
+        weight = t._get_lm_head().weight
+        dtype = t._table_dtype(weight)
+        hidden = hidden.to(dtype)
+        if weight.device != hidden.device or weight.dtype != dtype:
+            kept = self.weight_device
+            if kept is not None and kept.device == hidden.device and kept.dtype == dtype:
+                weight = kept  # the update's uploaded copy
+            elif not getattr(t.model, "training", True):  # scoring: one copy for the pass
+                weight = self.eval_weight(weight, hidden.device, dtype)
+            else:
+                weight = cast_to(weight, hidden.device, dtype)
+        return hidden, weight
+
+    def moe_head_inputs(self, hidden: torch.Tensor, *,
+                        normed: bool) -> Tuple[torch.Tensor, torch.Tensor]:
+        """A MoE model's chunked soft-capped head's inputs (``moe_loss``'s): the final norm's
+        output (``normed``: already) in the head's dtype, and the head's weight on its device."""
+        t = self._trainer
+        if not normed:
+            final_norm = t._get_final_norm()
+            if final_norm is not None:
+                hidden = final_norm(hidden)
+        weight = t._get_lm_head().weight
+        if weight.device != hidden.device:
+            weight = cast_to(weight, hidden.device, t._table_dtype(weight))
+        return hidden.to(weight.dtype), weight
 
     # -- the offloaded head's device copy ---------------------------------------------------
 
@@ -325,19 +398,12 @@ class _Head(_TrainerState):
         text-config nesting of multimodal models) to replay it faithfully.
         Models without it (Qwen, Gemma 3) return None -> no change.
         """
+        from poros.core.compute import logit_softcap
+
         backbone = self._get_decoder_backbone()
-        for cfg in (
-            getattr(backbone, "config", None),
-            getattr(self.model, "config", None),
-        ):
-            if cfg is None:
-                continue
-            get_text = getattr(cfg, "get_text_config", None)
-            tcfg = get_text() if callable(get_text) else cfg
-            cap = getattr(tcfg, "final_logit_softcapping", None)
-            if cap is not None:
-                return cap
-        return None
+        # the one reading the plan takes of config.json too: any value set is a cap
+        return logit_softcap(getattr(backbone, "config", None),
+                             getattr(self.model, "config", None))
 
     def _logits_from_hidden(
         self, hidden_states: torch.Tensor, normed: bool = False
@@ -375,6 +441,10 @@ class _Head(_TrainerState):
         else:
             logits = lm_head(hidden_states)
         cap = self._final_logit_softcapping()
+        if getattr(self.model, "poros_visits", False):
+            # a looped decoder's own head (poros.moe.inkling2): its logits widen to fp32 first,
+            # and its cap runs on those
+            logits = logits.float()
         if cap is not None:
             logits = torch.tanh(logits / cap) * cap
         return logits.float() if self._metal else logits  # a MoE model's hidden is bf16, as on CUDA

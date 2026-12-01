@@ -30,6 +30,7 @@ LABS: Dict[str, Tuple[str, str]] = {
     "meta-llama": ("Llama", "meta"),
     "mistralai": ("Mistral", "mistral"),
     "microsoft": ("Phi", "microsoft"),
+    "thinkingmachines": ("Inkling", ""),  # no mark yet: named in words
 }
 PATHS = ("nvidia", "apple")  # Linux / CUDA, then Mac / Metal
 

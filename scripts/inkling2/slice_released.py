@@ -12,7 +12,11 @@ bytes, and is still a looped model:
 - experts: the first ``--experts`` of every layer (and the router's rows for them);
 - the vision tower and the MTP head are left out.
 
-    python scripts/inkling2/slice_released.py SRC DST [--layers 0-17] [--experts 9]
+    python scripts/inkling2/slice_released.py SRC DST [--layers 0-17] [--experts 9] [--one-block]
+
+``--one-block`` lets the loop keep a single residual block (layers 0-11: the loop is 6-11), for
+the float64 test, whose three float64 copies of a two-block slice do not fit the machine; such a
+slice never carries a block state from one pass to the next.
 
 SRC is the released checkpoint folder (config.json, model.safetensors.index.json, shards).
 """
@@ -43,6 +47,8 @@ def main() -> None:
     parser.add_argument("dst")
     parser.add_argument("--layers", default="0-17")
     parser.add_argument("--experts", type=int, default=9)
+    parser.add_argument("--one-block", action="store_true",
+                        help="let the loop keep one residual block (the float64 test's slice)")
     args = parser.parse_args()
     src, dst = Path(args.src), Path(args.dst)
     dst.mkdir(parents=True, exist_ok=True)
@@ -53,8 +59,10 @@ def main() -> None:
     loop = text["loop_config"]
     loop_kept = [i for i in keep if loop["core_start"] <= i < loop["core_end"]]
     per_block = int(text["n_layers_per_attn_res_block"])
-    if len({i // per_block for i in loop_kept}) < 2:  # a one-block loop never carries a block
-        raise SystemExit("keep at least two residual blocks of the loop (layers 6-17)")
+    blocks = len({i // per_block for i in loop_kept})
+    if blocks < 2 and not (args.one_block and blocks == 1):  # one never carries a block state
+        raise SystemExit("keep at least two residual blocks of the loop (layers 6-17), or one "
+                         "with --one-block")
     k = args.experts
 
     def target(name: str):

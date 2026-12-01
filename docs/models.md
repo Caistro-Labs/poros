@@ -23,6 +23,7 @@ poros models                    # the models Poros names, with recipes certified
 | OLMoE | `olmoe` | MoE |
 | Qwen2-MoE (Qwen1.5-MoE-A2.7B) | `qwen2_moe` | MoE |
 | DeepSeek-V2 (DeepSeek-V2-Lite) | `deepseek_v2` | MoE |
+| Inkling 2 (Inkling-2-Mini; validated on Linux with an NVIDIA GPU, where a machine with 32 GB of RAM trains it at default settings on a 24 GB card; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 128-token rows) | `inkling2_loop`, `inkling2_loop_text` | MoE |
 
 [MoE models](moe.md) says what differs for MoE. A Gemma 4 MoE's `config.json` says `gemma4`;
 `enable_moe_block` tells it apart. Gemma 4 E2B and E4B are refused before the download: their
@@ -93,6 +94,124 @@ architecture request ([Contributing](https://github.com/Caistro-Labs/poros/blob/
 check. `poros.register_architecture("phi3")` or `POROS_USER_ASSERTED_ARCHS="phi3,starcoder2"` makes
 a family `user_asserted`; [Model families](api.md#model-families) lists the registry functions. On
 a Mac, see [A model Poros has not validated](mac.md#a-model-poros-has-not-validated).
+
+## Memory and speed
+
+Every table entry is a measured `poros train` run from the benchmark logs, with no estimates. In the
+Setting column, `defaults` means plain `poros train MODEL --data FILE`, recipe `name` refers to a
+built-in recipe from `poros recipes`, and `linear_attention=kernel` marks the opt-in kernel. GPU
+memory shows peak memory allocated by the run (rounded up to one decimal place as Poros prints it),
+while System RAM shows peak host RAM and appears as a dash on Macs where memory is shared. NVIDIA
+runs train 8 rows per update, while most Mac runs train 1.
+
+<!-- table:measured-start -->
+### Qwen/Qwen2.5-0.5B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 2.3 | - | 0.7 | 1 |
+
+### Qwen/Qwen2.5-0.5B-Instruct
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| RTX 4060 Laptop (8 GB) | 256 | recipe `first-run` | 1.3 | 2.5 | 1.4 | 8 |
+| M4 Mac (16 GB) | 256 | recipe `mac-first-run` | 2.3 | - | 0.7 | 1 |
+| RTX 4090 (24 GB) | 256 | recipe `first-run` | 1.3 | 2.5 | 2.3 | 8 |
+
+### Qwen/Qwen2.5-7B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 4.2 | - | 5.7 | 1 |
+
+### Qwen/Qwen2.5-7B-Instruct
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | recipe `mac-7b` | 4.4 | - | 5.6 | 1 |
+| M4 Mac (16 GB) | 512 | recipe `mac-prefer` | 6.4 | - | 18.9 | 1 |
+| M4 Mac (16 GB) | 512 | recipe `mac-support` | 5.4 | - | 10.0 | 1 |
+| M4 Mac (16 GB) | 512 | recipe `mac-voice` | 5.4 | - | 9.9 | 1 |
+| RTX 4090 (24 GB) | 512 | recipe `prefer` | 7.4 | 7.3 | 3.5 | 8 |
+| RTX 4090 (24 GB) | 512 | recipe `support` | 6.4 | 7.2 | 2.9 | 8 |
+| RTX 4090 (24 GB) | 512 | recipe `voice` | 6.4 | 7.3 | 2.9 | 8 |
+
+### Qwen/Qwen2.5-32B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 7.2 | - | 29.3 | 1 |
+
+### Qwen/Qwen2.5-32B-Instruct
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | recipe `mac-32b` | 7.2 | - | 17.9 | 1 |
+| RTX 4090 (24 GB) | 512 | recipe `big-32b` | 11.2 | 19.2 | 8.3 | 8 |
+
+### Qwen/Qwen2.5-72B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 11.4 | - | 70.5 | 1 |
+| M4 Mac (16 GB) | 256 | defaults | 11.4 | - | 90.3 | 1 |
+
+### Qwen/Qwen2.5-72B-Instruct
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | recipe `mac-72b` | 11.4 | - | 41.0 | 1 |
+| RTX 4090 (24 GB) | 512 | recipe `big-72b-fast` | 18.3 | 42.9 | 15.8 | 8 |
+| RTX 4090 (24 GB) | 512 | recipe `big-72b` | 11.9 | 45.1 | 19.5 | 8 |
+
+### Qwen/Qwen3-0.6B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 2.4 | - | 1.0 | 1 |
+
+### Qwen/Qwen3-32B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 7.3 | - | 31.3 | 1 |
+
+### Qwen/Qwen3.5-4B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 5.8 | - | 4.6 | 1 |
+
+### Qwen/Qwen3.8-27B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 8.4 | - | 27.2 | 1 |
+| RTX 4090 (24 GB) | 1024 | defaults | 18.5 | 19.9 | 21.7 | 8 |
+| RTX 4090 (24 GB) | 2048 | defaults | 12.5 | 26.9 | 50.0 | 8 |
+| RTX 4090 (24 GB) | 2048 | `linear_attention=kernel` | 8.7 | 26.9 | 44.1 | 8 |
+
+### google/gemma-3-1b-pt
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 3.6 | - | 1.2 | 1 |
+
+### google/gemma-3-27b-pt
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 5.3 | - | 27.5 | 1 |
+
+### google/gemma-4-31B-it
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 128 | defaults | 5.9 | - | 31.9 | 1 |
+
+For a card not listed, `poros train MODEL --data <file>` checks the run on your card before anything downloads. The runs are in the [benchmark logs](https://github.com/Caistro-Labs/poros-benchmarks).
+<!-- table:measured-end -->
 
 ## Next
 

@@ -63,10 +63,15 @@ a file of held-out rows you give it (`--eval FILE`, `eval_dataset`), at the same
 
 ## Training paths
 
-On an NVIDIA GPU the path decides how a step moves blocks through its micro-batches: `efficient`
-(the default), `fast`, or `sequential`, and on the SSD expert store `fast+cache`. Every path trains
-the same update ([Reproducibility](#reproducibility)) at a different GPU memory (VRAM), host RAM
-and time; [the training paths](streaming.md#the-training-paths) compares them.
+Poros trades GPU memory for speed across three execution modes: `fast`, `efficient` (the default),
+and `sequential`. On the SSD expert store, `fast+cache` is also available. You can choose one with
+the `path` setting, covered in [the training paths](streaming.md#the-training-paths). Normally, all
+paths train the same adapter, as explained in [Reproducibility](#reproducibility). Two exceptions
+apply. Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) always runs on `sequential`, and asking
+for `fast` or `efficient` stops with `E_CONFIG` before download. When you opt into the linear
+attention GPU kernel with `POROS_LINEAR_ATTENTION=kernel`, `sequential` can end on a different
+adapter from `efficient` or `fast`. Resuming across that boundary stops with `E_CONFIG`, as
+detailed in [Linear attention](#linear-attention).
 
 Set a path with `path=fast` on the command line, `path: fast` in a config, or `path="fast"` in
 `Run.create`. `fast+cache` is a command-line name; elsewhere write `path: fast` with
@@ -100,8 +105,12 @@ software before anything downloads. A card older than Ampere is refused (`E_GPU_
 `poros train`, `Run.create` and `PorosTrainer.from_pretrained` run the same check, in the same
 words. Where the check refuses a run on the GPU, `poros train <model>` asks before it starts (a
 question, exit 2; `--force` starts it), and `poros train <config>`, `Run.create` and
-`PorosTrainer.from_pretrained` refuse it (exit 3). They first move the embedding table and LM head to host RAM, then try
-another path, if you left those unset, and record why (`offload_reason`, `path_reason`). Where an
+`PorosTrainer.from_pretrained` refuse it (exit 3). They move the embedding table and LM head to host RAM, then try another path, if you left those
+unset, and record why (`offload_reason`, `path_reason`). On a dense model on an NVIDIA GPU, the
+check can also move the sequential path's saved block inputs to host RAM
+(`offload_suffix_inputs_to_cpu`, recorded as `inputs_reason`) and, as its last step, lower a
+`block_size` you left unset from 4 to 2, then 1 (recorded as `block_size_reason`; a smaller block
+is slower). No move overrides a setting you specified; a `block_size` you set is never changed. Where an
 estimate still puts the run past the card, the run warns and trains. It is refused
 (`E_OOM_PREDICTED`) when the check finds every path past the card. The refusal names the settings
 the check found it does not refuse (fewer `resident_blocks`, a shorter length, `block_size: 1`,
@@ -110,8 +119,8 @@ lists the certified runs. It names the memory free on this machine, never a plan
 `--force` (or `check_fit=False`) trains anyway.
 
 What holds less GPU memory: a lower `block_size` (4, 2, 1), shorter rows (`--seq-len`,
-`max_seq_length`, `length=`), a lower rank, a freer GPU, or another path. A run out of VRAM once
-started stops with `E_OOM`, naming a halved `block_size` and length.
+`max_seq_length`, `length=`), a lower rank, a freer GPU, or another path. A run out of VRAM once started stops with `E_OOM`, naming a halved `block_size` and length. At
+`block_size` 1, it names a shorter length instead, as there is no smaller block.
 
 ### Host RAM
 
@@ -132,6 +141,44 @@ LM head (two bf16 halves). `fused_compute: false` (dense) or
 operations. A run takes it itself where the kernels can't run (no Triton, a rank too large for the
 card's shared memory, non-SiLU experts), saying why in `compute_reason`. Every path runs the same
 compute.
+
+### Linear attention
+
+Dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs can use an opt-in GPU kernel for
+linear-attention layers (other models, Macs, and CPUs ignore it). Turn it on with
+`linear_attention=kernel` on the command line, `linear_attention: kernel` in a config, or
+`poros.Run.create(..., linear_attention="kernel")`. `POROS_LINEAR_ATTENTION=kernel` does the
+same, and both are off by default so leaving them unset changes nothing.
+
+#### What to expect
+
+Measured on `Qwen/Qwen3.8-27B` on an RTX 4090 at default settings (one row per pass):
+
+| Row length | Compared to the standard implementation |
+| --- | --- |
+| 2,048 tokens | About 12% faster, about 30% less GPU memory |
+| 1,024 tokens | About 14% slower |
+| 512 tokens | No gain |
+
+Across two measured runs (40 updates at 1,024 tokens and 20 at 2,048), held-out loss ended within
+0.15% of the standard implementation's. Results are not identical, as noted in
+[Reproducibility](#reproducibility). Before a new run, Poros suggests the kernel at 2,048 tokens
+or longer when unset, and notes it when set at 1,024 or shorter. Benchmark logs are in
+`Caistro-Labs/poros-benchmarks` under
+`docs/validation/int/4090/qwen38_27b/linear_attention_24317f901/` (not in the main repository).
+
+#### Resuming a kernel run
+
+- A resume keeps the path it trained on (a `fast` run without room resumes on `efficient`, with
+  the same results).
+- If the recorded path has no room, Poros stops before loading and says what to do.
+- Poros refuses a path set on the other kind (`sequential` against `efficient` or `fast`). Pass
+  `path=<recorded>`, `--path <recorded>`, or `path:` in a config, or start a new run with
+  `--from` and the kernel unset.
+- Evaluations are never refused.
+
+If `linear_attention` and `POROS_LINEAR_ATTENTION` are set to different modes, a new run stops,
+while a continued run keeps its checkpoint's mode and warns.
 
 ## Checkpoints and resume
 
@@ -218,8 +265,8 @@ and the trained adapter comes out the same, bit for bit: every step's loss,
 the gradients, the adapter weights and the optimizer state are equal under `torch.equal`. For a model the GPU can hold whole, it is also the same as training with the whole model
 there. Stop a run and resume it, and it ends exactly where it would have.
 
-This is at NF4, on a supported model family, with `deterministic: true` (the default), the same
-settings, one GPU and one software stack. The whole-GPU comparison is for dense models. `deterministic: false` lets
+This is at NF4, on a supported model family, with `deterministic: true` (the default),
+`POROS_LINEAR_ATTENTION` unset or `reference`, the same settings, one GPU and one software stack. The whole-GPU comparison is for dense models. `deterministic: false` lets
 torch pick faster kernels that don't repeat bit for bit.
 
 `poros prove` checks this on your machine. It trains a dense model marked `validated` in

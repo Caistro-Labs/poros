@@ -107,7 +107,8 @@ class _Forward(_TrainerState):
         """Forward pass through all blocks using blockwise adapter path."""
         if self.block_manager is None:  # poros.moe: the model streams itself
             assert self.model is not None
-            if self.head.moe_fused:  # the fused MoE head: no [tokens, vocab] logits
+            if self.head.moe_fused or self.head.softcap_loss is not None:
+                # the fused MoE head, or the chunked soft-capped loss: no [tokens, vocab] logits
                 hidden = self.model.get_decoder()(
                     input_ids=batch["input_ids"], attention_mask=batch.get("attention_mask"),
                 ).last_hidden_state
@@ -143,6 +144,12 @@ class _Forward(_TrainerState):
             self._build_inputs(batch)
         )
         self._retained_forward_blocks = []
+        if self._visit_runner is not None:  # a looped decoder: each visit loads its own layer
+            hidden_states = self._visit_runner.model.final_hidden(
+                hidden_states, attention_mask, position_ids)
+            if hidden_only:
+                return hidden_states, labels
+            return self._logits_from_hidden(hidden_states), labels
         hidden_states = hidden_states.detach().requires_grad_(True)
 
         num_blocks = self.block_manager.num_blocks
@@ -946,18 +953,22 @@ class _Forward(_TrainerState):
         hidden_states, attention_mask, position_ids, labels = (
             self._build_inputs(batch)
         )
-        for block_id in range(self.block_manager.num_blocks):
-            self.block_manager.load_block_for_inference(
-                block_id, self.device
-            )
-            hidden_states = self._forward_block_layers(
-                block_id,
-                hidden_states,
-                attention_mask,
-                position_ids,
-                checkpoint=False,
-            )
-            self.block_manager.release_block(block_id)
+        if self._visit_runner is not None:  # a looped decoder: its visits, as in training
+            hidden_states = self._visit_runner.model.final_hidden(
+                hidden_states, attention_mask, position_ids)
+        else:
+            for block_id in range(self.block_manager.num_blocks):
+                self.block_manager.load_block_for_inference(
+                    block_id, self.device
+                )
+                hidden_states = self._forward_block_layers(
+                    block_id,
+                    hidden_states,
+                    attention_mask,
+                    position_ids,
+                    checkpoint=False,
+                )
+                self.block_manager.release_block(block_id)
 
         if hidden_only:
             return hidden_states, labels

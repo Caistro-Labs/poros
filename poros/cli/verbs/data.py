@@ -213,10 +213,10 @@ def _clean_name(path: Path) -> Path:
     return path.with_name(f"{path.stem}.clean{'.json' if path.suffix == '.json' else '.jsonl'}")
 
 
-def _at(path: Path) -> Optional[str]:
+def _at(path: Path, here: Optional[Path] = None) -> Optional[str]:
     """A path as a command says it: its name here, else whole; None when it is not fit to
     repeat."""
-    at = path.name if path.parent == Path.cwd() else str(path)
+    at = path.name if path.parent == (here or Path.cwd()) else str(path)
     return at if _PLAIN_PATH.fullmatch(at) else None
 
 
@@ -413,8 +413,15 @@ def run(action: DataAction, ctx: Context) -> DataOutput:
         out.converted_rows, out.dropped = _listed(converted), _listed(dropped)
         out.wrote = str(target)
         path = target
-    # a name fit to repeat, quoted to copy; any other is anyone's words, and is not repeated
-    named = shlex.quote(path.name) if train_data.PLAIN_NAME.fullmatch(path.name) else "<this file>"
+    # a name fit to repeat, quoted to copy; any other is anyone's words, and is not repeated.
+    # A file in another folder is named as `next` names it: its path, or none
+    here = ctx.cwd if ctx is not None else Path.cwd()
+    if path.parent == here:
+        named = (shlex.quote(path.name) if train_data.PLAIN_NAME.fullmatch(path.name)
+                 else "<this file>")
+    else:
+        at = _at(path, here)
+        named = shlex.quote(at) if at else "<this file>"
     clean = shape in _KNOWN and not checked.stops
     fixes = shape in _KNOWN and path.suffix in _FIXES  # --fix can clean it
     if out.trains and (action.fix or out.converted or clean):  # a row that stops a run: refused

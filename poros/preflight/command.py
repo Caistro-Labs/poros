@@ -30,6 +30,7 @@ function returns a ``poros.core.refusal.Refusal`` (None where the run may go on)
 from __future__ import annotations
 
 import shlex
+import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -319,11 +320,13 @@ def arch_refusal(model: str, model_type: Optional[str], arch_check: str) -> Opti
 
 def looped_on_a_mac(model: str, model_type: Optional[str]) -> Optional[Refusal]:
     """On a Mac: a decoder that runs its layers as visits (a looped one, as its config class
-    declares) is refused before anything downloads, whatever its status or --unvalidated."""
-    from poros.moe.carried import declares_visits
+    declares) whose visits the Mac's path does not run (``poros.metal.refuses_looped``) is
+    refused before anything downloads, whatever its status or --unvalidated. One it runs is any
+    other family here."""
+    from poros.metal import refuses_looped
     from poros.preflight.arch import mac_looped
 
-    if model_type is None or not declares_visits(model_type):
+    if model_type is None or not refuses_looped(model_type):
         return None
     return Refusal("E_ARCH_UNSUPPORTED", "Not on a Mac", f"{model}: {mac_looped(model_type)}",
                    context=[f"model_type {model_type}: no flag trains it on a Mac"])
@@ -339,16 +342,19 @@ def not_trainable(model: str, why: str, model_type: Optional[str] = None) -> Ref
     """A family no flag trains (``poros.preflight.arch.no_flag_trains``): said in plain words."""
     return Refusal("E_ARCH_UNSUPPORTED", "Not trainable", f"{model}: {why}",
                    context=[f"model_type {model_type}: no flag trains it" if model_type
-                            else "no flag trains it"],
+                            else "no flag overrides this check"],
                    fix=shlex.join(["poros", "arch", model]), note="what it is, from its config")
 
 
 def unvalidated_refusal(model: str, model_type: Optional[str], trust_remote_code: bool,
-                        reading: Callable[[str], Any]) -> Optional[Refusal]:
+                        reading: Callable[[str], Any],
+                        revision: Optional[str] = None) -> Optional[Refusal]:
     """``--unvalidated``: what no flag gets past, before the model's own type runs as
     ``user_asserted`` for this run. ``reading(model)``: the family as ``poros arch`` reads it
-    (its ``refused`` and ``model_type``), asked only where this command has not read it yet."""
-    from poros.core.arch_registry import arch_status, validated_arch_types
+    (its ``refused`` and ``model_type``), asked only where this command has not read it yet.
+    ``revision``: the one the run trains (its config's ``model_revision``), which a carried
+    family's reasons are read at."""
+    from poros.core.arch_registry import arch_status, carried_moe_types, validated_arch_types
 
     if trust_remote_code:
         return Refusal("E_USAGE", "Not with --trust-remote-code",
@@ -359,6 +365,13 @@ def unvalidated_refusal(model: str, model_type: Optional[str], trust_remote_code
                        "nothing to assert")
     if model_type in validated_arch_types() | validated_arch_types("moe"):
         return None  # validated: nothing to assert, and nothing is downgraded
+    if model_type in carried_moe_types() and sys.platform != "darwin":
+        # a carried MoE family: its own route, after poros.moe.card_check. The flag lifts its
+        # not being validated alone; every other reason, read with its own rules, still refuses
+        from poros.preflight.arch import carried_refusal
+
+        why = carried_refusal(model, model_type, revision)
+        return not_trainable(model, why) if why else None
     if arch_status(model_type) != "user_asserted":  # not read yet in this command
         seen = reading(model)
         if seen.refused or seen.model_type != model_type:

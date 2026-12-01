@@ -268,7 +268,7 @@ class TestMoeValidatedForItsOwnPath:
     the dense gate must keep refusing them, and say where to go instead."""
 
     MOE = {"qwen3_moe", "olmoe", "qwen2_moe", "deepseek_v2", "qwen3_5_moe", "qwen3_5_moe_text",
-           "gemma4_moe"}
+           "gemma4_moe", "inkling2_loop", "inkling2_loop_text"}
 
     def test_validated_for_moe_not_dense(self, monkeypatch):
         from poros.core import arch_registry as reg
@@ -278,6 +278,12 @@ class TestMoeValidatedForItsOwnPath:
         assert not self.MOE & reg.runnable_arch_types()
         monkeypatch.setenv("POROS_USER_ASSERTED_ARCHS", ",".join(sorted(self.MOE)))
         assert all(reg.arch_status(t) == "validated" for t in self.MOE)
+
+    def test_a_mac_reads_the_same_moe_families(self, monkeypatch):
+        from poros.core import arch_registry as reg
+
+        monkeypatch.setattr(reg.sys, "platform", "darwin")
+        assert reg.validated_arch_types("moe") == self.MOE
 
     def test_dense_gate_points_to_the_moe_route(self):
         from poros.core import arch_registry as reg

@@ -38,6 +38,11 @@ if $publish; then
   # CI checks the tag against main's allowed_signers; a placeholder there fails it after the push.
   python scripts/release.py check-signers .github/allowed_signers
   python scripts/release.py check-unpublished "$PYPI_NAME" "$version"
+  # A value a run on the release commit has still to give (PENDING in the catalog, the plan's
+  # tables or tests/data/pending_values.json), or a record the catalog requires that the tree
+  # lacks, never ships: refused before anything is built or signed. It reads the tree alone; the
+  # evidence behind the values is checked by tests/test_catalog.py and the certification session.
+  python scripts/release.py check-pending
 fi
 
 rm -rf dist

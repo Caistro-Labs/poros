@@ -94,12 +94,14 @@ def _a_run(run_id="1105-0900-aaaa", steps=(10, 20), final=True, state="succeeded
 
 
 def test_json_without_a_terminal_and_the_flag_wins(home):
-    assert _agent("version") == {"schema": "poros.version.v1", "version": "1.0.0"}
-    assert _poros("agents", "version", "-f", "table").stdout == "poros 1.0.0\n"
-    assert _poros("agents", "-f", "table", "version").stdout == "poros 1.0.0\n"
-    assert json.loads(_poros("agents", "version", "--format=json").stdout)["version"] == "1.0.0"
+    from poros import __version__ as version  # the package's own version
+
+    assert _agent("version") == {"schema": "poros.version.v1", "version": version}
+    assert _poros("agents", "version", "-f", "table").stdout == f"poros {version}\n"
+    assert _poros("agents", "-f", "table", "version").stdout == f"poros {version}\n"
+    assert json.loads(_poros("agents", "version", "--format=json").stdout)["version"] == version
     table = _poros("agents", "version", "-f", "table", env={"POROS_OUTPUT": "json"})
-    assert table.stdout == "poros 1.0.0\n"
+    assert table.stdout == f"poros {version}\n"
 
 
 def test_format_is_exports_flag_too():

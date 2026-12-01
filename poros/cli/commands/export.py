@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import typer
 
@@ -212,7 +212,7 @@ def evaluate(
         with t.activity(f"Loading {short}") as act:
             # an eval holds less than the training its config planned: no training-fit check
             trainer = PorosTrainer.from_pretrained(cfg.model_name_or_path, config=cfg,
-                                                   check_fit=False)
+                                                   check_fit=False, for_training=False)
             # Load the TRAINED adapter before measuring anything. Without this
             # the command evaluated the freshly-initialized LoRA weights that
             # from_pretrained attaches -- every metric it printed described an
@@ -232,12 +232,19 @@ def evaluate(
                                               "held out")}
         t.print(views.eval_done(results, _time.monotonic() - t0, w))
         if contract.json_mode():
-            from poros.cli.schemas import EvalOutput
-
-            contract.emit(EvalOutput(adapter=str(adapter_dir), dataset=scored,
-                                     metrics=results))
+            contract.emit(_classic_eval_output(trainer, adapter_dir, scored, results))
     except Exception as exc:
         _friendly_error(exc)
+
+
+def _classic_eval_output(trainer: Any, adapter_dir: Path, scored: Any, results: dict) -> Any:
+    """The classic loop's eval in JSON: what it scored, and where an explicit
+    POROS_INKLING_ATTENTION scored it in another attention than the checkpoint trained in,
+    that note (``RunCompute.attention_eval_note``)."""
+    from poros.cli.schemas import EvalOutput
+
+    note = getattr(getattr(trainer, "compute", None), "attention_eval_note", None)
+    return EvalOutput(adapter=str(adapter_dir), dataset=scored, metrics=results, attention=note)
 
 
 def _recipe_run(adapter_dir: Path, output_dir: Path) -> Optional[Path]:

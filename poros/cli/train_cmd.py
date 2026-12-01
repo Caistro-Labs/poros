@@ -20,6 +20,7 @@ recipe run's data and loop are ``poros.cli.train_recipe``.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import math
@@ -31,7 +32,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 import typer
 
@@ -89,7 +90,10 @@ def _gpu() -> tuple[str, float]:
 
 def _arch_label(trainer: Any) -> str:
     bm = getattr(trainer, "block_manager", None)
-    if bm is not None and getattr(trainer, "_adapter_backend", None) != "experts":
+    # a Mac MoE run: its experts' backend, or a looped decoder's (which saves natively)
+    moe = (getattr(trainer, "_adapter_backend", None) == "experts"
+           or getattr(getattr(trainer, "model", None), "poros_visits", False))
+    if bm is not None and not moe:
         blocks = "" if sys.platform == "darwin" else f" · {bm.num_blocks} blocks"
         return f"dense · {bm.num_layers} layers{blocks}"
     cfg = getattr(getattr(trainer, "model", None), "config", None)
@@ -170,6 +174,12 @@ class _Ready:
     card: float  # the card's memory, GiB (a Mac: its share)
     path_word: str  # " · fast path" beside the settings, "" for sequential
     lock: Any = None  # a Mac's machine lock: held while the run is
+    # the gate's decision again at the run's own load, where it planned a cap for want of
+    # evidence (poros.cli.commands.train._redecide); None: nothing to decide again
+    redecide: Any = None
+    # a looped decoder's attention decided before the plan gate, for the one trainer it builds
+    attention: Optional[dict] = None
+    replaces: bool = False  # the run replaces its folder (its history is not resumed)
 
 
 def run(
@@ -297,6 +307,58 @@ def _fill_as_this_mac(cfg: Any) -> None:
     table.fill(cfg, metal.device_class())
 
 
+def _plan_on_cuda(cfg: Any, mt: Optional[str], *, resume_from: Optional[str], replaces: bool,
+                  plan_gate: Optional[Callable[..., None]],
+                  friendly_error: Callable[[Exception], None]
+                  ) -> Tuple[bool, Optional[dict], Any]:
+    """A CUDA run's plan gate, then the allocator it runs with (a8d784071's two calls); for a
+    looped decoder first its attention, decided from this start's inputs and given to the plan
+    gate (and returned, for the one trainer this run builds), so the plan judges the attention
+    the run takes. Where that decision checks the card, the process settings the trainer applies
+    before its first CUDA call (the determinism asked for, then the allocator) come first; where
+    the mode is known without a check, nothing more runs before the plan gate. Nothing is set on
+    ``cfg``. Returns (ok, the decision, the plan gate's re-decision at the load); (False, None,
+    None) where an error was reported."""
+    import torch
+
+    from poros.core.errors import PorosError
+    from poros.moe.inkling2.formats import FAMILIES
+    from poros.train.trainer import apply_expandable_segments
+
+    decided = None
+    if mt in FAMILIES:  # a looped decoder: its attention, decided before the plan gate
+        from poros.train.trainer import (
+            decide_looped_attention_before_the_plan,
+            enforce_determinism,
+        )
+
+        def before_probe() -> None:  # what the trainer does to the process before its first
+            # CUDA call, in its order (both again later, where they change nothing)
+            if cfg.deterministic:
+                enforce_determinism(
+                    fill_uninitialized=bool(getattr(cfg, "fill_uninitialized_memory", False)))
+            apply_expandable_segments(cfg, torch.device("cuda:0"))  # the trainer's device
+
+        try:
+            # Where an on-card check runs, the Inkling attention's fused default is taken
+            # only for a start known before the setup: here (a new run, --resume-from's, or
+            # one replacing its folder) and Run.open, never Run.create or a bare trainer.
+            decided = decide_looped_attention_before_the_plan(
+                cfg, mt, opened=resume_from, replacing=replaces, before_probe=before_probe)
+        except (PorosError, ValueError) as exc:  # ValueError: the switch's value refused
+            friendly_error(exc)
+            return False, None, None
+    redecide = None
+    if plan_gate is not None:
+        if decided is not None:
+            redecide = plan_gate(cfg, mt, attention=decided["mode"])
+        else:
+            redecide = plan_gate(cfg, mt)
+    # the allocator this process runs with, set up before config.resolved.json records it
+    apply_expandable_segments(cfg, torch.device("cuda:0"))  # the trainer's device
+    return True, decided, redecide
+
+
 def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code: bool,
                      friendly_error: Callable[[Exception], None],
                      plan_gate: Optional[Callable[[Any, Optional[str]], None]],
@@ -304,7 +366,18 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
                      unvalidated: bool, replaces: bool = False) -> Optional["_Ready"]:
     """The checks before the load (``poros.preflight.command``'s order), and what they decided;
     None where the flow ends here (a --detach submit, or an error already reported)."""
+    redecide = None  # the gate's: its decision again at the load
     model = cfg.model_name_or_path
+    from poros.core.compute import linear_attention_forced
+    from poros.core.errors import PorosConfigError
+
+    try:  # linear_attention and POROS_LINEAR_ATTENTION (both unset: nothing): a bad value, or the
+        # two set to different modes on a new run, refused before any check or fetch (a resume
+        # runs its checkpoint's recorded mode whatever either says)
+        linear_attention_forced(cfg, fresh=resume_from is None)
+    except PorosConfigError as exc:
+        friendly_error(exc)
+        return None
     # ---- torch-free preflight, in poros.preflight.command's order (1-5) ----
     _refuse_if(command.output_refusal(cfg.output_dir))
     _refuse_if(output_over_start(cfg.output_dir, cfg.init_adapter, resume_from=resume_from))
@@ -313,6 +386,26 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     # a resume: what the config leaves unset is what its run recorded, before presets or a Mac's
     # table fill anything (the config's own settings are compared against the checkpoint below)
     adopt_recorded(resume_from, cfg)
+    if resume_from:  # a Mac's long-row paths: the check sizes and the run takes the checkpoint's
+        from poros.metal.longrow import adopt_checkpoint_here
+
+        adopt_checkpoint_here(cfg, resume_from)  # on a Mac only: a CUDA resume reads nothing
+        from poros.cli.ui import simulate
+
+        if sys.platform != "darwin" or simulate.enabled():
+            # a kernel run's resume: its recorded path where path is unset, or a path set on
+            # the other kind refused, before the pre-run check judges it on this card
+            from poros.preflight.resume import adopt_kernel_path
+
+            try:
+                kept = adopt_kernel_path(resume_from, cfg)
+            except PorosConfigError as exc:
+                friendly_error(exc)
+                return None
+            if kept is not None:
+                from poros.cli import views
+
+                out(views.note(f"path: {kept}", cfg.path_reason))
     try:
         _refuse_if(command.dataset_refusal(cfg))
     except Exception as exc:  # a dataset spec that cannot be read
@@ -324,8 +417,10 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
         choice = recipes.choose(cfg)
     except ValueError as exc:
         contract.refused(command.recipe_refusal(exc))
+    cfg.tell_loop(choice.name)  # the check plans the loop and head this run takes
     _refuse_if(command.start_refusal(resume_from, cfg))  # init_adapter: before the presets
     by_recipe = recipes.apply(cfg, choice)  # the recipe's settings, wherever the config says none
+    cfg._data_shape = choice.shape  # resolved once: a pair file passes two rows (pass_rows)
     _fill_as_this_mac(cfg)  # before the resume check reads them
     _write_resolved(cfg, choice)
     from poros.preflight.resume import adopt_revision
@@ -364,10 +459,33 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
             gone = unread(model, cfg.model_revision)
         _act.done([])
     _refuse_if(gone)  # no such model, a gated one, or no way to ask: before its family is read
-    if sys.platform == "darwin" and not simulate.enabled():  # what no flag trains on a Mac
-        _refuse_if(command.looped_on_a_mac(model, mt))
+    mt = _family_gate(model, mt, cfg.model_revision, unvalidated,
+                      mac=sys.platform == "darwin" and not simulate.enabled())
     if unvalidated:
-        _assert_family(model, mt, trust_remote_code)
+        _assert_family(model, mt, trust_remote_code, cfg.model_revision)
+    elif mt is not None and sys.platform != "darwin":
+        from poros.core.arch_registry import asserted_moe_types
+
+        if mt in asserted_moe_types():  # the env's assertion: every reason but the one it lifts
+            why = preflight_arch.carried_refusal(model, mt, cfg.model_revision)
+            _refuse_if(command.not_trainable(model, why) if why else None)
+    # Every check above reads what it read before Inkling 2 Mini was validated. The one check this
+    # adds: a validated family Poros carries its own code for keeps its own checks (config, tensor
+    # names, one expert format), with --unvalidated or without, before any --detach submit; keyed
+    # on the family the run trains, at its pin where it has one (_carried_family).
+    if sys.platform != "darwin":
+        from poros.core.arch_registry import validated_arch_types
+        from poros.moe.carried import CARRIED
+
+        kind = _carried_family(model, mt, cfg.model_revision)
+        named = _pinned_name(model, cfg.model_revision) if kind == "unknown" else None
+        if named in CARRIED and named in validated_arch_types("moe"):
+            # the pin names such a family, and its numbers pass the bound: refused here, before
+            # any submit, in the bounded resolver's own words
+            _refuse_if(command.not_trainable(model, PINNED_TOO_LARGE))
+        if kind in CARRIED and kind in validated_arch_types("moe"):
+            why = preflight_arch.carried_refusal(model, kind, cfg.model_revision)
+            _refuse_if(command.not_trainable(model, why) if why else None)
     from poros.core.arch_registry import arch_status
 
     support = "user_asserted" if mt is not None and arch_status(mt) == "user_asserted" else None
@@ -385,10 +503,11 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     if sim and submit is not None:
         refuse("E_USAGE", "Not simulated", "a simulated run is foreground only; drop --detach")
     mac = sys.platform == "darwin" and not sim
+    attention = None  # a looped decoder's attention, decided on CUDA before the plan gate
     if "block_size" in by_recipe and not mac:
-        from poros.core.arch_registry import validated_arch_types
+        from poros.core.arch_registry import moe_route_types
 
-        if mt in validated_arch_types("moe"):  # a dense setting: poros.moe refuses one you say
+        if mt in moe_route_types():  # a dense setting: poros.moe refuses one you say
             cfg.block_size = None
             _write_resolved(cfg, choice)
     if sim:
@@ -411,7 +530,7 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     else:
         if (no_device := command.device_refusal()) is not None:
             contract.refused(no_device)
-        import torch
+        import torch  # noqa: F401 -- loaded here, before the card's check, as before
 
         from poros.core import card
         from poros.core.errors import PorosError
@@ -424,12 +543,13 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
         if submit is not None:  # --detach: the job runs the fit check when its turn comes
             submit()
             return None
-        if plan_gate is not None:
-            plan_gate(cfg, mt)
-        from poros.train.trainer import apply_expandable_segments
-
-        # the allocator this process runs with, set up before config.resolved.json records it
-        apply_expandable_segments(cfg, torch.device("cuda:0"))  # the trainer's device
+        if trust_remote_code:  # the run's own grant, set before the check reads the config
+            cfg.trust_remote_code = True
+        ok, attention, redecide = _plan_on_cuda(
+            cfg, mt, resume_from=resume_from, replaces=replaces, plan_gate=plan_gate,
+            friendly_error=friendly_error)
+        if not ok:
+            return None
         gpu, card = _gpu()
     if not mac:  # a CUDA run's own defaults (the simulator stands in for one): block-major.
         # After the plan gate, which plans the config as written and says when CUDA trains this.
@@ -453,15 +573,16 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     path_word = "" if ran == "sequential" else f" · {named} path"
     if trust_remote_code:
         cfg.trust_remote_code = True
-    return _Ready(choice, mt, support, sim, mac, gpu, card, path_word, lock)
+    return _Ready(choice, mt, support, sim, mac, gpu, card, path_word, lock, redecide,
+                  attention=attention, replaces=replaces)
 
 
 def _block_word(cfg: Any, mt: Optional[str]) -> str:
     """The start box's block: a dense run's ("block 4 · "); none for a model that routes to
     poros.moe on CUDA, which streams per expert and has no block."""
-    from poros.core.arch_registry import validated_arch_types
+    from poros.core.arch_registry import moe_route_types
 
-    return "" if mt in validated_arch_types("moe") else f"block {cfg.block_size or 4} · "
+    return "" if mt in moe_route_types() else f"block {cfg.block_size or 4} · "
 
 
 def _show_settings(cfg: Any, ready: "_Ready", *, config_path: str, checked: Optional[tuple],
@@ -638,24 +759,39 @@ def _load(cfg: Any, ready: "_Ready", *, shown_run: str, resume_from: Optional[st
         if c.in_session:  # inside the try: a fault or ctrl-c here reads as one in the load
             view = _card_from_the_load(cfg, ready, st, doing, resume_from)
             view.start()  # once held here, so an exit from now on takes it off
+        given: dict = {}
         if sim:
             PorosTrainer = simulate.SimTrainer
         else:
-            from poros.train.trainer import PorosTrainer
+            from poros.moe.inkling2.formats import FAMILIES
+            from poros.train.trainer import AttentionStart, PorosTrainer
+
+            if ready.mt in FAMILIES or ready.mt is None:  # a looped decoder (or a type read
+                # only after the download): what its attention is decided from, given to this
+                # one trainer; its start is known here either way. Any other model: as before.
+                given = {"attention": AttentionStart(
+                    checkpoint=str(resume_from) if resume_from is not None else None,
+                    start_known=True, replacing=ready.replaces, decided=ready.attention)}
+
+        redecided = []
 
         def load() -> Any:
-            return PorosTrainer.from_pretrained(
-                model,
-                quantization=cfg.quantization,
-                lora_rank=cfg.lora_rank,
-                lora_alpha=cfg.lora_alpha,
-                lora_dropout=cfg.lora_dropout,
-                lora_target_modules=cfg.lora_target_modules,
-                block_size=cfg.block_size,
-                config=cfg,
-                check_host_ram=plan_gate is None,  # the plan gate already checked it
-                check_fit=plan_gate is None,  # and the GPU fit (or --force overrode it)
-            )
+            with _one_load_attempt(model):  # a snapshot fetched for it is this attempt's own
+                if ready.redecide is not None:  # the load's own evidence, before it is built
+                    redecided.append(ready.redecide(built, resume_from))
+                return PorosTrainer.from_pretrained(
+                    model,
+                    quantization=cfg.quantization,
+                    lora_rank=cfg.lora_rank,
+                    lora_alpha=cfg.lora_alpha,
+                    lora_dropout=cfg.lora_dropout,
+                    lora_target_modules=cfg.lora_target_modules,
+                    block_size=cfg.block_size,
+                    config=cfg,
+                    check_host_ram=plan_gate is None,  # the plan gate already checked it
+                    check_fit=plan_gate is None,  # and the GPU fit (or --force overrode it)
+                    **given,
+                )
 
         if view is not None:  # the card's activity line says the load and its clock
             began = time.monotonic()
@@ -674,6 +810,9 @@ def _load(cfg: Any, ready: "_Ready", *, shown_run: str, resume_from: Optional[st
         _card_off(view)
         out([c.event("Stopped", "while loading", mark="○")])
         raise typer.Exit(code=130)
+    except typer.Exit:  # a refusal the load's own check gave (_coverage_at_the_load), as the gate
+        _card_off(view)
+        raise
     except Exception as exc:
         _card_off(view)
         friendly_error(exc)
@@ -681,7 +820,29 @@ def _load(cfg: Any, ready: "_Ready", *, shown_run: str, resume_from: Optional[st
     except BaseException:  # an exit from inside the load
         _card_off(view)
         raise
+    if any(redecided):  # placed again for rows that reach the length: its reasons say so too
+        from poros.cli import views
+        from poros.cli.commands.train import REDECIDED
+
+        out(views.note("placement", REDECIDED))
     return run_id, st, built, trainer, view
+
+
+@contextlib.contextmanager
+def _one_load_attempt(model: str):
+    """One load attempt of ``model`` (poros.train.streamed_load.load_attempt): the snapshot
+    fetched for it is its own, ends with it however it ends (a refusal, an error before the
+    weights), and no other attempt can find or drop it. A process with no torch to load with
+    loads nothing, so it holds none."""
+    import importlib.util
+
+    if importlib.util.find_spec("torch") is None:
+        yield None
+        return
+    from poros.train.streamed_load import load_attempt
+
+    with load_attempt(str(model)) as attempt:
+        yield attempt
 
 
 def _card_off(view: Any) -> None:
@@ -856,7 +1017,83 @@ def _train_and_save(cfg: Any, ready: "_Ready", trainer: Any, st: TrainState, bui
         friendly_error(disk_error(exc, cfg))
 
 
-def _assert_family(model: str, mt: Optional[str], trust_remote_code: bool) -> None:
+#: --unvalidated at a pinned revision whose config.json names no family Poros can read (a
+#: model_type, or a variant field, that is not a plain name or number).
+PINNED_UNNAMED = ("config.json at revision {revision} does not name a readable model family, so "
+                  "--unvalidated cannot proceed")
+
+
+def _family_gate(model: str, mt: Optional[str], revision: Optional[str], unvalidated: bool, *,
+                 mac: bool) -> Optional[str]:
+    """The family a run trains and the gate no flag gets past on a Mac (a looped decoder), in
+    that order: with --unvalidated the family is read once at the run's revision
+    (``_family_trained``) before the gate; without it, ``mt`` as read."""
+    if unvalidated:
+        mt = _family_trained(model, mt, revision)
+    if mac:  # what no flag trains on a Mac
+        _refuse_if(command.looped_on_a_mac(model, mt))
+    return mt
+
+
+# what preflight.arch.resolve_model_type says of a config past the bound
+PINNED_TOO_LARGE = "its config asks for more memory than a model can hold."
+
+
+def _pinned_name(model: str, revision: Optional[str]) -> Optional[str]:
+    """The family a pinned config.json names (a plain name), whatever its numbers; None where it
+    cannot be read or names none. For the added check alone (_carried_family read "unknown")."""
+    from poros.core.arch_registry import registry_type
+    from poros.plan.configs import read_model_config
+    from poros.preflight.arch import plain_type
+
+    raw = read_model_config(model, revision) if revision else None
+    kind = registry_type(raw) if isinstance(raw, dict) else None
+    return plain_type(kind) if kind is not None else None
+
+
+def _carried_family(model: str, mt: Optional[str], revision: Optional[str]) -> Optional[str]:
+    """The family the validated-carried check is keyed on: ``mt`` (the default branch's, as read)
+    where the config pins no revision; with a pin, the family the pin's config.json names, read
+    by the same bounded rule ``preflight.arch.resolve_model_type`` reads the default branch with
+    ("unknown" for a config whose numbers would take real memory, a plain name otherwise; None
+    where the pin's config cannot be read). Read for this check alone: every other family check
+    reads what it read before."""
+    if not revision:
+        return mt
+    from poros.core.arch_registry import bounded, registry_type
+    from poros.plan.configs import read_model_config
+    from poros.preflight.arch import plain_type
+
+    raw = read_model_config(model, revision)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        bounded(raw)
+    except ValueError:
+        return "unknown"
+    kind = registry_type(raw)
+    return plain_type(kind) if kind is not None else None
+
+
+def _family_trained(model: str, mt: Optional[str], revision: Optional[str]) -> Optional[str]:
+    """--unvalidated: the family the run trains. ``mt`` was read at the default branch (None
+    where nothing was found there); with a pinned ``revision`` the family config.json names
+    there (what ``carried_refusal`` reads), where it names one, as a plain name
+    (``preflight.arch.plain_type``: anything else is "unknown", which no gate trains). No
+    revision: ``mt``, nothing read."""
+    if not revision:
+        return mt
+    from poros.core.arch_registry import registry_type
+    from poros.plan.configs import read_model_config
+    from poros.preflight.arch import plain_type
+
+    raw = read_model_config(model, revision)
+    kind = registry_type(raw) if raw else None
+    return mt if kind is None else plain_type(kind)
+
+
+def _assert_family(model: str, mt: Optional[str], trust_remote_code: bool,
+                   revision: Optional[str] = None) -> None:
     """--unvalidated: the model's own type runs as user_asserted for this run, as
     POROS_USER_ASSERTED_ARCHS would make it, after the refusals no flag gets past
     (``poros.preflight.command.unvalidated_refusal``)."""
@@ -864,8 +1101,16 @@ def _assert_family(model: str, mt: Optional[str], trust_remote_code: bool) -> No
     from poros.cli.verbs import arch
     from poros.core.arch_registry import assert_this_command, validated_arch_types
 
-    _refuse_if(command.unvalidated_refusal(model, mt, trust_remote_code,
-                                           lambda m: arch.reading(m, Context())))
+    if revision and mt == "unknown":  # the pinned config.json names no family Poros reads
+        _refuse_if(command.unnamed_family(model, PINNED_UNNAMED.format(revision=revision)))
+        return
+
+    def read(m: str) -> Any:  # at the run's revision where it pins one, as the family was read
+        if revision:
+            return arch.reading(m, Context(), revision=revision)
+        return arch.reading(m, Context())
+
+    _refuse_if(command.unvalidated_refusal(model, mt, trust_remote_code, read, revision))
     if mt in validated_arch_types() | validated_arch_types("moe"):
         return  # validated: nothing to assert, and nothing is downgraded
     assert_this_command(mt)
@@ -1041,8 +1286,10 @@ def _finish(view, st, cfg, metrics, wall, sim, run_id, model, gpu, card, config_
 def _staging_receipt(trainer: Any = None) -> dict:
     """How a CUDA run staged its host copies: page-locked, partly, or pageable where the host's
     page-locked budget said no (a WSL2 host whose child probe failed pins nothing: same bytes,
-    synchronous copies), with that budget and its basis (``poros.sss.pinning.staging``); and on
-    path efficient where its block inputs went after update 1 (``block_inputs``)."""
+    synchronous copies), with that budget and its basis (``poros.sss.pinning.staging``); and
+    where its block inputs went (``block_inputs``): on path efficient after update 1, on the
+    sequential loop with its saved inputs in host RAM over the run (parked in the pool, or
+    ``copied_blocking`` where the pool had no host room)."""
     import torch
 
     if not torch.cuda.is_available():
@@ -1108,6 +1355,9 @@ def _oom(exc: Any, cfg: Any, config_path: str, st: TrainState,
     reason = f"the GPU ran out of memory {where}"
     peak = f"{c.ceil1(c.gib(st.vram_peak_gb)):.1f} of {c.gib(st.card_gb):.1f} GiB"
     ctx = [f"block {bs} · seq {seq} · peak {peak}"]
+    remedy = getattr(exc, "reference_remedy", None)
+    if remedy:  # a looped run on the fused expert kernels (poros.train.compute.out_of_memory)
+        ctx.append(remedy)
     if contract.json_mode():  # the error object, never a menu
         friendly_error(exc)
     oom_code = contract.EXIT_CODES["E_OOM"]

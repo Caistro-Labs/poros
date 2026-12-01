@@ -541,7 +541,77 @@ def adopt_recorded(checkpoint: Optional[str], cfg: Any) -> dict:
         if value != getattr(cfg, name):
             took[name] = value
         setattr(cfg, name, value)  # set, so a preset or a table fills nothing over it
+    if checkpoint:
+        resumed_compute(cfg, saved)
     return took
+
+
+def adopt_kernel_path(checkpoint: Optional[str], cfg: Any) -> Optional[str]:
+    """A training resume of a run that trained on the linear-attention kernel (its
+    poros_config.json's ran_compute linear_attention is kernel) and recorded the path its steps
+    took (ran_path), before the pre-run check: with ``path`` unset, ``cfg`` takes that path, as
+    set (the check judges it on this card and refuses it rather than move it), with
+    LINEAR_ATTENTION_PATH_ADOPTED as its path_reason; returns it. A ``path`` set on the other
+    side of sequential and block-major (efficient, fast) is refused here
+    (PorosConfigError, the trainer's own words: the kernel gives other results there), before
+    the download; one on the same side stays. Any other checkpoint (no mode recorded, the
+    reference or the windowed path, no ran_path, none readable) changes nothing. The trainer's
+    own check at the load (RunCompute.keep_checkpoint_linear_attention) stays."""
+    if not checkpoint:
+        return None
+    saved = _read(checkpoint, "poros_config.json")
+    if not isinstance(saved, dict) or not isinstance(saved.get("ran_compute"), dict):
+        return None
+    if saved["ran_compute"].get("linear_attention") != "kernel":
+        return None
+    ran = saved.get("ran_path")
+    if ran not in ("sequential", "efficient", "fast"):
+        return None
+    from poros.core.compute import (
+        LINEAR_ATTENTION_PATH_ADOPTED,
+        LINEAR_ATTENTION_PATH_RESUME_REFUSED,
+        LINEAR_ATTENTION_PATH_RESUME_REMEDY,
+    )
+
+    if cfg.path is None:
+        cfg.path = ran
+        cfg.path_reason = LINEAR_ATTENTION_PATH_ADOPTED.format(path=ran)
+        cfg._kernel_path = ran
+        return ran
+    if (ran == "sequential") != (cfg.path == "sequential"):
+        from poros.core.errors import PorosConfigError
+
+        raise PorosConfigError(
+            LINEAR_ATTENTION_PATH_RESUME_REFUSED.format(ran=ran, now=cfg.path),
+            remediation=LINEAR_ATTENTION_PATH_RESUME_REMEDY.format(ran=ran))
+    return None
+
+
+def resumed_compute(cfg: Any, saved: Optional[dict]) -> None:
+    """A resume plans the head and loss its checkpoint's run took, as the resume keeps them
+    (RunCompute.keep_checkpoint_run_head, keep_checkpoint_head_loss): what ran (its
+    poros_config.json's ran_compute), never the flags it was given (chunked_softcap_loss on a
+    head with no cap ran nothing). ``saved``: that poros_config.json (None: a bare checkpoint,
+    which recorded nothing: the full logits). Where the config sets chunked_head the run
+    compares it with the record instead (a clash is refused at the load)."""
+    ran = (saved or {}).get("ran_compute") or {}
+    if getattr(cfg, "chunked_head", None) is None:  # unset or null: the checkpoint decides
+        head = ran.get("run_head")
+        cfg._resumed_head = head if head in ("chunked", "full") else ""
+    cfg._resumed_loss = bool(ran.get("softcap_loss"))
+    cfg._resumed_attention = ran.get("attention") or ""  # none recorded: the math backend
+    # and its linear-attention mode ("": none recorded, the reference), which the trainer's setup
+    # decides from and the check's linear-attention note leaves alone
+    cfg._resumed_linear_attention = {"mode": ran.get("linear_attention") or "",
+                                     "reason": ran.get("linear_attention_reason"),
+                                     "bare": saved is None}
+
+
+def recorded_head(saved: dict) -> bool:
+    """Whether a checkpoint's run took poros.Run's chunked head (its poros_config.json's
+    ran_compute run_head; none recorded: the full logits): the chunked_head its resume trains
+    with (poros.train.compute.RunCompute.keep_checkpoint_run_head keeps the same)."""
+    return ((saved.get("ran_compute") or {}).get("run_head")) == "chunked"
 
 
 def resume_clash(checkpoint: str, cfg: Any, **how: Any) -> Optional[Clash]:

@@ -5,6 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-01
+
+Poros 1.0.1 adds Inkling 2 Mini on Linux NVIDIA GPUs and Macs, speeds up Qwen3.8-27B on 24 GB
+cards, and adds an opt-in linear attention kernel plus automatic long-row memory controls. All 19
+certification runs of the 18 built-in recipes re-ran and train the same adapters as in 1.0.0.
+
+### Highlights
+
+| What | Setting | 1.0.0 | 1.0.1 |
+| --- | --- | --- | --- |
+| Qwen3.8-27B, 1,024 tokens | defaults (`efficient` on 24 GB) | 28.9 s/update | 21.7 s/update (25% less time) |
+| Qwen3.8-27B, 2,048 tokens | `linear_attention=kernel` (off by default) | 50.0 s/update, 12.5 GiB | 44.1 s/update, 8.7 GiB (12% faster, 30% less) |
+| Inkling 2 Mini, 512 tokens | no extra flag | Not supported | 12.0 s/update |
+
+RTX 4090 (24 GB), rank 16, 8 rows per update, single runs. Full figures are in the benchmark logs.
+
+### Added
+- **Inkling 2 Mini on Linux NVIDIA GPUs.** Supported and validated with no extra flag: run
+  `poros train thinkingmachines/Inkling-2-Mini --data FILE`. Defaults use about 20.5 GiB system RAM
+  on 24 GB, check free RAM, and offer `--store ssd:/path` for SSD. See [docs/moe.md](docs/moe.md).
+- **Inkling 2 Mini on Macs.** Trains without `--unvalidated`, joins `poros models` (24 models in
+  all), and exits 0 in `poros check` on 16 GB M4 and Linux NVIDIA. See [docs/moe.md](docs/moe.md).
+- **GPU kernels for Inkling 2 Mini.** On NVIDIA GPUs after a card check, Inkling uses a
+  memory-saving attention kernel (no full tokens-by-tokens matrix), fused experts, and NVFP4/MXFP8
+  GPU decoding. Force `POROS_INKLING_ATTENTION=fused|eager` or `POROS_RELEASED_DECODER=torch`.
+- **Opt-in linear attention kernel.** Dense Qwen3.5, 3.6, and 3.8 NVIDIA runs cut VRAM and step
+  time at 2,048+ tokens via `linear_attention=kernel` or `POROS_LINEAR_ATTENTION=kernel` (suggested
+  at 2,048+). See [docs/training.md#linear-attention](docs/training.md#linear-attention).
+- **Long-row memory controls.** Dense NVIDIA runs add automatic memory-efficient attention via
+  `memory_efficient_attention`, chunked `poros.Run` outputs via `chunked_head`, and opt-in Gemma
+  loss via `chunked_softcap_loss`. Macs chunk via `mac_long_rows`. See [docs/api.md](docs/api.md).
+- **Config path override.** `poros train CONFIG.yaml --path NAME` overrides a config's `path`.
+
+### Changed
+- **Automatic Inkling 2 Mini expert cache.** With no manual cache limit (`moe_expert_cache_gib`),
+  the expert cache sizes itself to free GPU memory. See [docs/moe.md](docs/moe.md).
+- **Smarter startup planning on NVIDIA GPUs.** Under tight GPU memory on dense models, Poros can
+  keep inputs in system RAM, lower the block size (`block_size`) from 4 to 2 to 1, and reserve GPU
+  headroom, recording why. Measured 24 GB Qwen3.8-27B runs end false warnings and pick `efficient`.
+- **Out-of-memory hint.** At `block_size` 1, Poros now suggests shorter rows, not smaller blocks.
+
+### Fixed
+- **Model family lookup for pinned revisions.** With `--unvalidated` and a pinned revision, Poros
+  now reads the model family from that revision and refuses pinned configs with no readable family.
+- **Gemma 4 configs.** Non-numeric variant fields now show the unknown-family message, not a crash.
+- **Agent CLI.** `poros agents data` suggests the right data path from any folder, missing data
+  stops before model prompts, and `poros agents train` lists valid flags on unknown flags. Without
+  an NVIDIA GPU, `poros machine` says `recipes` lists certified recipes and their machines.
+
+### Measured vs. estimated
+- **Inkling 2 Mini on Macs.** On a 16 GB M4 Mac its grade is `checked`, not `validated` (repeated
+  runs matched, while full validation has not run on a Mac). 128-token rows are measured, 512-token
+  rows train unmeasured, other Macs derive settings from the 16 GB M4, and Poros refuses 8 GB Macs.
+- **Inkling 2 Mini on smaller GPUs.** Poros has no runs on a real 16 GB or 12 GB card yet. It plans
+  these runs from 512- and 1,024-token RTX 4090 runs with part of the memory in use, estimates
+  other GPUs, refuses cards under about 9 GiB free before download, and warns with an estimate past
+  1,024 tokens on partly free cards.
+- **Inkling 2 Mini scope and kernels.** Training covers the text part (skipping vision and the
+  extra multi-token prediction head) and always uses `sequential`, so asking for `fast` or
+  `efficient` stops before download with `E_CONFIG`. Over 100 updates, Inkling's attention matched
+  standard attention (loss fell the same way, and the gap averaged about a tenth of standard
+  attention's own run-to-run noise). Macs and CPUs use standard code, and resumes or evals keep a
+  run's kernel choice.
+- **Linear attention kernel.** About 14% slower at 1,024 tokens and no gain at 512. Results are
+  close rather than identical to the standard implementation (held-out loss ended within 0.15% in
+  two runs), and `sequential` can diverge from `efficient` or `fast`. Resumes keep their trained
+  path (or switch `fast` to `efficient`) or stop with `E_CONFIG`.
+- **Long-row memory controls.** `chunked_softcap_loss` stays on for Inkling 2 Mini, and
+  `mac_long_rows` chunks attention and loss on Macs. With settings unset, runs past these
+  row-length limits can train slightly differently from 1.0.0, and Poros records the choice.
+
 ## [1.0.0] - 2026-11-24
 
 The first open-source release: fine-tune models bigger than your GPU.

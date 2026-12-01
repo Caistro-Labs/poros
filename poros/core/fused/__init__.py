@@ -232,11 +232,15 @@ def _causal_kernel(attn: nn.Module, q: torch.Tensor, k: torch.Tensor, v: torch.T
                    mask: Any, dropout: float, kwargs: Dict[str, Any]) -> bool:
     """Whether this attention call is transformers' SDPA attention with no mask -- causal over
     the whole sequence -- which ``poros.core.fused.attention`` computes; else the model's own."""
-    if getattr(attn.config, "_attn_implementation", None) != "sdpa" or kwargs:
+    from poros.core.fused import attention
+
+    # LONG_NAME: SDPA, its calls with a mask through the memory-efficient kernel (long rows);
+    # a call with none is this layer's as with plain SDPA
+    if getattr(attn.config, "_attn_implementation", None) not in ("sdpa", attention.LONG_NAME) \
+            or kwargs:
         return False
     if not getattr(attn, "is_causal", False) or q.shape[2] < 2:
         return False
-    from poros.core.fused import attention
 
     return attention.usable(q, k, v, mask, dropout)
 

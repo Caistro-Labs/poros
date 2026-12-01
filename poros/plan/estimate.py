@@ -3,7 +3,7 @@
 loop (``path_extra``, ``token_bytes``), and the upper bound a measured run of the same model
 puts on another setting of it (``_upper``, from config.json's sizes). Torch-free."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import dataclasses
 import math
@@ -32,6 +32,7 @@ from poros.plan.receipts import (
     _grows_to_card,
     _key_path,
     _key_value,
+    holds_no_less,
     _text,
 )
 
@@ -221,6 +222,29 @@ _ACT_HIDDEN, _ACT_MLP = 8, 4
 _HELD_PER_MICRO_BATCH, _ON_THEIR_WAY = 5, 3
 
 
+# What a looped decoder's expert-output reuse keeps per visit and token (poros.moe.modules.
+# _keyed_remat_reuse): the MoE input and output in the compute dtype (bf16, counted at the
+# boundary's fp32 to err high), and the routing's indices (int64) and weights, top-k each.
+_REUSE_HIDDEN, _REUSE_PER_SLOT = 2 * _BOUNDARY_BYTES, 8 + 4
+
+
+def visit_reuse_bytes(text: dict, shapes: Sequence[tuple[int, int]]) -> float:
+    """Bytes a looped decoder's expert-output reuse holds through the largest of ``shapes``
+    (rows, length): it keeps one entry per visit from a micro-batch's forward to its backward,
+    so the sequential loop holds one micro-batch's. 0 for a decoder that is not looped, or one
+    config.json does not size."""
+    try:
+        h, layers = int(text["hidden_size"]), int(text["num_hidden_layers"])
+        visits = _visits(text, layers)
+        top = int(text.get("num_experts_per_tok") or 1)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    if visits <= layers:
+        return 0.0
+    tokens = max((r * n for r, n in shapes), default=0)
+    return float(visits * tokens * (_REUSE_HIDDEN * h + _REUSE_PER_SLOT * top))
+
+
 # A host-RAM peak moves a few MB run to run; block-major's errs high by this much on top.
 _HOST_SLACK = 1 << 28
 
@@ -228,6 +252,16 @@ _HOST_SLACK = 1 << 28
 # Bytes per element of the dropout walk's scratch draw at a LoRA dropout above 0 on a dense
 # model (poros.core.sequential_rng): the input and its output in fp32 at most, and the mask.
 _WALK_BYTES = 9
+
+
+# What path_extra says a looped decoder's visit-major loop holds (poros.train.visit_major), and
+# that the host RAM its waiting gradients need is checked when the run decides
+# (poros.train.compute).
+VISIT_MAJOR_WAITING_AT_RUN = ("its loop layers' waiting adapter gradients in host RAM, checked "
+                              "against the RAM free when the run decides")
+VISIT_MAJOR_ONE_PLAN = "nothing: one micro-batch an update trains sequentially"
+VISIT_MAJOR_STATE = ("{gib:.2f} GiB of every micro-batch's visit outputs and their gradients in "
+                     "VRAM (2 x {g} x {outputs} x {rows} x {length} x {h} x 4 B)")
 
 
 def path_extra(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu],
@@ -269,7 +303,39 @@ def path_extra(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[P
     said = [f"{(per_update + masks) / 2**30:.2f} GiB for {g} micro-batches' state at once "
             f"({per_update // (g * one)} x {g} x {rows} x {length} x {h} x 4 B, and their "
             "attention masks)"]
-    if path == "efficient":
+    from poros.core import config as core_config
+
+    # the loop's own terms only for the looped family, and only where the loop is switched on:
+    # off (this release) its block-major path is refused before any run and planned as before
+    # the loop existed; no other family's config is read for loop fields here
+    visits = layers
+    if (entry == "moe" and core_config.VISIT_MAJOR_ENABLED
+            and core_config._looped(model_config)):
+        try:
+            visits = _visits(t, layers)
+        except (KeyError, TypeError, ValueError):
+            return None
+    looped = visits > layers
+    if looped and g < 2:
+        # one micro-batch an update: a looped decoder takes the sequential loop on any path
+        # (poros.train.compute), so the path holds nothing beyond it
+        return PathExtra(vram=0.0, host=0.0, what=VISIT_MAJOR_ONE_PLAN)
+    if looped:
+        # a looped decoder trains visit-major on either path (poros.train.visit_major): every
+        # micro-batch's visit outputs (each visit's and the embedding's) stay on the device
+        # until their backward, and their gradients there, at most one an output (a bound). Its
+        # loop layers' waiting adapter gradients (host RAM) are not counted here: the run takes
+        # visit-major only where they fit the host RAM free then, else the sequential loop
+        # (poros.train.compute). The host figure is the sequential loop's plus the slack every
+        # block-major path adds (_HOST_SLACK)
+        state = 2 * g * (visits + 1) * one
+        vram += state
+        said.append(VISIT_MAJOR_STATE.format(gib=state / 2**30, g=g, outputs=visits + 1,
+                                             rows=rows, length=length, h=h))
+        if g > 1:
+            said.append(VISIT_MAJOR_WAITING_AT_RUN)
+        host = float(_HOST_SLACK)
+    elif path == "efficient":
         host = float(held) + _HOST_SLACK
         said.append(f"{held / 2**30:.2f} GiB of block inputs in host RAM ({g} x {blocks} blocks "
                     f"x {rows} x {length} x {h} x 4 B)")
@@ -288,13 +354,25 @@ def path_extra(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[P
     if entry == "moe":  # one MoE layer's experts, dequantized once a pass for every micro-batch
         try:
             n = int(t.get("num_experts") or t.get("num_local_experts") or t["n_routed_experts"])
-            experts = n * 3 * h * int(t[MOE_FAMILIES[registry_type(t)]]) * 2
+            # the family's word for the routed width (Inkling 2 Mini's official layout names it
+            # moe_intermediate_size: _expert_width, as _sizes reads it)
+            # decoded in bf16; a looped decoder's store decodes in the run's own dtype
+            # (poros.moe.inkling2.released: its compute dtype), four bytes in an fp32 run
+            width = 4 if (looped and cfg.torch_dtype == "float32") else 2
+            experts = n * 3 * h * int(_expert_width(t)) * width
         except (KeyError, TypeError, ValueError):
             return None
         vram += experts
         said.append(f"{experts / 2**30:.2f} GiB of one MoE layer's experts, dequantized")
     if size > 1:
-        act = (size - 1) * _layer_activations(rows, length, h, heads, mid)
+        sz = _sizes(model_config)
+        # the block's layers by kind, against one's (the release's bound where the plan decides a
+        # cap's path and tables as the release did: poros.plan.make.as_released)
+        if sz is not None and entry == "dense" and not getattr(cfg, "_as_released", False):
+            act = max(0.0, _block_bytes(sz, size, rows, length, path)
+                      - _layer_max(sz, rows, length))
+        else:
+            act = (size - 1) * _layer_activations(rows, length, h, heads, mid)
         vram += act
         said.append(f"{act / 2**30:.2f} GiB for {size - 1} more layers' activations of one "
                     "micro-batch")
@@ -315,14 +393,15 @@ def _layer_activations(rows: int, length: int, h: int, heads: int, mid: int) -> 
 
 
 def token_bytes(text: dict, *, path: str, entry: str, block_size: Optional[int],
-                shapes: Sequence[tuple[int, int]]) -> Optional[float]:
+                shapes: Sequence[tuple[int, int]], visit_reuse: bool = False) -> Optional[float]:
     """Bytes of VRAM a block-major update holds that grow with its micro-batches' ``shapes``
     (rows, padded length each): path_extra's per-micro-batch terms (block-major's state and the
     attention masks, and on ``fast`` every block input) plus one layer's activations for the
     largest micro-batch (a MoE layer's at its routed width), each a bound that errs high. The
     difference between two updates' figures is what the larger adds to a measured peak
     (``poros.train.compute``: the expert cache sized before an update at the run's full shape
-    is seen). None where the config does not give the sizes."""
+    is seen). ``visit_reuse``: a looped decoder's expert-output reuse runs, and its entries count
+    (``visit_reuse_bytes``). None where the config does not give the sizes."""
     try:
         h, layers = int(text["hidden_size"]), int(text["num_hidden_layers"])
         heads = int(text["num_attention_heads"])
@@ -339,7 +418,8 @@ def token_bytes(text: dict, *, path: str, entry: str, block_size: Optional[int],
     held = -(-layers // size) * tokens if path == "fast" else 0
     masks = sum(r * n * n * 4 for r, n in shapes)
     act = max((_layer_activations(r, n, h, heads, mid) for r, n in shapes), default=0.0)
-    return float((per + held) * h * _BOUNDARY_BYTES + masks + size * act)
+    reuse = visit_reuse_bytes(text, shapes) if visit_reuse else 0.0
+    return float((per + held) * h * _BOUNDARY_BYTES + masks + size * act + reuse)
 
 
 # -- upper bounds from a receipt at other settings ----------------------------------------------
@@ -412,6 +492,12 @@ class _Sizes:
     # decoder-layer calls a forward makes: the layers, plus a looped decoder's extra passes over
     # its loop (Inkling 2 Mini: 24 layers, 48 visits); each saves its input for the backward
     visits: int = 0
+    # which layers are linear attention (a Gated DeltaNet: Qwen3.5's layer_types), in order, and
+    # the width its value heads span; () and 0 for a model with none
+    linear: tuple = ()
+    linear_width: int = 0
+    # the LM head's logits are soft-capped (final_logit_softcapping): no chunked head takes them
+    softcap: bool = False
 
 
 def _inkling2_released_bytes(layers: int) -> float:
@@ -477,12 +563,255 @@ def _sizes(model_config: Optional[dict], expert_format: Optional[str] = None
         else:
             width, mlp, mlp_lora = mid, 3 * h * mid, 3 * (h + mid)
         visits = _visits(t, layers)  # a loop_config that does not read: unknown, as the rest
+        kinds = t.get("layer_types")
+        linear = (tuple(k == "linear_attention" for k in kinds)
+                  if isinstance(kinds, list) and "linear_attention" in kinds else ())
+        lw = 0
+        if linear:
+            nv = int(t["linear_num_value_heads"])
+            lw = nv * max(int(t["linear_value_head_dim"]), int(t["linear_key_head_dim"]))
+        from poros.core.compute import json_logit_softcap
+
+        softcap = json_logit_softcap(model_config) is not None  # as the trainer reads it
     except (KeyError, TypeError, ValueError):
         return None
     return _Sizes(h=h, layers=layers, heads=heads, hd=hd, mid=width, vocab=vocab,
                   tables=(1 if tied else 2) * vocab * h * 4,
                   per_rank=layers * (attn_lora + mlp_lora), layer_bf16=(attn + mlp) * 2,
-                  experts_nf4=experts, expert_slabs=slabs, visits=visits)
+                  experts_nf4=experts, expert_slabs=slabs, visits=visits,
+                  linear=linear, linear_width=lw, softcap=softcap)
+
+
+# fp32 tensors of the value heads' width a Gated DeltaNet layer keeps per token for its
+# backward beyond a standard layer's, through transformers' torch reference (no
+# flash-linear-attention): measured on the CPU at Qwen3.8-27B's widths, 911.1 KB a token for the
+# whole layer against the standard layer's 442.4 KB bound here, (911.1 - 442.4) KB / (4 B x
+# 6,144) = 19.1, rounded up (longctx/act_cpu.py, inkling-101/LONGCONTEXT.md).
+_LINEAR_ATTN_TENSORS = 20
+
+
+# fp32 value-width tensors a Gated DeltaNet layer's backward holds beyond what it saved, calibrated
+# on the 27B runs with no score matrix: 8,192 tokens, sequential block 1, deterministic false,
+# 12.00 GiB allocated (8.8 such tensors); the memory-efficient kernel, 8,192 tokens, the same
+# placement, 12.04; and 4,096 tokens, sequential block 4, the tables in host RAM, 10.04 (11.4).
+# Rounded up.
+_LINEAR_ATTN_BACKWARD = 12
+
+
+def _layer_bytes(s: _Sizes, rows: int, length: int, linear: bool,
+                 scores: Optional[int] = None) -> float:
+    """One decoder layer's activations for its backward, one micro-batch (_layer_activations);
+    a Gated DeltaNet layer has no score matrix and keeps its value-width tensors instead.
+    ``scores``: bytes a head and query-key pair of the math attention takes at the layer's peak
+    (None: _layer_activations' two fp32 copies)."""
+    if not linear:
+        if scores is None:
+            return _layer_activations(rows, length, s.h, s.heads, s.mid)
+        return (rows * length * (_ACT_HIDDEN * s.h + _ACT_MLP * s.mid) * 4
+                + rows * s.heads * length**2 * scores)
+    return rows * length * ((_ACT_HIDDEN * s.h + _ACT_MLP * s.mid) * 4
+                            + _LINEAR_ATTN_TENSORS * 4 * s.linear_width)
+
+
+def _block_bytes(s: _Sizes, block: int, rows: int, length: int, path: str,
+                 scores: Optional[int] = None) -> float:
+    """The most activations a block of ``block`` layers holds for its backward, one micro-batch:
+    every layer of the block at once (a bound on any path), the largest block's; ``path``
+    "per_layer": the sequential loop as measured at long rows, whose per-layer checkpointing
+    recomputes one layer at a time, the largest layer's, with the block's other layers' inputs
+    (fp32) kept for it (token_estimate alone: receipts of other trees bound it as a block)."""
+    kinds = s.linear or (False,) * s.layers
+    # a Gated DeltaNet layer's backward holds this beyond what it saved, one layer at a time
+    extra = rows * length * _LINEAR_ATTN_BACKWARD * 4 * s.linear_width
+    if path == "per_layer":
+        one = max(_layer_bytes(s, rows, length, k, scores) + (extra if k else 0)
+                  for k in set(kinds))
+        return one + (block - 1) * rows * length * s.h * _BOUNDARY_BYTES
+    return max(sum(_layer_bytes(s, rows, length, k, scores) for k in kinds[i:i + block])
+               + (extra if any(kinds[i:i + block]) else 0)
+               for i in range(0, len(kinds), block))
+
+
+# -- a long-row estimate from config.json, calibrated on measured runs ----------------------------
+# A receipt's peak scaled by another compute's ratio and grown term by term (_upper) bounds a long
+# row far too high: at 4,096 tokens the 27B's bound was 2.3x what it measured, and every term it
+# adds is summed though the head and a block's backward peak at different times. For families
+# measured at long rows the plan also takes this estimate, the smaller of the two: what the run
+# holds for good (the tables on the GPU, the adapters with their gradients and Adam state, two
+# blocks' NF4 weights in flight), plus the larger of its two peaks -- a block's backward (its
+# layers' activations, a full-attention layer's score matrices at their peak, one layer's weights
+# dequantized, the state between blocks) and the head (its logits, its weight's bf16 copy, the
+# state between blocks, and a small part fixed in length).
+#
+# Measured on an RTX 4090 (allocated peak, GiB; tree 97ecd703d, Qwen3.8-27B NF4, rank 16, 1 x 8,
+# fused compute; inkling-101/LONGCONTEXT.md and LONGCONTEXT_BUILD_PLAN.md): efficient 512 tokens
+# 18.29, efficient 2,048 21.97, sequential 1,024 18.46, sequential with the tables in host RAM
+# 4,096 11.96, the same at block 1 with the saved inputs in host RAM 9.57, out of memory past
+# 23.1 at efficient 4,096 with the tables in host RAM, and past 27.3 at sequential 8,192 block 1.
+# This estimate is above every one: 19.05, 22.8, 20.0, 12.7, 10.4, 25.4 and 29.1; and the 8,192
+# run with deterministic false, 12.00 measured, at 12.2 (no score matrix: math_attention). The
+# check's own choices at 7ca8df446, every setting unset: 2,048 efficient with the tables in host
+# RAM 12.49 (estimate 13.43), 4,096 sequential 11.96 (12.69), 8,192 sequential block 4 on the
+# efficient kernel 15.77 (16.24), and 4,096 on 12 GB at block 1 9.65 (10.38).
+#: Model types (registry_type) whose long rows were measured: the estimate applies to them alone.
+TOKEN_MODEL_TYPES = ("qwen3_5", "qwen3_5_text")
+# The math attention's bytes a head and query-key pair at its peak: the scores, the softmax and
+# _safe_softmax's where in fp32 and its mask (measured: at 8,192 tokens it asked a third 6 GiB
+# [24, T, T] fp32 with 21.3 GiB held), rounded up.
+_SCORE_PEAK = 15
+# The head's part fixed in length beyond its weight's copies (calibrated: the 4,096-token run at
+# block 1 under 8 GB stopped in the head with 6.05 GiB held).
+_HEAD_FIXED = int(0.3 * 2**30)
+
+
+def token_estimate(s: _Sizes, *, path: str, block: int, rows: int, length: int,
+                   grad_accum: int, rank: int, tables: bool, host_inputs: bool,
+                   fused: bool, head_bf16: bool, math_attention: bool = True,
+                   chunk_rows: Optional[int] = None,
+                   head_weight_bytes: Optional[int] = None,
+                   holds: Optional[int] = None) -> float:
+    """Bytes of a dense NF4 run's allocated peak from config.json (the comment above): the run's
+    ``path``, ``block`` size, micro-batch of ``rows`` x ``length``, ``grad_accum`` micro-batches,
+    LoRA ``rank``, the ``tables`` on the GPU or not, the sequential loop's saved inputs in host RAM
+    (``host_inputs``), the ``fused`` compute (its chunked head), an offloaded head crossing in bf16
+    (``head_bf16``) or fp32; ``math_attention``: SDPA's math backend runs, which keeps the [heads,
+    T, T] scores (False: a kernel that keeps none; measured, deterministic false at 8,192 tokens:
+    12.00 GiB, which this puts at 12.3)."""
+    blocks = -(-s.layers // block)
+    one = rows * length * s.h * _BOUNDARY_BYTES
+    weights = 2 * block * (s.layer_bf16 // 2) * 33 / 64
+    held = (s.tables if tables else 0) + rank * s.per_rank * 20 + weights
+    if path == "sequential":
+        state = (2 if host_inputs else blocks) * one
+    else:  # every micro-batch's final hidden state, its gradient, the block's inputs in and on
+        # their way (the rest wait in host RAM on efficient), and their attention masks
+        state = 4 * grad_accum * one + grad_accum * rows * length**2 * 4
+        if path == "fast":
+            state += blocks * grad_accum * one
+    backward = (_block_bytes(s, block, rows, length,
+                             "per_layer" if path == "sequential" else path,
+                             scores=_SCORE_PEAK if math_attention else 0)
+                + state
+                + s.layer_bf16)
+    head = head_charge(s, rows=rows, length=length, fused=fused, chunk_rows=chunk_rows,
+                       tables=tables, head_bf16=head_bf16, head_weight_bytes=head_weight_bytes,
+                       holds=holds) + state + _HEAD_FIXED
+    return float(held + max(backward, head))
+
+
+def head_charge(s: _Sizes, *, rows: int, length: int, fused: bool, chunk_rows: Optional[int],
+                tables: bool, head_bf16: bool, head_weight_bytes: Optional[int] = None,
+                holds: Optional[int] = None) -> float:
+    """The bytes token_estimate charges the LM head for a micro-batch: what its code paths hold
+    at once (``holds``: poros.core.compute.head_holds, where the caller read them), never less
+    than the terms the calibration runs were fitted with: its logits' buffers (_head_bytes) and
+    its weight as the fused head multiplies it (on the GPU, one fp32 table's bytes beside the
+    table; in host RAM, its device copy, bf16 where exact; poros.Run's chunked head:
+    ``head_weight_bytes``)."""
+    head_copy = s.vocab * s.h * (head_weight_bytes or (4 if tables or not head_bf16 else 2))
+    sized = _head_bytes(s, rows, length, fused, chunk_rows) + head_copy
+    return float(max(sized, holds or 0))
+
+
+# A looped decoder (Inkling 2 Mini) through its sequential visit loop, from config.json: no
+# receipt sizes it. Its eager attention keeps [heads, T, T+1] fp32 softmax and [heads, T, T] bf16
+# probabilities per layer, builds [T, T] masks and distances for every forward, and its relative
+# bias's gather takes a deterministic sort over a [heads, T, T] index in the backward; its loss
+# takes the full soft-capped fp32 logits. Measured on an RTX 4090 (update 0's allocated peak, its
+# expert cache one layer; tree 97ecd703d, released experts, rank 16, 1 x 8): 6.89 GiB at 512
+# tokens, 7.92 at 1,024, 11.16 at 2,048, out of memory past 25.25 at 4,096 (19.18 held, 6.07
+# asked in a visit's backward) and past 22.5 at 8,192 (in the forward). Fitted, not decomposed:
+# a fixed part, the expert-output reuse and the visits' saved inputs (sized), and this many bytes
+# a head and query-key pair: 6.95, 8.2, 12.07 and 25.4 GiB at those lengths, 74.7 at 8,192. The
+# expert cache grows into what is left after update 1 (poros.train.compute), so it is no part.
+#: Looped model types (registry_type) whose runs the fit above measured: Inkling 2 Mini's.
+LOOPED_MODEL_TYPES = ("inkling2_loop", "inkling2_loop_text")
+_LOOPED_FIXED = int(6.2 * 2**30)
+_LOOPED_SCORES = 40
+
+
+def looped_estimate(s: _Sizes, *, rows: int, length: int,
+                    scores: bool = True) -> Optional[float]:
+    """Bytes of a looped decoder's allocated peak at a micro-batch of ``rows`` x ``length`` (the
+    comment above), or None for a decoder that is not looped. ``scores`` False: without the
+    eager attention's [T, T] term (the fused attention holds none; that run is not measured)."""
+    if s.visits <= s.layers:
+        return None
+    tokens = rows * length
+    reuse = s.visits * tokens * (_REUSE_HIDDEN * s.h)
+    inputs = s.visits * tokens * s.h * 2
+    quadratic = _LOOPED_SCORES * s.heads * rows * length**2 if scores else 0
+    return float(_LOOPED_FIXED + reuse + inputs + quadratic)
+
+
+def _layer_max(s: _Sizes, rows: int, length: int) -> float:
+    """The largest one layer's activations (_layer_bytes), of either kind the model has."""
+    return max(_layer_bytes(s, rows, length, k) for k in set(s.linear or (False,)))
+
+
+# The fused head's rows a chunk (poros.core.fused.head.CHUNK_ROWS): its fp32 logits, and their
+# bf16 halves (counted at fp32), live one chunk at a time.
+_HEAD_CHUNK_ROWS = 1024
+
+
+#: The heads a receipt keys (receipts._key_value), each with the chunk it takes: the full logits,
+#: the classic loop's fused head, poros.Run's chunked head.
+_HEAD_CHUNKS = {"full": None, "chunked": None, "run-chunked": 512}
+#: The same heads by what they hold, least first: poros.Run's 512-row chunks, the classic loop's
+#: 1,024-row chunks (with their bf16 halves), every position's logits.
+_HEAD_ORDER = {"run-chunked": 0, "chunked": 1, "full": 2}
+
+
+def _head_more(s: "_Sizes", tokens: int, asks: str, took: str, *, asked_tables: bool,
+               had_tables: bool, asked_path: str, had_path: str, asked_loss: bool,
+               had_loss: bool) -> float:
+    """Bytes the asked head holds at once over the receipt's (poros.core.compute.head_holds),
+    each on its own placement, at ``tokens`` a micro-batch: the most over the table dtypes a run
+    may load (a receipt does not say its own), never below zero. The full logits on the
+    block-major path are taken as poros.Run's driver keeps them, on either side."""
+    from poros.core.compute import head_holds
+
+    def held(head, tables, path, loss, kept, t, b):
+        return head_holds(head, vocab=s.vocab, hidden=s.h, tokens=tokens,
+                          capped=bool(s.softcap), table_bf16=t, bf16_values=b,
+                          offloaded=not tables, uploaded=not tables and path != "sequential",
+                          loss_chunked=loss, kept_logits=kept).total
+
+    more = 0.0
+    for t, b in ((True, True), (False, True), (False, False)):
+        more = max(more, held(asks, asked_tables, asked_path, asked_loss,
+                              asked_path != "sequential", t, b)
+                   - held(took, had_tables, had_path, had_loss, had_path != "sequential", t, b))
+    return float(more)
+
+
+def _head_held(s: "_Sizes", rows: int, length: int, head: str) -> float:
+    """What a head keyed ``head`` holds for a micro-batch beyond its weight: its buffers as its
+    code holds them (poros.core.compute.head_holds; a soft cap where config.json has one, a bf16
+    model's split, which holds more), never less than _head_bytes."""
+    from poros.core.compute import head_holds
+
+    if head == "full":
+        old = _head_bytes(s, rows, length, fused=False)
+    else:
+        old = _head_bytes(s, rows, length, fused=True, chunk_rows=_HEAD_CHUNKS[head])
+    h = head_holds(head, vocab=s.vocab, hidden=s.h, tokens=rows * length, capped=bool(s.softcap),
+                   bf16_values=True, offloaded=False, uploaded=False)
+    return max(old, float(h.vocab + h.hidden))
+
+
+def _head_bytes(s: _Sizes, rows: int, length: int, fused: bool,
+                chunk_rows: Optional[int] = None) -> float:
+    """One micro-batch's logits with their gradient and softmax in fp32; with ``fused`` (a dense
+    model's fused compute, a head with no soft cap) one chunk's, and the hidden state's gradient
+    in fp32 (poros.core.fused.head.HeadCrossEntropy)."""
+    tokens = rows * length
+    # poros.Run's chunked head (``chunk_rows``) applies a model's own soft cap a chunk at a
+    # time; the classic loop's fused head takes no soft-capped logits
+    if fused and (chunk_rows or not s.softcap) and not s.experts_nf4:
+        chunk = chunk_rows or _HEAD_CHUNK_ROWS  # poros.Run's head: its own chunk
+        return 2 * min(tokens, chunk) * s.vocab * 4 + tokens * s.h * 4
+    return 3 * tokens * s.vocab * 4
 
 
 #: A config saved by the official transformers class (model_type inkling2_loop_text) words
@@ -534,6 +863,9 @@ class _Knobs:
     dropout: bool
     tables: bool  # the embedding table and LM head on the GPU (not offloaded)
     cache: int  # a MoE block-major run's expert cache, bytes
+    reuse: int = 0  # a looped decoder's expert-output reuse, where it may run, bytes
+    # the sequential loop's saved block inputs in host RAM (offload_suffix_inputs_to_cpu)
+    host_inputs: bool = False
 
 
 def _knobs(k: dict, path: str, s: Optional[_Sizes]) -> _Knobs:
@@ -550,20 +882,36 @@ def _knobs(k: dict, path: str, s: Optional[_Sizes]) -> _Knobs:
                  else s.experts_nf4 if path == "fast" else 0)
     # the sequential loop holds one micro-batch at a time: its rows a step do not count
     tokens = 0 if path == "sequential" else k["batch"] * k["grad_accum"]
+    # a looped decoder's expert-output reuse runs only where the run has measured room for it,
+    # never on efficient unless an expert cache is set (poros.train.compute): counted wherever
+    # it may run
+    reuse = 0
+    if (s is not None and k["entry"] == "moe" and s.visits > s.layers
+            and (path != "efficient" or _key_value(k, "expert_cache") is not None)):
+        reuse = int(s.visits * k["batch"] * k["seq_len"] * _REUSE_HIDDEN * s.h)
     return _Knobs(rows=k["batch"], tokens=tokens, length=k["seq_len"],
                   # the sequential loop saves one input per block visit: a looped decoder's
                   # visits, not its layer count
                   block=block, blocks=-(-(s.visits or s.layers) // block) if s is not None else 0,
                   rank=k["lora_rank"], dropout=k["lora_dropout"] > 0,
-                  tables=not _key_value(k, "offload"), cache=cache)
+                  tables=not _key_value(k, "offload"), cache=cache, reuse=reuse,
+                  host_inputs=bool(_key_value(k, "host_inputs")) and path == "sequential")
 
 
-def _join(a: _Knobs, b: _Knobs) -> _Knobs:
-    """The larger of each: a run that holds at least what either holds."""
-    return _Knobs(*(max(x, y) for x, y in zip(dataclasses.astuple(a), dataclasses.astuple(b))))
+def _join(a: _Knobs, b: _Knobs, *, as_released: bool = False) -> _Knobs:
+    """The larger of each: a run that holds at least what either holds; where the tables and the
+    saved block inputs are is ``a``'s own (the request's): they move bytes off the GPU, so the
+    request's choice is what it holds, and the difference may be negative (_variable's ``low``
+    keeps that a bound). ``as_released``: the larger of every one, the tables too (b7df188e1)."""
+    j = _Knobs(*(max(x, y) for x, y in zip(dataclasses.astuple(a), dataclasses.astuple(b))))
+    if as_released:
+        return j
+    return dataclasses.replace(j, tables=a.tables, host_inputs=a.host_inputs)
 
 
-def _variable(kn: _Knobs, s: _Sizes, path: str, fused: bool = False) -> float:
+def _variable(kn: _Knobs, s: _Sizes, path: str, fused: bool = False, *,
+              low_tables: bool = False, low_inputs: bool = False,
+              as_released: bool = False) -> float:
     """Bytes of a run's peak that grow with its knobs, a bound of each term (each errs high): a
     block's layers' activations of one micro-batch and their dropout draws, a block's weights
     dequantized, one micro-batch's logits with their gradient and softmax in fp32, the adapters
@@ -571,15 +919,25 @@ def _variable(kn: _Knobs, s: _Sizes, path: str, fused: bool = False) -> float:
     backward ([tokens, rank] fp32 for each of a layer's seven projections, the rank padded as the
     fused kernels take it), with ``fused`` (a dense model's fused compute) the most one fused call
     holds in partials at that rank or a lower one (poros.core.fused_tiles.dense_partial_bound),
-    the tables on the GPU, the expert cache, and the state between blocks (the sequential loop:
+    the tables on the GPU, the expert cache, the state between blocks (the sequential loop:
     one micro-batch's saved block inputs; block-major: every micro-batch's, path_extra's
-    terms)."""
-    act = kn.block * _layer_activations(kn.rows, kn.length, s.h, s.heads, s.mid)
+    terms), and a looped decoder's expert-output reuse where it may run.
+
+    ``low_tables`` / ``low_inputs``: the figure for the receipt a bound is taken from, where the
+    request moved that term: what it surely held at its peak, the tables in host RAM nothing (the
+    request's side counts the offloaded head's device copy, one fp32 table, as at the head), the
+    saved block inputs in host RAM none (the request's side: the one in hand and the one on its
+    way). ``as_released``: the terms as b7df188e1 bounds them (every layer's activations as one
+    layer's, every saved input on the GPU, nothing for an offloaded head): a run planned at a cap
+    its rows may not reach is placed as the release placed it (poros.plan.make.rows_reach)."""
+    act = (kn.block * _layer_activations(kn.rows, kn.length, s.h, s.heads, s.mid) if as_released
+           else _block_bytes(s, kn.block, kn.rows, kn.length, "block"))
     drop = kn.block * kn.rows * kn.length * (2 * s.h + s.heads * s.hd + s.mid) * 4 \
         if kn.dropout else 0
     one = kn.length * s.h * _BOUNDARY_BYTES
     if path == "sequential":
-        state = kn.blocks * kn.rows * one
+        state = (kn.blocks if as_released or not kn.host_inputs else 0 if low_inputs else 2
+                 ) * kn.rows * one
     else:
         state = ((_HELD_PER_MICRO_BATCH + (_ON_THEIR_WAY if path == "efficient" else 0))
                  * kn.tokens * one + kn.tokens * kn.length ** 2 * 4
@@ -588,9 +946,13 @@ def _variable(kn: _Knobs, s: _Sizes, path: str, fused: bool = False) -> float:
     a_products = kn.block * 7 * tokens * pad_rank(kn.rank) * 4
     partials = (dense_partial_bound(kn.rank, tokens, s.mid, s.h)
                 if fused and not s.experts_nf4 else 0)
+    # an offloaded head's device copy, fp32
+    head_copy = 0 if low_tables or as_released else s.vocab * s.h * 4
+    # the head unchunked: receipts from trees before the chunked head bound with it
     return float(act + drop + kn.block * s.layer_bf16 + 3 * kn.rows * kn.length * s.vocab * 4
                  + kn.rank * s.per_rank * 20 + a_products + partials
-                 + (s.tables if kn.tables else 0) + _CACHE_OVERHEAD * kn.cache + state)
+                 + (s.tables if kn.tables else head_copy) + _CACHE_OVERHEAD * kn.cache + state
+                 + kn.reuse)
 
 
 # Margins on an upper bound from a receipt at other settings: its peak moved up to 1% between
@@ -604,7 +966,8 @@ _SAME_GPU, _CROSS_GPU, _RESERVED = 1.01, 1.06, 1.05
 
 
 def _upper(name: str, req: Request, c: dict, s: Optional[_Sizes], gpu: Optional[PlanGpu],
-           lift: Optional[float]) -> Optional[tuple[float, str, str, bool]]:
+           lift: Optional[float], *, as_released: bool = False
+           ) -> Optional[tuple[float, str, str, bool]]:
     """(an upper bound of ``req``'s ``name`` peak in GiB, how, the receipt, whether it is the
     sequential loop's plus what ``req``'s path holds on top) from cell ``c``, or None where ``c``
     bounds nothing. ``lift``: what ``req``'s block-major path holds over the sequential loop at
@@ -614,6 +977,12 @@ def _upper(name: str, req: Request, c: dict, s: Optional[_Sizes], gpu: Optional[
     if not (name in c["fields"] and k["quantization"] == req.quantization
             and k["entry"] == req.entry
             and (k["model"] == req.model or k["model"] in _same_shapes(req.model))):
+        return None
+    # a receipt bounds a run of its own attention kernel and loss, or one that holds less: the
+    # math backend's [T, T] scores bound the leaner kernels, the full logits the chunked loss
+    if not (req.released or holds_no_less(k, vars(req), shape=False)):
+        return None  # a leaner kernel's or loss's receipt bounds no heavier run
+    if _key_value(k, "looped_attention") != req.looped_attention:  # eager and fused differ
         return None
     here = gpu is not None and _norm(k["gpu"]) == _norm(gpu.name)
     reserved = name == "peak_vram_reserved"
@@ -659,7 +1028,15 @@ def _upper(name: str, req: Request, c: dict, s: Optional[_Sizes], gpu: Optional[
         said.append(f"x {_MOE_SPLIT[i]}, its split {k['batch']}x{k['grad_accum']} as "
                     f"{req.batch}x{req.grad_accum}")
     have = _knobs(k, req.path if lifted else path, s)
-    want = _join(_knobs(vars(req), req.path if lifted else path, s), have)
+    asked = _knobs(vars(req), req.path if lifted else path, s)
+    if as_released:  # the release's knobs: no saved inputs in host RAM among them
+        have, asked = (dataclasses.replace(x, host_inputs=False) for x in (have, asked))
+    else:  # both sides in physical rows a pass: a pair's chosen and rejected are two
+        if req.pair:
+            asked = dataclasses.replace(asked, rows=2 * asked.rows, tokens=2 * asked.tokens)
+        if _key_value(k, "pair"):
+            have = dataclasses.replace(have, rows=2 * have.rows, tokens=2 * have.tokens)
+    want = _join(asked, have, as_released=as_released)
     if lifted:  # the sequential loop keeps no expert cache: the request's is all to add
         have = dataclasses.replace(have, cache=0)
     grown = 0.0
@@ -671,9 +1048,45 @@ def _upper(name: str, req: Request, c: dict, s: Optional[_Sizes], gpu: Optional[
         if reserved and {"rows", "tokens", "length"} & set(moved):
             return None
         fused = req.entry == "dense" and req.fused_compute  # the compute the request runs
-        grown = (_variable(want, s, path, fused) - _variable(have, s, path, fused)) / 2**30
-        grown *= _RESERVED_SLACK if reserved else 1
+        grown = (_variable(want, s, path, fused, as_released=as_released)
+                 - _variable(have, s, path, fused, low_tables=want.tables != have.tables,
+                             low_inputs=want.host_inputs != have.host_inputs,
+                             as_released=as_released)) / 2**30
+        # the allocator's rounding grows a reserved peak over bytes added, never over bytes moved
+        # off the GPU (the tables, the saved inputs): those come off as they are
+        grown *= _RESERVED_SLACK if reserved and grown > 0 else 1
         said.append(f"+ {grown:.2f} GiB for {', '.join(moved)} (config.json)")
+    took, asks = _key_value(k, "head"), req.head
+    if not as_released and asks in _HEAD_CHUNKS and took in _HEAD_CHUNKS and asks != took:
+        # another head than the receipt's. Where poros.Run's chunked head is one of the two (a
+        # shape no calibration covers): what each holds at once on its own placement
+        # (poros.core.compute.head_holds: its kernel, its table offloaded or not, uploaded on
+        # block-major), at this run's rows, the order of the two being their bytes. Between the
+        # classic loop's chunks and the full logits, whose receipts are the measured runs: the
+        # chunks hold less, as those runs measured, and the full logits asked of a chunked
+        # receipt add their difference. With no sizes the order is not known: no bound. (One
+        # head on another placement is the path's and the tables' terms above.)
+        if s is None:
+            if "run-chunked" in (asks, took) or _HEAD_ORDER[asks] > _HEAD_ORDER[took]:
+                return None
+            more = 0.0
+        elif "run-chunked" in (asks, took):
+            more = _head_more(s, want.rows * want.length, asks, took,
+                              asked_tables=asked.tables, had_tables=have.tables,
+                              asked_path=req.path, had_path=path,
+                              asked_loss=req.loss == "chunked",
+                              had_loss=_key_value(k, "loss") == "chunked") / 2**30
+        elif _HEAD_ORDER[asks] > _HEAD_ORDER[took]:
+            more = (_head_held(s, want.rows, want.length, asks)
+                    - _head_held(s, want.rows, want.length, took)) / 2**30
+        else:
+            more = 0.0
+        if more > 0:
+            if reserved:
+                return None
+            grown += more
+            said.append(f"+ {more:.2f} GiB for the {asks} head of "
+                        f"{want.rows * want.length:,} tokens over its {took} head")
     margin = _RESERVED if reserved else _SAME_GPU if here else _CROSS_GPU
     value = c["fields"][name]["value"] * factor * margin + grown
     said.append(f"x {margin}" + ("" if here else f", measured on {k['gpu']}"))

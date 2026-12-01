@@ -35,6 +35,7 @@ from poros.core.errors import PorosGuaranteeUnavailableError
 from poros.core.schemas import PlanGpu
 from poros.metal import (
     DEVICE_CLASSES,
+    VISIT_FAMILIES,
     dev_memory_gb,
     device_class,
     measured,
@@ -67,6 +68,8 @@ class Size(NamedTuple):
     # One layer's packed bytes, for a model whose rows hold every layer: from the SSD a run holds
     # only the slot a layer is read into and the landing it is read ahead into.
     slab: float = 0.0
+    # A looped decoder's fp32 attention adapters at rank 16 (poros.metal.layout); 0 for others.
+    attention_adapter: float = 0.0
 
 
 _SIZES = {
@@ -87,6 +90,8 @@ _SIZES = {
     "deepseek-ai/DeepSeek-V2-Lite": Size(31.41, 10.05, 3.65, 0.0017, 0.443),
     "Qwen/Qwen3.6-35B-A3B": Size(71.9, 21.52, 7.68, 0.00314, 1.845),
     "google/gemma-4-26B-A4B-it": Size(51.61, 16.57, 5.14, 0.00331, 0.952),
+    "thinkingmachines/Inkling-2-Mini": Size(52.14, 15.83, 4.945, 0.002855, 0.793, 0.5822,
+                                            0.02674),
 }
 
 
@@ -160,7 +165,10 @@ def _weights_gb(checkpoint: str) -> float:
 
 
 def _same_family(arch: str) -> list[Entry]:
-    return [e for e in catalog() if e.id in _SIZES
+    """The table's models of ``arch``'s family: sized here AND with Mac rows (``_in_table``). A
+    catalog model without rows (validated off a Mac alone) is none of them, sized or not: a local
+    checkpoint of it takes its derived row on assertion (``derived``)."""
+    return [e for e in catalog() if e.id in _SIZES and _in_table(e.id) is not None
             and e.arch.removesuffix("_text") == arch.removesuffix("_text")]
 
 
@@ -228,11 +236,16 @@ def _layout(text: str) -> Any:
 
 
 def derived(model_id: str) -> Optional[Derived]:
-    """The row of a model the catalog does not list, of a family someone asserted and this table
-    has no model of: the lengths, tier and saves of the nearest model of its kind here (the
-    smallest whose pack holds this one's, else the largest), its sizes from its config. A Hub id
-    and a folder of the same model get the same row. None for anything else."""
-    if by_id(model_id) is not None:
+    """The row of a model the catalog does not list (or lists with no Mac rows: validated off a
+    Mac alone), of a family someone asserted and this table has no model of: the lengths, tier
+    and saves of the nearest model of its kind here (the smallest whose pack holds this one's,
+    else the largest), its sizes from its config. A Hub id and a folder of the same model get the
+    same row. None for anything else; a listed model whose family no one asserted is None before
+    its config is read."""
+    if _in_table(model_id) is not None:
+        return None
+    listed = by_id(model_id)  # a catalog model with no Mac rows: its family, before any fetch
+    if listed is not None and arch_status(listed.arch) != "user_asserted":
         return None
     raw = _config(model_id)
     arch = registry_type(raw) if raw else None
@@ -255,13 +268,28 @@ def derived(model_id: str) -> Optional[Derived]:
         memory += (found.pack_bytes - found.one_layer_bytes) / 1e9
     size = Size(shards=found.weights_bytes / 1e9, pack=pack, memory=memory,
                 per_token=found.per_token_gb, adapter=found.adapter_bytes_16 / 1e9,
-                slab=found.one_layer_bytes / 1e9)
+                slab=found.one_layer_bytes / 1e9,
+                attention_adapter=found.attention_adapter_bytes_16 / 1e9)
     return Derived(Entry(id=model_id, arch=arch, family="", size="", variant="", entry=kind,
                          evidence="none", metal=rows), size)
 
 
+def _in_table(model_id: str) -> Optional[Entry]:
+    """The catalog entry of ``model_id`` where this table has rows for it (its own, or its
+    same-shape base's). A catalog model with none (validated off a Mac alone) is, here, any model
+    the catalog does not list: a row derived from its config where its user asserted its family
+    (``derived``), else none."""
+    entry = by_id(model_id)
+    if entry is None or not (entry.metal or (entry.via and by_id(entry.via).metal)):
+        return None
+    return entry
+
+
 def _entry(model_id: str) -> Optional[Entry]:
-    found = by_id(model_id) or _as_catalog(model_id)
+    found = by_id(model_id)
+    if found is not None and _in_table(model_id) is None and (made := derived(model_id)):
+        return made.entry
+    found = found or _as_catalog(model_id)
     if found is None and (made := derived(model_id)) is not None:
         found = made.entry
     return found
@@ -356,21 +384,23 @@ def _measured_held(model_id: str) -> Optional[float]:
 def margin(kind: str) -> float:
     """How far past their arithmetic floor runs on the reference held, for models of this kind
     (``dense`` or ``moe``): the most of any. What a model no run measured is taken to need past
-    its own floor. 1 when no run of that kind measured anything."""
+    its own floor. 1 when no run of that kind measured anything. A looped decoder's runs are left
+    out: what they held includes the loop layers they kept on the GPU, which no other model has."""
     seen = [found / _SIZES[e.id].memory for e in catalog()
-            if e.entry == kind and e.id in _SIZES and (found := _measured_held(e.id)) is not None]
+            if e.entry == kind and e.id in _SIZES and e.arch not in VISIT_FAMILIES
+            and (found := _measured_held(e.id)) is not None]
     return max([1.0, *seen])
 
 
-def held(model_id: str, tier: str) -> tuple[float, Optional[float], bool]:
+def held(model_id: str, tier: str, runs: bool = True) -> tuple[float, Optional[float], bool]:
     """(GB a run of this model holds from this tier before its tokens, process included; of it on
     the GPU, where a run measured it; whether a run on the reference measured it). From the tier the
     reference ran, its runs' peaks less their tokens, the largest; with none, the arithmetic floor
     times ``margin``. From RAM where the reference read the SSD, its whole pack more; from the SSD
     where the reference held every layer, the pack less the slot and landing a layer is read
-    through."""
+    through. ``runs`` False: the arithmetic alone, as if no run measured it."""
     size, ref = _size(model_id), _reference_tier(model_id)
-    cells = _cells(model_id, ref)
+    cells = _cells(model_id, ref) if runs else []
     if cells:
         whole = max(peak - size.per_token * seq for peak, _, seq in cells)
         seen = [gpu - size.per_token * seq for _, gpu, seq in cells if gpu is not None]
@@ -539,12 +569,75 @@ def evidence(model_id: str, device_class_: str) -> str:
 
 
 def _size(model_id: str) -> Size:
-    entry = by_id(model_id) or _as_catalog(model_id)
+    entry = _in_table(model_id) or _as_catalog(model_id)
     return _SIZES[entry.via or entry.id] if entry else derived(model_id).size
 
 
 def _local(model_id: str) -> bool:
     return by_id(model_id) is None and Path(model_id).is_dir()
+
+
+# What a looped decoder's run from the SSD leaves free beside the layers it keeps on the device
+# (layers_to_keep), past the figure its row already carries.
+KEEP_HEADROOM_GB = 1.5
+# The copies of a MoE run's bf16 expert adapter it holds (poros.train.expert_adamw: the weight,
+# its gradient, the remainder, Adam's two moments), and of its fp32 attention adapter (the
+# weight, its gradient, Adam's two moments).
+EXPERT_ADAPTER_COPIES, ATTENTION_ADAPTER_COPIES = 5, 4
+# Why a run kept the loop layers it kept (ran_compute's
+# mac_kept_layers_reason), where the plan's arithmetic chose them.
+KEPT_BY_PLAN = "calculated for this Mac from the model, sequence length, and rank"
+# Why, where the run measured on this Mac at this length, rank and batch shape decided them
+# (kept_measured).
+KEPT_AS_MEASURED = ("matched to a measured run on a Mac of this class at this sequence length, "
+                    "rank, and batch shape")
+
+
+def kept_measured(model_id: str, seq: int, device_class_: str, rank: int = 16, batch: int = 1,
+                  grad_accum: int = 1) -> Optional[int]:
+    """How many loop layers the measured run of this model at this length, LoRA rank and batch
+    shape (rows a micro-batch, micro-batches an update) kept on this class's GPU (its cell's
+    ``kept_layers``, which the Mac figures builder reads from the run's resolved config). None
+    where no such run was measured."""
+    from poros.plan.cells import MAC_CELLS
+
+    name, model = name_of(device_class_), _basis(model_id)
+    return next((len(c["key"]["kept_layers"]) for c in MAC_CELLS
+                 if "kept_layers" in c["key"] and c["key"]["gpu"] == name
+                 and c["key"]["model"] == model and c["key"]["seq_len"] == seq
+                 and c["key"].get("lora_rank") == rank
+                 and (c["key"].get("batch"), c["key"].get("grad_accum")) == (batch, grad_accum)
+                 and c["key"].get("load_strategy") == "metal_ssd"), None)
+
+
+def layers_to_keep(model_id: str, seq: int, device_class_: str, rank: int = 16, batch: int = 1,
+                   grad_accum: int = 1) -> int:
+    """How many layer slabs a looped decoder's run from the SSD may keep on the device: as many as
+    the measured run at this length, rank and batch shape kept on this class (``kept_measured``),
+    else by
+    arithmetic: what the smaller of the pool and the GPU's working set holds past what a run of it
+    holds at this length and LoRA rank, and ``KEEP_HEADROOM_GB``, in slabs. What a run holds is
+    ``need_gb`` (sized at rank 16, with the margin measured runs needed; a looped decoder's by
+    that arithmetic alone, as its runs' peaks include the layers they kept) and, past rank 16, the
+    expert adapters' and the attention adapters' copies for the extra rank (a lower rank is not
+    counted as freeing any). 0 where no figure is known: a developer's own folder, a class whose
+    memory is unread."""
+    if (recorded := kept_measured(model_id, seq, device_class_, rank, batch,
+                                  grad_accum)) is not None:
+        return recorded
+    try:
+        size, entry = _size(model_id), _entry(model_id)
+        looped = entry is not None and entry.arch in VISIT_FAMILIES
+        need = held(model_id, "ssd", runs=not looped)[0] + size.per_token * seq
+        room = budget(device_class_)
+    except Exception:  # no row, no figure, or no class to plan for
+        return 0
+    if not size.slab or not room.gb:
+        return 0
+    extra = max(0.0, rank / 16 - 1) * (EXPERT_ADAPTER_COPIES * size.adapter
+                                       + ATTENTION_ADAPTER_COPIES * size.attention_adapter)
+    spare = min(room.pool, room.gpu) - need - extra - KEEP_HEADROOM_GB
+    return max(0, int(spare // size.slab))
 
 
 def floor_gb(model_id: str, seq: int) -> float:

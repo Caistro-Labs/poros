@@ -12,6 +12,7 @@ never reaches the library. Each file is read once, so what the library sees is w
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import re
@@ -94,8 +95,11 @@ def _table(raw: bytes) -> bytes:
     return raw
 
 
-def _stage(name: str, revision: Optional[str]) -> Path:
-    """A private folder holding what the library may read of this model."""
+def _stage(name: str, revision: Optional[str], local_only: bool = False,
+           files: Optional[list] = None) -> Path:
+    """A private folder holding what the library may read of this model; ``local_only``: only
+    what is on this machine already (never a request). ``files``: given a list, the digest of
+    the tokenizer bytes staged (tokenizer_files' digest of exactly these bytes) is put in it."""
     from transformers.utils import cached_file
 
     from poros.core.arch_registry import hub_token
@@ -103,12 +107,19 @@ def _stage(name: str, revision: Optional[str]) -> Path:
     stage = Path(tempfile.mkdtemp(prefix="poros-tokenizer-"))
     atexit.register(shutil.rmtree, stage, True)
 
+    digest, staged = hashlib.sha256(), []
+
     def fetched(file: str) -> Optional[bytes]:
         try:
-            found = cached_file(name, file, revision=revision, token=hub_token(), **_QUIET)
+            found = cached_file(name, file, revision=revision, token=hub_token(),
+                                local_files_only=local_only, **_QUIET)
         except OSError:  # one that cannot be had: if nothing can, the load says why
             return None
-        return read_once(found) if found else None
+        raw = read_once(found) if found else None
+        if raw is not None and file != "config.json":
+            staged.append(file)
+            digest.update(file.encode() + b"\0" + hashlib.sha256(raw).digest())
+        return raw
 
     for file in _FILES:
         if (raw := fetched(file)) is not None:
@@ -124,6 +135,8 @@ def _stage(name: str, revision: Optional[str]) -> Path:
                 and isinstance(v, str) and _A_NAME.fullmatch(v)}
         # With no version, the library takes a local folder for an old Mistral and warns of it.
         (stage / "config.json").write_text(json.dumps({**kept, "transformers_version": "5.0.0"}))
+    if files is not None:
+        files.append(digest.hexdigest() if staged else None)
     return stage
 
 
@@ -149,3 +162,47 @@ def load_tokenizer(name: Any, revision: Optional[str] = None,
     tokenizer.name_or_path = name
     tokenizer.init_kwargs["is_local"] = os.path.isdir(name)  # it saves this: no trace of the copy
     return tokenizer
+
+
+def local_tokenizer(name: Any, revision: Optional[str] = None) -> Optional[Any]:
+    """The model's tokenizer from what this machine holds already (a local folder, or the Hub
+    cache), staged as load_tokenizer stages it, with no request and none of the repo's code;
+    None where it is not here or does not load."""
+    from transformers import AutoTokenizer
+
+    name = str(name)
+    try:
+        if planted_base(name):
+            return None
+        files: list = []
+        stage = _stage(name, revision, local_only=True, files=files)
+        if not ((stage / _TABLE).exists() or any((stage / f).exists() for f in _FILES)):
+            return None
+        tokenizer = AutoTokenizer.from_pretrained(str(stage))
+        # the bytes it was made from (tokenizer_files' digest): what a proof with it is bound to
+        tokenizer.poros_files = files[0]
+        return tokenizer
+    except Exception:  # noqa: BLE001 -- no tokenizer here: no evidence, never a refusal
+        return None
+
+
+def tokenizer_files(name: Any, revision: Optional[str] = None) -> Optional[str]:
+    """A digest of the tokenizer files this machine holds for ``name`` (a local folder, or the
+    Hub cache at ``revision``), the ones local_tokenizer stages from, with no request: what a
+    length proven with that tokenizer is bound to. None where none is here."""
+    from transformers.utils import cached_file
+
+    from poros.core.arch_registry import hub_token
+
+    name, digest, found = str(name), hashlib.sha256(), False
+    for file in (*_FILES, _TABLE, *_PAPERS):
+        try:
+            path = cached_file(name, file, revision=revision, token=hub_token(),
+                               local_files_only=True, **_QUIET)
+            raw = read_once(path) if path else None
+        except Exception:  # noqa: BLE001 -- not here: not part of the digest
+            raw = None
+        if raw is not None:
+            found = True
+            digest.update(file.encode() + b"\0" + hashlib.sha256(raw).digest())
+    return digest.hexdigest() if found else None

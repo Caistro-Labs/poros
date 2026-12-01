@@ -125,6 +125,80 @@ def _rows(path: Path) -> Iterator[int]:
                 yield sum(_weight(str(cell or "")) for cell in row.values())
 
 
+#: How many rows poros train tokenizes, at most, to prove a length: the first that reaches it
+#: ends the read.
+MOST_TOKENIZED = 256
+
+
+def proven_length(data: str, cwd: Path, tokenizer, length: int, loop: Optional[str],
+                  train_on: str = "answers") -> bool:
+    """Whether a row of the data, rendered and cut as the run's own builder renders and cuts it,
+    fills ``length`` tokens and is kept: the classic loop's (poros.train.datasets.format_example,
+    then the tokenizer's truncation at ``length``); a recipe's (poros.data.chat_item,
+    pair_items, text_item: a chat whose answer the cut removes is dropped, as training drops
+    it). Read as a stream under one budget for the whole source (preflight_data.MAX_ROWS rows;
+    MOST_TOKENIZED of them tokenized, only rows whose UTF-8 bytes reach ``length``, since a token
+    is at least a byte), stopping at the first row that proves it, over every file a folder
+    gives the run. False with no evidence: a loop file's builder is its own, so it proves
+    nothing. Held-out rows are the caller's to rule out (poros.cli.commands.train._proven): a
+    witness must be a row the run trains on."""
+    from poros import data as pdata
+    from poros.recipes import PAIRS
+
+    if loop is None or (loop != "classic" and loop not in ("sft", *PAIRS)):
+        return False
+    path = Path(data).expanduser()
+    path = path if path.is_absolute() else cwd / path
+    # the files training reads: a folder's, as the run expands it (folder_files), else the file
+    files = _in_folder(path) if path.is_dir() else [path] if path.is_file() else []
+    if not files:
+        return False
+    try:
+        shape = pdata.detect(files[0]) if loop != "classic" else None
+    except (OSError, ValueError):
+        return False
+    read = tokenized = 0  # one budget for every file of the source
+    try:
+        for f in files:
+            for n, row in pdata._rows(f):
+                read += 1
+                if read > preflight_data.MAX_ROWS or tokenized >= MOST_TOKENIZED:
+                    return False
+                if len(json.dumps(row, ensure_ascii=False).encode("utf-8")) < length:
+                    continue  # every trained token is at least a byte of the row
+                tokenized += 1
+                try:
+                    if _fills(pdata, tokenizer, row, n, length, loop, shape, train_on):
+                        return True
+                except (ValueError, KeyError, TypeError):  # a row the builder refuses
+                    continue
+    except (OSError, ValueError, csv.Error):
+        return False
+    return False
+
+
+def _fills(pdata, tokenizer, row, n: int, length: int, loop: str, shape: Optional[str],
+           train_on: str) -> bool:
+    """Whether ``row`` is kept by the run's builder with ``length`` tokens in a pass."""
+    if loop == "classic":
+        from poros.train.datasets import format_example
+
+        if not any(k in row for k in ("messages", "conversations", "conversation",
+                                      "instruction", "text", "content")):
+            return False  # the classic loop's fallback (every string): no evidence
+        ids = tokenizer(format_example(row, tokenizer), truncation=True,
+                        max_length=length)["input_ids"]
+        return len(ids) >= length
+    if shape == "pairs":
+        both = pdata.pair_items(tokenizer, row, n, length=length)
+        return both is not None and max(len(d.tokens) for d in both) >= length
+    if shape == "chats":
+        item = pdata.chat_item(tokenizer, row, n, train_on=train_on, length=length)
+        return item is not None and len(item.tokens) >= length
+    item = pdata.text_item(tokenizer, row, n, length=length)
+    return len(item.tokens) >= length
+
+
 def _in_folder(folder: Path) -> list[Path]:
     """The files of a folder a run would read, that can be counted here; none if it reads none."""
     try:

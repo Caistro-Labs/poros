@@ -2,7 +2,7 @@
 or unknown (with why), and the fit verdict the preflight reads (``poros.preflight.fit``).
 Torch-free."""
 
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001
 
 import dataclasses
 from typing import TYPE_CHECKING, Optional
@@ -13,22 +13,32 @@ from poros.core.card import (
     card_refusal,
     fused_rank_reason,
 )
-from poros.core.config import ssd_cache_bytes, train_path
+from poros.core.arch_registry import registry_type
+from poros.core.compute import RUN_HEAD_CHUNK  # noqa: F401 -- the run head's chunk, here too
+from poros.core.compute import json_attention_softcap
+from poros.core.config import ssd_cache_bytes, train_path, trains_block_major
 from poros.core.env import under_agent
 from poros.core.schemas import Figure, PlanGpu, PlanOutput, PlanStore
 from poros.moe.arch import experts_silu
 from poros.plan import cells as _cells  # the receipt set, read at call time
 from poros.plan.estimate import (
+    _CROSS_GPU,
+    LOOPED_MODEL_TYPES,
+    TOKEN_MODEL_TYPES,
     _ceil1,
     _nf4_host_floor,
     _sizes,
+    _text,
     _unknown,
     _upper,
+    looped_estimate,
     moe_host_ram,
     moe_ssd_s_per_step,
     path_extra,
+    token_estimate,
 )
 from poros.plan.receipts import (
+    _BUDGET_MATCH,
     _OTHER_GPU,
     _RECEIPT_DEFAULTS,
     _RECEIPT_VALUES,
@@ -46,6 +56,8 @@ from poros.plan.receipts import (
     _ignored,
     _no_path_run,
     _no_run,
+    _one_layer,
+    _sizes_to_free,
     bound,
     nearest,
     rope_head_dim,
@@ -99,6 +111,7 @@ def make_plan(
     model_config: Optional[dict] = None,
     host_free_gib: Optional[float] = None,
     probe=None,
+    looped_attention: Optional[str] = None,
 ) -> PlanOutput:
     if gpu is not None and gpu.unified:
         from poros.metal.plan import unified_plan
@@ -113,12 +126,22 @@ def make_plan(
     if twin is not None:  # no receipt names it (a local folder, a fine-tune): its twin's plan it
         p = make_plan(cfg.model_copy(update={"model_name_or_path": twin}), model_type=model_type,
                       support=support, entry=entry, gpu=gpu, download=download,
-                      model_config=model_config, host_free_gib=host_free_gib, probe=probe)
+                      model_config=model_config, host_free_gib=host_free_gib, probe=probe,
+                      looped_attention=looped_attention)
         note = f"planned from the receipts of {twin}: {cfg.model_name_or_path} has its shapes"
         return p.model_copy(update={"model": cfg.model_name_or_path,
                                     "warnings": [*p.warnings, note]})
     cfg = cfg.model_copy()  # what a CUDA run of it trains: config.json says, or its model_type
-    cfg.apply_cuda_defaults(model_config or ({"model_type": model_type} if model_type else None))
+    said = model_config or ({"model_type": model_type} if model_type else None)
+    cfg.apply_cuda_defaults(said)
+    from poros.core import config as core_config
+
+    if (not core_config.VISIT_MAJOR_ENABLED and core_config._looped(said)
+            and trains_block_major(cfg)):
+        # a looped decoder's block-major path is refused before any run (sequential_reason:
+        # its visit-major loop is off), so no figure of that loop is ever planned: it is planned
+        # as the sequential loop, the one it can train (the train card refuses the setting first)
+        cfg = cfg.model_copy(update={"path": "sequential"})
     if (entry == "dense" and gpu is not None and cfg.offload_embeddings_and_head is None
             and cfg.freeze_embeddings and cfg.freeze_lm_head
             and card_refusal(cfg, gpu) is None):  # a refused card: no table decision to plan
@@ -127,10 +150,52 @@ def make_plan(
             return make_plan(cfg.model_copy(update={"offload_embeddings_and_head": on}),
                              model_type=model_type, support=support, entry=entry, gpu=gpu,
                              download=download, model_config=model_config,
-                             host_free_gib=host_free_gib, probe=probe)
+                             host_free_gib=host_free_gib, probe=probe,
+                             looped_attention=looped_attention)
+
+        release = as_released(cfg)
+        if not release and not rows_reach(cfg):
+            # a cap the rows may not reach: the tables go where the release puts them, on its
+            # figures and rule; the plan is then this run's own at that placement
+            decided = make_plan(released(cfg), model_type=model_type, support=support,
+                                entry=entry, gpu=gpu, download=download,
+                                model_config=model_config, host_free_gib=host_free_gib,
+                                probe=probe, looped_attention=looped_attention)
+            moved = decided.offload_reason is not None
+            chosen = tables(moved)
+            if moved:
+                chosen = chosen.model_copy(update={
+                    "offload_reason": decided.offload_reason, "warnings": [
+                        *chosen.warnings, f"offload_embeddings_and_head: on, as a run decides "
+                                          f"it: {decided.offload_reason}"]})
+            if (decided.fits is False) != (chosen.fits is False):  # the release's verdict
+                chosen = chosen.model_copy(update={
+                    "fits": False if decided.fits is False else None,
+                    "fit_basis": decided.fit_basis})
+            return chosen
+        from poros.preflight.fit import measured_short
+
+        def roomy(p: PlanOutput, on: bool) -> bool:  # a measured run of the placement too
+            return leaves_headroom(p) and not measured_short(
+                cfg.model_copy(update={"offload_embeddings_and_head": on}), p, model_config)
 
         on_gpu = tables(False)
         if not over_card(on_gpu):
+            if on_gpu.fits is True or release or roomy(on_gpu, False):
+                return on_gpu
+            # within the card but short of its headroom: in host RAM where that restores it
+            off = tables(True)
+            if (roomy(off, True) and off.host_fits is not False
+                    and _holds_less(off, on_gpu)):
+                # the estimate's own shortfall is said as before; a measured run's alone, as such
+                by = "an estimate" if not leaves_headroom(on_gpu) else ("a measured run hit its "
+                                                                        "card's ceiling or")
+                cause = (f"with them on the GPU {by} leaves less than "
+                         f"{headroom_gib(gpu):.1f} GiB of this GPU's memory")
+                why = ("the check keeps the embedding table and LM head in host RAM to leave GPU "
+                       f"memory for training: {cause}")
+                return off.model_copy(update={"offload_reason": why, "warnings": [
+                    *off.warnings, f"offload_embeddings_and_head: on, as a run decides it: {why}"]})
             return on_gpu
         off = tables(True)
         if off.fits is False and on_gpu.fits is not True and off.host_fits is not False:
@@ -140,6 +205,15 @@ def make_plan(
                 f"with the embedding table and LM head in host RAM it would not fit "
                 f"({off.fit_basis}), and on the GPU they hold more")})
         if off.host_fits is False or (over_card(off) and not _holds_less(off, on_gpu)):
+            return on_gpu  # it holds no less there (the release's rule)
+        if release:  # the release moved them here, an unknown figure in host RAM too
+            pass
+        elif off.peak_vram_allocated.value is None:
+            return on_gpu  # nothing sizes it in host RAM
+        elif on_gpu.fits is False and not (off.fits is True or not over_card(off)):
+            # refused with them on the GPU by a measured run, and not shown within the card in
+            # host RAM: the refusal stands (a lower estimate past the card never lifts a measured
+            # verdict)
             return on_gpu
         # in host RAM it fits; or, where an estimate puts the run past the card either way, it
         # holds less there: the run least likely to stop at its first step (the same bits)
@@ -157,13 +231,42 @@ def make_plan(
     # the card's capability: a rank whose fused kernels do not fit it plans the compute a run
     # there takes (PEFT's modules, or the reference experts)
     cap = card_capability(gpu)
-    fit = dict(cap=cap, rope_head_dim=rope_head_dim(model_config, model_type))
-    req = Request.of(cfg, entry, silu_experts=silu, triton=triton, **fit) if entry else None
+    from poros.moe.carried import declares_visits
+
+    fit = dict(cap=cap, rope_head_dim=rope_head_dim(model_config, model_type),
+               # the run's resolved attention kernel and loss: a receipt is of the run that took
+               # the same (legacy receipts: math attention, the loss each family took then)
+               attention=attention_kernel(cfg, model_config, gpu) if entry == "dense" else "math",
+               loss=softcap_loss(cfg, model_config),
+               # the rows a pass the caller says its loop takes: a receipt stands for a run of
+               # the same shape (cells._recipe_shape); the head below, once the compute is known
+               pair=_run_shape(cfg, model_config, gpu)[1] if _told(cfg) else None,
+               looped=bool(model_type) and declares_visits(model_type),
+               # the mode the trainer's decision gave this start (poros train's, from the
+               # checkpoint it opens and whether it replaces its folder), else the switch
+               looped_attention=looped_attention_mode(looped_attention))
+    release = as_released(cfg)  # the release's receipts, matched by the fields it had
+    peft = _peft_for(cfg, model_config, gpu, entry, triton)
+    req = (Request.of(cfg, entry, silu_experts=silu, triton=triton, peft=peft, **fit)
+           if entry else None)
     # The path's own receipts plan it; without one at these settings, the sequential loop's
     # figures at them plus what the path holds on top (path_extra), as estimates.
     seq_req = (Request.of(cfg.model_copy(update={"path": "sequential"}), entry, silu_experts=silu,
-                          triton=triton, **fit)
+                          triton=triton, peft=peft, **fit)
                if entry and path != "sequential" else None)
+    if model_config:  # the run's own config.json: what a receipt of this model's head was
+        from poros.plan.receipts import note_capped
+
+        note_capped(cfg.model_name_or_path, _softcap_of(model_config))
+    if not release and _told(cfg):  # the head the run takes, as a receipt keys it (_head_key)
+        req, seq_req = (dataclasses.replace(r, head=_head_key(cfg, model_config, gpu, r))
+                        if r is not None else None for r in (req, seq_req))
+    if release:  # the settings b7df188e1 had none of read as it ran them
+        looped = softcap_loss(cfg.model_copy(update={"chunked_softcap_loss": False}),
+                              model_config)
+        req, seq_req = (dataclasses.replace(r, host_inputs=False, attention="math", loss=looped,
+                                            released=True)
+                        if r is not None else None for r in (req, seq_req))
     extra = path_extra(cfg, model_config, gpu, entry) if seq_req else None
     # Inkling 2 Mini's experts as the run will hold them, judged from what is in hand
     from poros.moe.inkling2.formats import expected
@@ -174,8 +277,9 @@ def make_plan(
             "peak_host_ram": extra.host} if extra else {}
     via_seq: set[str] = set()  # figures the sequential loop's receipts stood in for
     unfused: set[str] = set()  # figures PEFT-module receipts stood in for (fused_compute)
-    off_default = [f for f in _RECEIPT_DEFAULTS if getattr(cfg, f) not in _RECEIPT_VALUES.get(
-        f, (type(cfg).model_fields[f].default,))]
+    off_default = [f for f in _RECEIPT_DEFAULTS + (RELEASE_ONLY_DEFAULTS if release else ())
+                   if getattr(cfg, f) not in _RECEIPT_VALUES.get(
+                       f, (type(cfg).model_fields[f].default,))]
 
     def cells(name: str, r: Optional[Request] = None) -> tuple[list[dict], list[dict]]:
         """(same config on any GPU, same config on this GPU) for one figure."""
@@ -234,6 +338,10 @@ def make_plan(
 
     def receipt_figure(name: str, unit: str, r: Optional[Request] = None) -> Figure:
         same, here = cells(name, r)
+        if name.startswith("peak_vram") and gpu and r is not None and _sizes_to_free(r):
+            f = by_budget(name, r, same, here)
+            if f is not None:
+                return f
         grown = name.startswith("peak_vram") and here and _grows_request(r or req)
         if grown and not all(_card_matches(c, gpu) for c in here):
             return card_grown(name, unit, here)
@@ -252,6 +360,58 @@ def make_plan(
             return _unknown(unit, _no_run(req, gpu))
         return _unknown(unit, "no measured run of this config"
                         + (" on this GPU" if same else ""))
+
+    budgeted: list = []
+
+    def by_budget(name: str, r: Request, same: list[dict], here: list[dict]
+                  ) -> Optional[Figure]:
+        """A run whose expert cache grows to the VRAM its card leaves (_sizes_to_free), from its
+        receipts that record the VRAM their run could hold, held-back runs too: the one with the
+        most, at most this card's free (_BUDGET_MATCH), measured for this card. With less free
+        than every one: the least's peak, no smaller a cache than this run's, an estimate;
+        measured where that cache was one layer (the least any of the model's runs held) and the
+        peak is past the free VRAM: it holds no less. A card of another name with no receipt of
+        its own: a held-back run so chosen, as an estimate carried across cards (_CROSS_GPU)."""
+        if off_default:  # no receipt ran these settings: the base logic says so
+            return None
+        held = [c for c in _cells.HELD_BACK if name in c["fields"]
+                and r.matches(c["key"], ignore=_ignored(name, r.path))]
+        mine = [c for c in held if _norm(c["key"]["gpu"]) == _norm(gpu.name)]
+        runs = [c for c in here + mine if "vram_budget" in c["fields"]]
+        cross = not runs
+        if cross:
+            runs = [c for c in same + held if "vram_budget" in c["fields"]]
+        if not runs:
+            return None
+        free = _card_free(gpu)
+        budget = lambda c: c["fields"]["vram_budget"]["value"]  # noqa: E731
+        under = [c for c in runs if budget(c) <= free + _BUDGET_MATCH]
+        if under:
+            top = max(map(budget, under))
+            c = max((c for c in under if budget(c) == top),
+                    key=lambda c: c["fields"][name]["value"])
+            grows = " expands into the remaining memory" if free > top + _BUDGET_MATCH else ""
+        else:
+            c = min(runs, key=lambda c: (budget(c), -c["fields"][name]["value"]))
+            grows = " stays no larger"
+        f = c["fields"][name]
+        said = f"peak from {c['id']} at a {budget(c)} GiB GPU budget" + (
+            f": with {free} GiB free, the expert cache{grows}" if grows else "")
+        if cross:  # another card's run: only a held-back one, its VRAM peaks as estimates
+            if not c.get("memory_held_back"):
+                return None
+            budgeted.append((name, r))
+            return Figure(source="estimated", value=round(f["value"] * _CROSS_GPU, 3),
+                          unit=f["unit"], receipt=f["receipt"],
+                          method=f"{said}; scaled by {_CROSS_GPU}x from {c['key']['gpu']}")
+        if under and not (grows and c.get("memory_held_back")):
+            return Figure(source="measured", **f)
+        if under:
+            return Figure(source="measured", **{**f, "method": said})
+        if _one_layer(c) and f["value"] > free:
+            return Figure(source="measured", **f)
+        budgeted.append((name, r))  # vram: this run's own receipt, never a bound's
+        return Figure(source="estimated", **{**f, "method": said})
 
     def card_grown(name: str, unit: str, here: list[dict]) -> Figure:
         """A run whose expert cache grows to this card, measured here with another free VRAM
@@ -278,18 +438,21 @@ def make_plan(
         """This GPU's receipt of this config, else the lowest upper bound any receipt of the
         model gives (_upper), else the sequential loop's figure, unsized."""
         exact = receipt_figure(name, "GiB", req)
-        if exact.source == "measured" or req is None or off_default:
+        if exact.source == "measured" or req is None or off_default or (name, req) in budgeted:
             return exact
-        bounds = [u for c in _highest_of_repeats(_cells.here(gpu.name if gpu else None), name)
-                  if (u := _upper(name, req, c, sizes, gpu, lift))]
+        bounds = [(*u, c["id"]) for c in _highest_of_repeats(
+                      _cells.here(gpu.name if gpu else None), name)
+                  if (u := _upper(name, req, c, sizes, gpu, lift,
+                                  as_released=as_released(cfg)))]
         if not bounds:
             return figure(name, "GiB")
-        value, method, receipt, lifted = min(bounds, key=lambda b: b[0])
+        value, method, receipt, lifted, bound_by[name] = min(bounds, key=lambda b: b[0])
         if lifted:
             via_seq.add(name)
         return Figure(value=round(value, 3), unit="GiB", source="estimated", method=method,
                       receipt=receipt)
 
+    bound_by: dict = {}  # the cell each figure's upper bound is taken from
     alloc = vram("peak_vram_allocated")
     reserved = vram("peak_vram_reserved")
     # blocks kept on the GPU (resident_blocks): no receipt ran any, so each figure grows by their
@@ -298,6 +461,23 @@ def make_plan(
     hold = _resident_hold(cfg, entry, sizes)
     if hold is not None:
         alloc, reserved = (_with_resident(f, hold) for f in (alloc, reserved))
+    # a family measured at long rows: the estimate calibrated on those runs, where it is lower
+    # than the receipts' bound (poros.plan.estimate.token_estimate, looped_estimate)
+    attention = looped_attention_mode(looped_attention)  # a looped decoder's, as given
+    # (no calibration run kept resident blocks: with them, the receipts' figure, which counts
+    # their weights, stands)
+    calibrated = (_calibrated(cfg, entry, model_config, sizes, req, path, extra, gpu,
+                               attention)
+                  if hold is None and not as_released(cfg) else None)
+    # the lower of the two; but a receipts' bound from a run whose head or rows a pass differ
+    # from this run's bounds another shape: the estimate of this run's own stands (an exact
+    # receipt of this config, measured, is never replaced)
+    if calibrated is not None and alloc.source != "measured" and (
+            alloc.value is None or calibrated.value < alloc.value
+            or _receipt_shape(bound_by.get("peak_vram_allocated"))
+            != _run_shape(cfg, model_config, gpu, req)):
+        alloc = calibrated
+        via_seq.discard("peak_vram_allocated")
     s_step = figure("s_per_step", "s")
     load = figure("load_time", "s")
     steps = cfg.max_steps if cfg.max_steps > 0 else None
@@ -324,7 +504,7 @@ def make_plan(
     elif alloc.value is not None:
         free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
         room = f"{free} GiB {'free' if gpu.free_gib is not None else 'total'}"
-        if alloc.value > free and estimated:  # an upper bound: it may not fit, it warns
+        if alloc.value > free and estimated:  # an estimate: it may not fit, it warns
             basis = f"allocated peak, at most {alloc.value} GiB, may not fit {room}"
         elif alloc.value > free:
             fits, basis = False, f"allocated peak {alloc.value} GiB > {room}"
@@ -362,7 +542,7 @@ def make_plan(
             fits, basis = False, hold.said(free, gpu.free_gib is not None)
 
     def held(est: Figure) -> Figure:  # + the block inputs efficient keeps in host RAM
-        if extra is None or not extra.host:
+        if extra is None or not extra.host or est.value is None:  # unknown stays unknown
             return est
         return est.model_copy(update={"value": _ceil1(est.value + extra.host),
                                       "method": f"{est.method}; + {extra.host:.2f} GiB "
@@ -391,7 +571,8 @@ def make_plan(
                 first = make_plan(cfg.model_copy(update={"path": "efficient"}),
                                   model_type=model_type, support=support, entry=entry, gpu=gpu,
                                   model_config=model_config, host_free_gib=host_free_gib,
-                                  probe=probe).peak_vram_reserved.value
+                                  probe=probe,
+                                  looped_attention=looped_attention).peak_vram_reserved.value
                 if first is not None:
                     free = _card_free(gpu)
                     cache = max(0.0, free - max(3.0, 0.2 * free) - first)
@@ -430,6 +611,29 @@ def make_plan(
         host_fits, host_floor = False, floor
         host_basis = (f"the frozen layers in NF4 alone take {floor} GiB of host RAM (config.json: "
                       f"the streamed base stays there), > {host_free_gib} GiB available")
+    # the sequential loop's saved block inputs in host RAM: an estimate on top of the figure (or,
+    # where none sizes it, of the frozen layers' floor). It places them and it warns; the verdict
+    # above, the release's, is the only one that refuses
+    parked, host_warning = (0.0 if release else parked_inputs_gib(cfg, req, sizes)), None
+    if parked and host_fits is not False and not (host.value is not None
+                                                  and host.source == "measured"):
+        # (a measured figure is a run with its inputs in host RAM already: nothing to add)
+        base = host.value if host.value is not None else floor
+        if base is not None:
+            at = ("the length its rows reach" if rows_reach(cfg)
+                  else f"the max_seq_length cap ({cfg.max_seq_length:,}): shorter rows park less")
+            host = Figure(
+                value=_ceil1(base + parked), unit="GiB", source="estimated",
+                receipt=host.receipt or "config.json",
+                method=(f"{host.method if host.value is not None else 'the frozen layers in NF4'}"
+                        f"; + {parked:.2f} GiB of saved block inputs in host RAM, at {at}"))
+            if host_free_gib is not None and host.value > host_free_gib:
+                host_fits = None  # it may not fit: a warning, never a refusal
+                host_basis = INPUTS_PAST_HOST.format(gib=host.value, free=host_free_gib)
+                host_warning = host_basis
+            elif host_free_gib is not None:
+                host_basis = (f"peak host RAM {host.value} GiB <= {host_free_gib} GiB available "
+                              "(an estimate)")
 
     warnings = [f"receipt {c['id']} ({k}): {v}" for c in caveats or here or same[:1]
                 for k, v in c["host"].items()]
@@ -454,6 +658,8 @@ def make_plan(
         warnings.append("store ssd streams MoE experts; this model is not on the MoE path, "
                         "so `poros train` will refuse it (dense SSD streaming is not "
                         "in this release)")
+    if host_warning:
+        warnings.append(host_warning)
     if format_note:
         warnings.append(format_note)
     if support == "user_asserted":
@@ -463,11 +669,13 @@ def make_plan(
                         "before the download (E_GPU_UNSUPPORTED)")
     if req is not None and cap is not None:  # the rank's kernels past this card: what runs instead
         if req.entry == "dense" and not req.fused_compute and \
-                Request.of(cfg, entry, silu_experts=silu, triton=triton).fused_compute:
+                Request.of(cfg, entry, silu_experts=silu, triton=triton,
+                           peft=peft).fused_compute:
             why = fused_rank_reason(cap, cfg.lora_rank, head_dim=fit["rope_head_dim"])
             warnings.append(f"{why} ({gpu.name}): planned on PEFT's modules, as a run there takes")
         if req.entry == "moe" and req.moe_compute == "reference" and \
-                Request.of(cfg, entry, silu_experts=silu, triton=triton).moe_compute == "fused":
+                Request.of(cfg, entry, silu_experts=silu, triton=triton,
+                           peft=peft).moe_compute == "fused":
             why = fused_rank_reason(cap, cfg.lora_rank, entry="moe")
             warnings.append(f"{why} ({gpu.name}): planned on the reference expert compute, as a "
                             "run there takes")
@@ -479,6 +687,13 @@ def make_plan(
         names = {"s_per_step": "speed", "peak_host_ram": "host RAM", "load_time": "load time"}
         what = " and ".join(names[k] for k in names if k in via_seq) or "figures"
         warnings.append(PATH_NOTE_GUIDE.format(path=path, what=what))
+    from poros.core.compute import linear_attention_hint
+
+    # a dense Qwen3.5 model's linear attention at this length on a CUDA GPU: a note, never a figure
+    hint = linear_attention_hint(cfg, model_type=model_type,
+                                 cuda=gpu is not None and not gpu.unified)
+    if hint is not None:
+        warnings.append(hint)
     return PlanOutput(
         model=cfg.model_name_or_path, model_type=model_type, support=support, entry=entry,
         gpu=gpu, path=path, path_reason=cfg.path_reason, fits=fits, fit_basis=basis,
@@ -493,6 +708,588 @@ def make_plan(
         nearest=(nearest(req, gpu) or (nearest(seq_req, gpu) if seq_req else None))
         if req and fits is None else None,
     )
+
+
+#: The measured runs the long-row estimates are calibrated on (an RTX 4090's).
+CALIBRATION_RECEIPT = "docs/validation/long_rows/rtx4090_calibration.json"
+#: The card those runs ran on: the estimate is the same on any card, and says which one measured it.
+CALIBRATION_CARD = "RTX 4090"
+#: The saved block inputs in host RAM put an
+#: estimate of the host RAM past what is available. A warning, never a refusal.
+INPUTS_PAST_HOST = ("estimated peak host RAM with saved block inputs is {gib} GiB, above the "
+                    "{free} GiB available; it may run out of host RAM")
+
+
+def rows_reach(cfg: "PorosConfig") -> bool:
+    """Whether the length ``cfg`` plans at is one its rows are known to reach: poros train proved
+    exactly that max_seq_length reached (PorosConfig._reached_length: a row its builder keeps,
+    tokenized, fills it). Anything else is a cap: batches pad to their own longest row, which may
+    be far shorter."""
+    return getattr(cfg, "_reached_length", None) == cfg.max_seq_length
+
+
+#: Settings b7df188e1 planned only at their default (_RECEIPT_DEFAULTS then): any other value
+#: left every figure unknown. The release's plan (as_released) keeps that.
+RELEASE_ONLY_DEFAULTS = ("offload_suffix_inputs_to_cpu",)
+
+
+def as_released(cfg: "PorosConfig") -> bool:
+    """Whether ``cfg`` is planned on the release's figures and rules (b7df188e1: no calibrated
+    figure, the receipts' bounds as it took them, no headroom move): how the check decides the
+    path and the tables of a run planned at a cap its rows may not reach (released)."""
+    return bool(getattr(cfg, "_as_released", False))
+
+
+def released(cfg: "PorosConfig") -> "PorosConfig":
+    """A copy of ``cfg`` planned as the release planned it (as_released)."""
+    c = cfg.model_copy()
+    c._as_released = True
+    return c
+
+
+def parked_inputs_gib(cfg: "PorosConfig", req, sizes) -> float:
+    """The sequential loop's saved block inputs (fp32), every block's, that a run with them in
+    host RAM parks there, GiB, at ``cfg``'s length; 0 for any other run."""
+    from poros.core.compute import pass_rows
+
+    if req is None or not req.host_inputs or sizes is None:
+        return 0.0
+    # the rows a pass parks: a pair recipe's chosen and rejected both
+    return (-(-sizes.layers // (req.block_size or 4)) * pass_rows(cfg)
+            * cfg.max_seq_length * sizes.h * 4) / 2**30
+
+
+#: The GPU memory a decided placement leaves free beyond its estimate: the larger of this share of
+#: the card and HEADROOM_MIN_GIB. Measured (RTX 4090, Qwen3.8-27B): reserved exceeded allocated by
+#: up to 2.48 GiB (sequential 4,096 with the tables in host RAM: 14.44 against 11.96), and with
+#: the tables on the GPU at 4,096 the card ran at 98% (21.44 GiB allocated, 22.96 reserved,
+#: nvidia-smi 24,074 of 24,564 MiB).
+HEADROOM_SHARE, HEADROOM_MIN_GIB = 0.10, 2.0
+
+
+def headroom_gib(gpu: Optional[PlanGpu]) -> float:
+    """The headroom a decided placement leaves on ``gpu`` (HEADROOM_SHARE, HEADROOM_MIN_GIB)."""
+    return max(HEADROOM_MIN_GIB, HEADROOM_SHARE * (gpu.total_gib if gpu is not None else 0.0))
+
+
+def leaves_headroom(p: PlanOutput) -> bool:
+    """Whether ``p`` fits with the headroom to spare: a measured run (or one no smaller's) says it
+    fits, however tight it ran (it is the authority for its own cell); else an allocated estimate
+    at most the free memory less headroom_gib, and no reserved figure past the free memory."""
+    if p.fits is True:
+        return True
+    if p.fits is False or p.gpu is None or p.peak_vram_allocated.value is None:
+        return False
+    free = p.gpu.free_gib if p.gpu.free_gib is not None else p.gpu.total_gib
+    reserved = p.peak_vram_reserved.value
+    # the margin stands on a measured or calibrated figure only: an upper bound from receipts at
+    # other settings errs high already, and a margin on top of it would move runs that hold
+    margin = headroom_gib(p.gpu) if headroom_measured(p) else 0.0
+    return (p.peak_vram_allocated.value <= free - margin
+            and (reserved is None or reserved <= free))
+
+
+def headroom_measured(p: PlanOutput) -> bool:
+    """Whether ``p``'s allocated figure is one the headroom stands on: measured (a receipt of the
+    cell), or the calibrated estimate of a family measured at long rows (CALIBRATION_RECEIPT)."""
+    f = p.peak_vram_allocated
+    return (getattr(f, "source", None) == "measured"
+            or getattr(f, "receipt", None) == CALIBRATION_RECEIPT)
+
+
+def math_attention_runs(cfg: "PorosConfig", model_config: Optional[dict] = None,
+                        gpu: Optional[PlanGpu] = None) -> bool:
+    """Whether SDPA's math backend, which keeps every [heads, T, T] score matrix, computes the
+    run's full attention (attention_kernel)."""
+    return attention_kernel(cfg, model_config, gpu) == "math"
+
+
+def attention_kernel(cfg: "PorosConfig", model_config: Optional[dict] = None,
+                     gpu: Optional[PlanGpu] = None) -> str:
+    """The attention kernel a dense run takes: the run's own decision
+    (poros.core.compute.attention_choice), from the same inputs it reads after the load -- the
+    card's total memory, the length, rows a pass, the heads, deterministic,
+    memory_efficient_attention and whether the model runs SDPA. With no heads to read,
+    deterministic mode is taken as the math backend (an upper bound), else "torch". The one
+    place the plan asks this. A resume's: the kernel its checkpoint ran (resumed_compute)."""
+    own = _own_attention_kernel(cfg, model_config, gpu)
+    if getattr(cfg, "_resumed_attention", None) is None:
+        return own
+    # a resume restores the kernel its checkpoint ran, as RunCompute.keep_checkpoint_attention
+    # does (the same rule), whatever this card would choose
+    from poros.core.compute import restored_attention
+
+    kernel = restored_attention(
+        cfg._resumed_attention or None, own, deterministic=bool(cfg.deterministic),
+        sdpa=getattr(cfg, "attn_implementation", None) in (None, "sdpa"))
+    return own if kernel is None else kernel
+
+
+def _peft_for(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu],
+              entry: Optional[str], triton: Optional[bool]) -> Optional[bool]:
+    """Whether the plan takes PEFT as there for ``cfg``'s fused compute: a named card assumes it
+    (``triton`` True); this machine's card finds it (None: find_spec), and where a measured run
+    matches every other field (poros.preflight.fit.measured_rows: the calibrated shapes), PEFT's
+    import outcome as the loader meets it (peft_probe), so a PEFT that is found but does not
+    import plans the PEFT-modules compute the run takes."""
+    if triton is True or gpu is None or entry != "dense":
+        return triton
+    from poros.core.compute import triton_installed
+
+    if cfg.fused_compute is False or not triton_installed():
+        return False  # PEFT cannot change a compute that is not fused: nothing to probe
+    from poros.preflight.fit import measured_rows
+
+    if not measured_rows(cfg, gpu, entry, model_config):
+        return None
+    from poros.core.compute import peft_imports
+
+    return peft_imports()
+
+
+def resolved_request(cfg: "PorosConfig", model_config: Optional[dict],
+                     gpu: Optional[PlanGpu], model_type: Optional[str] = None,
+                     peft: Optional[bool] = None):
+    """A dense run's request as make_plan resolves it for ``gpu``: its fused compute as this
+    machine's Triton (a plan for a named card assumes it) and the card's capability decide, its
+    attention kernel and loss. What the measured-run coverage compares (poros.preflight.fit)."""
+    from poros.plan.receipts import Request
+
+    triton = None if gpu is not None and gpu.source != "spec" else True
+    return Request.of(cfg, "dense", triton=triton, peft=triton if peft is None else peft,
+                      cap=card_capability(gpu),
+                      rope_head_dim=rope_head_dim(model_config, model_type),
+                      attention=attention_kernel(cfg, model_config, gpu),
+                      loss=softcap_loss(cfg, model_config))
+
+
+def _own_attention_kernel(cfg: "PorosConfig", model_config: Optional[dict] = None,
+                          gpu: Optional[PlanGpu] = None) -> str:
+    """attention_kernel's choice for a run that resumes nothing."""
+    from poros.core.compute import attention_choice, pass_rows
+
+    try:
+        heads = int(_text(model_config)["num_attention_heads"]) if model_config else 0
+    except (KeyError, TypeError, ValueError):
+        heads = 0
+    if not heads:
+        return "math" if cfg.deterministic else "torch"
+    total = int(gpu.total_gib * 2**30) if gpu is not None and gpu.total_gib else None
+    return attention_choice(cfg, heads=heads, total_bytes=total, rows=pass_rows(cfg),
+                            sdpa=getattr(cfg, "attn_implementation", None) in (None, "sdpa"),
+                            dropout=float(_text(model_config).get("attention_dropout") or 0.0),
+                            attn_softcap=json_attention_softcap(model_config)
+                            ).kernel
+
+
+def softcap_loss(cfg: "PorosConfig", model_config: Optional[dict]) -> str:
+    """The loss a run's head takes: "chunked" (the soft-capped loss a chunk of rows at a time: a
+    looped decoder always, another soft-capped head where chunked_softcap_loss is set) or "full"
+    (the [tokens, vocabulary] logits and their cross-entropy, as every run before it)."""
+    s = _sizes(model_config)
+    if s is None:
+        return "full"
+    from poros.core.compute import head_loss_chunked
+
+    ran = getattr(cfg, "_resumed_loss", None)  # a resume keeps the loss its checkpoint ran
+    want = ran if ran is not None else bool(getattr(cfg, "chunked_softcap_loss", False))
+    # the trainer's rule (RunCompute.install_head_loss): a looped decoder's head is capped
+    looped = s.visits > s.layers
+    return ("chunked" if looped or head_loss_chunked(capped=bool(s.softcap), looped=looped,
+                                                     want=want) else "full")
+
+
+#: The placements the calibration runs trained at, by model (the rows of CALIBRATION_RECEIPT with
+#: an allocated peak; tests/test_plan_long_rows.py holds the two equal): (path, block_size,
+#: tables in host RAM, saved inputs in host RAM, tokens, attention kernel).
+MEASURED_PLACEMENTS = {
+    "qwen3.8-27b": (
+        ("efficient", 4, False, False, 512, "math"),
+        ("sequential", 4, False, False, 1024, "math"),
+        ("efficient", 4, False, False, 2048, "math"),
+        ("sequential", 4, True, False, 4096, "math"),
+        ("sequential", 1, True, True, 4096, "math"),
+        ("sequential", 1, True, True, 8192, "torch"),
+        ("sequential", 1, True, True, 8192, "efficient"),
+        ("sequential", 4, True, False, 4096, "efficient"),
+        ("efficient", 4, True, False, 2048, "math"),
+        ("sequential", 4, True, False, 8192, "efficient"),
+    ),
+}
+#: A quiet note where the check's figure is
+#: the calibrated estimate at a placement no run measured.
+NOT_MEASURED_HERE = "no measured run matches {placement}; memory usage is a calibrated estimate"
+
+
+def placement_note(cfg: "PorosConfig", p: PlanOutput, model_config: Optional[dict] = None
+                   ) -> Optional[str]:
+    """NOT_MEASURED_HERE where ``p``'s figure is the calibrated estimate (CALIBRATION_RECEIPT) and
+    no calibration run trained at ``cfg``'s placement; None otherwise."""
+    if getattr(p.peak_vram_allocated, "receipt", None) != CALIBRATION_RECEIPT:
+        return None
+    kernel = ("math" if math_attention_runs(cfg, model_config, p.gpu)
+              else "efficient" if cfg.deterministic else "torch")
+    here = (cfg.path or "efficient", cfg.block_size or 4, bool(cfg.offload_embeddings_and_head),
+            bool(cfg.offload_suffix_inputs_to_cpu), cfg.max_seq_length, kernel)
+    name = cfg.model_name_or_path.lower()
+    rows = next((v for k, v in MEASURED_PLACEMENTS.items() if k in name), ())
+    if here in rows:
+        return None
+    placement = (f"{here[0]}, block {here[1]}, tables {'in host RAM' if here[2] else 'on the GPU'}"
+                 f", saved inputs {'in host RAM' if here[3] else 'on the GPU'}, {here[4]} tokens, "
+                 f"{kernel} attention")
+    return NOT_MEASURED_HERE.format(placement=placement)
+
+
+#: The switch the looped decoder's attention reads (poros.moe.inkling2.modeling.ATTENTION_ENV),
+#: read here without importing the model.
+_LOOPED_ATTENTION_ENV = "POROS_INKLING_ATTENTION"
+# A looped decoder's estimate where its attention is fused (no [T, T]
+# term, no measured run).
+LOOPED_FUSED_HOW = ("estimated from config.json using eager calibration runs without attention's "
+                    "[T, T] term, which fused attention does not hold; no fused-kernel run is "
+                    "measured at this shape, so this figure warns instead of refusing and the run "
+                    "may stop on the opening step")
+
+
+def looped_attention_mode(given: Optional[str]) -> Optional[str]:
+    """The attention a looped decoder's run takes, as the plan judges it: the decision it is
+    given (``make_plan(looped_attention=...)``: poros train's, the trainer's own checks'), in
+    preference to the environment; given none, the switch as the process reads it (the model's
+    read-once value, ``modeling.attention_setting``, where the model is loaded in this process;
+    else the environment, which that read will see); None: not decided (the plan warns)."""
+    if given in ("eager", "fused"):
+        return given
+    import sys
+
+    modeling = sys.modules.get("poros.moe.inkling2.modeling")
+    if modeling is not None:
+        try:
+            return modeling.attention_setting()
+        except ValueError:  # a value the run refuses: not decided here
+            return None
+    import os
+
+    value = os.environ.get(_LOOPED_ATTENTION_ENV, "").strip().lower()
+    return value if value in ("eager", "fused") else None
+
+
+def _calibrated(cfg: "PorosConfig", entry: Optional[str], model_config: Optional[dict], sizes,
+                req, path: Optional[str], extra,
+                gpu: Optional[PlanGpu] = None,
+                attention: Optional[str] = None) -> Optional[Figure]:
+    """The allocated peak a family measured at long rows gives from config.json alone: a dense NF4
+    run of TOKEN_MODEL_TYPES on the fused compute (token_estimate), or a looped decoder
+    (looped_estimate, plus what a block-major path holds on top); None for any other run."""
+    if sizes is None or not model_config or cfg.quantization != "nf4":
+        return None
+    from poros.core.compute import pass_rows
+
+    # the rows a pass holds (a pair recipe's two): the run's attention choice reads the same
+    rows, length = pass_rows(cfg), cfg.max_seq_length
+    try:
+        kind = registry_type(_text(model_config))
+    except Exception:  # noqa: BLE001 -- no type: no calibration
+        kind = None
+    if sizes.visits > sizes.layers:  # a looped decoder, however it is routed
+        if kind not in LOOPED_MODEL_TYPES:
+            return None  # only Inkling 2 Mini's runs were measured: another looped model warns
+        value = looped_estimate(sizes, rows=rows, length=length,
+                                scores=attention != "fused")
+        if path != "sequential" and extra is not None:
+            value += extra.vram * 2**30
+        how = ("from config.json, calibrated on measured runs of this looped decoder: its fixed "
+               "part, expert-output reuse, saved visit inputs and attention's [T, T] terms; the "
+               "expert cache grows into what is left")
+        if attention == "fused":
+            how = LOOPED_FUSED_HOW
+    elif entry == "dense":
+        try:
+            kind = registry_type(_text(model_config))
+        except Exception:  # noqa: BLE001 -- no type: no calibration
+            return None
+        if kind not in TOKEN_MODEL_TYPES or req is None or not req.fused_compute or path is None:
+            return None
+        bf16 = str(_text(model_config).get("dtype") or model_config.get("torch_dtype")
+                   or model_config.get("dtype") or "") == "bfloat16"
+        # the head the caller says its loop takes (_head_of): a chunk of rows at a time, or
+        # every position's logits at once (poros.Run.forward_backward); a pair recipe two rows a
+        # pass
+        head = _effective_head(cfg, model_config, gpu, req)
+        # poros.Run's head, chunked or full (its block-major driver keeps the full logits)
+        ran = run_head_of(cfg, model_config, gpu) if _head_of(cfg) == "run" else None
+        chunked_ran = ran is not None and head == "run-chunked"
+        value = token_estimate(sizes, path=path, block=req.block_size or 4, rows=rows,
+                               length=length, grad_accum=cfg.gradient_accumulation_steps,
+                               rank=cfg.lora_rank, tables=not req.offload,
+                               host_inputs=req.host_inputs, fused=head != "full",
+                               chunk_rows=ran.chunk_rows if chunked_ran else None,
+                               head_bf16=bf16,
+                               head_weight_bytes=4 if chunked_ran else None,
+                               # the calibrated shape (the classic loop's chunked head, one row
+                               # a pass) keeps its fitted terms: its runs' peaks hold what that
+                               # head held; any other shape is charged what its head holds
+                               holds=(None if _fitted(cfg, head, rows)
+                                      else _head_holds(cfg, model_config, sizes, head, ran, req,
+                                                       path, rows * length)),
+                               math_attention=math_attention_runs(cfg, model_config, gpu))
+        how = (f"from config.json, calibrated on measured long rows of this family: what the run "
+               f"holds for good and its larger of a block's backward and the head ({path}, "
+               f"block {req.block_size or 4})")
+    else:
+        return None
+    head, _ = _run_shape(cfg, model_config, gpu, req)
+    pair = rows > 1  # the rows a pass (a pair's two, or a batch of two): calibrated on one
+    if (head, pair) != ("chunked", False):
+        # a shape no calibration run trained: its own estimate, never labelled calibrated (no
+        # headroom margin: leaves_headroom), only placing and warning
+        shape = " and ".join(([] if head == "chunked" else ["every position's logits at once"])
+                             + ([f"{rows} rows a pass"] if pair else []))
+        return Figure(value=round(value / 2**30, 3), unit="GiB", source="estimated",
+                      receipt="config.json", method=UNMEASURED_SHAPE.format(shape=shape, how=how))
+    how += f"; measured on an {CALIBRATION_CARD}, an estimate on any card"
+    return Figure(value=round(value / 2**30, 3), unit="GiB", source="estimated", method=how,
+                  receipt=CALIBRATION_RECEIPT)
+
+
+def _fitted(cfg: "PorosConfig", head: str, rows: int) -> bool:
+    """Whether the calibrated terms stand alone for ``cfg``'s head: the measured shape (the
+    classic loop's chunks, one row a pass: ``rows`` the pass's rows) on the measured load (NF4
+    with bf16 compute); any other shape or load is charged what its head holds (_head_holds)."""
+    return (head == "chunked" and rows == 1  # one row a pass, as every calibration run had
+            and cfg.quantization == "nf4" and str(cfg.torch_dtype) == "bfloat16")
+
+
+def head_tables(cfg: "PorosConfig", model_config: Optional[dict]) -> tuple:
+    """The (table_bf16, bf16_values) pairs the head may run with, as the run loads its table:
+    in its torch_dtype (the load casts to it, streamed_load), kept in bf16 when that is
+    bfloat16; its values bf16 ones then, or from an fp32 load of a checkpoint config.json says
+    is bf16 (unsaid: either)."""
+    load = str(getattr(cfg, "torch_dtype", None) or "bfloat16")
+    if load == "bfloat16":
+        return ((True, True),)
+    declared = str(_text(model_config or {}).get("dtype") or (model_config or {}).get(
+        "torch_dtype") or (model_config or {}).get("dtype") or "")
+    if load == "float32" and declared == "bfloat16":
+        return ((False, True),)
+    # the declaration does not settle it (a float16 or float32 checkpoint may hold bf16 values:
+    # the run's own equality check, DeviceHead.values_bf16, decides): both
+    return ((False, True), (False, False))
+
+
+def _head_holds(cfg: "PorosConfig", model_config: dict, sizes, head: str, ran, req,
+                path: str, tokens: int) -> int:
+    """What ``head`` holds at once on the run's path (poros.core.compute.head_holds, or the run
+    head's own RunHead.holds): its table offloaded or resident (the request's), uploaded for a
+    block-major update, its logits soft-capped (config.json), its table's dtype as the run loads
+    it (head_tables; where that is not known, the larger)."""
+    from poros.core.compute import head_holds
+
+    kw = dict(vocab=sizes.vocab, hidden=sizes.h, tokens=tokens, capped=bool(sizes.softcap),
+              offloaded=bool(req.offload), uploaded=bool(req.offload) and path != "sequential")
+    tables = head_tables(cfg, model_config)
+    if ran is not None:
+        return max(ran.holds(table_bf16=t, bf16_values=b, block_major=path != "sequential",
+                             **kw).total for t, b in tables)
+    loss = softcap_loss(cfg, model_config) == "chunked"
+    return max(head_holds(head, table_bf16=t, bf16_values=b, loss_chunked=loss, **kw).total
+               for t, b in tables)
+
+
+#: The method of an estimate for a run shape
+#: the calibration runs did not train (they took the classic loop's chunked head, one row a pass).
+UNMEASURED_SHAPE = ("estimate: no calibration run covered {shape}, so those bytes were added to "
+                    "the calibrated base rather than directly calibrated ({how})")
+
+
+def _head_of(cfg: "PorosConfig") -> str:
+    """The LM head the loop ``cfg``'s caller says it runs takes (PorosConfig._head): "chunked"
+    (the classic loop's fused head), "run" (poros.Run's, which poros.core.compute.head_choice
+    decides: _effective_head), or "full". Where no caller said: a recipe set on the config trains
+    through poros.Run ("run"); else the engine's own loop (PorosTrainer.train), "chunked"."""
+    told = getattr(cfg, "_head", None)
+    if told:
+        return told
+    return "run" if getattr(cfg, "recipe", None) not in (None, "auto", "classic") else "chunked"
+
+
+#: How far a plan's card total (GiB, as nvidia-smi or a card's spec gives it, rounded) may be
+#: from the card's exact bytes the run reads: a decision that flips within it takes the side
+#: that holds more (the full logits).
+_TOTAL_ROUNDING_GIB = 0.005
+
+
+def _softcap_of(model_config: Optional[dict]) -> bool:
+    """Whether config.json soft-caps the LM head's logits (final_logit_softcapping, in the text
+    config or at the top), read directly: no other dimension needed."""
+    from poros.core.compute import json_logit_softcap
+
+    return bool(model_config) and json_logit_softcap(model_config) is not None
+
+
+#: The output module's path in the model PEFT wraps, for a transformers class (no auto_map): a
+#: causal LM's head is ``lm_head`` (GPT-NeoX's ``embed_out``), and so is a conditional-generation
+#: class's in the transformers this release takes (5.20 to 5.22: its head moved to the top in
+#: 4.52). A model's own code names its own.
+_OUTPUT_BY_TYPE = {"gpt_neox": "embed_out"}
+_TRANSFORMERS_HEADS = ("ForCausalLM", "ForConditionalGeneration")
+
+
+def output_module(model_config: Optional[dict]) -> Optional[str]:
+    """The path of the LM head in the model the run's adapter wraps, from config.json's
+    architectures: ``lm_head`` for a transformers causal-LM or conditional-generation class
+    (``embed_out`` for GPT-NeoX); None where it is not known here (no architectures, another
+    kind of class, or the model's own code: its get_output_embeddings may be any module)."""
+    if not model_config or model_config.get("auto_map"):
+        return None
+    archs = model_config.get("architectures") or []
+    if not archs or not all(str(a).endswith(_TRANSFORMERS_HEADS) for a in archs):
+        return None
+    return _OUTPUT_BY_TYPE.get(str(model_config.get("model_type") or ""), "lm_head")
+
+
+def head_targets(targets, model_config: Optional[dict] = None) -> bool:
+    """Whether LoRA ``targets`` take the LM head, by PEFT's own rule on the head's path
+    (output_module): a string is a regular expression the whole path must match; a list names
+    modules by their path or its dotted tail. Where the path is not known here, any target
+    given may name it (a model's own code may call its head anything): the plan then takes the
+    full logits, which hold more."""
+    import re
+
+    path = output_module(model_config) if model_config is not None else "lm_head"
+    if not targets or targets == "all-linear":
+        return False  # unset is all-linear (the loader's), and PEFT's all-linear skips the head
+    if path is None:
+        return True  # its path not known: any target may be it, the side that holds more
+    if isinstance(targets, str):
+        try:
+            return re.fullmatch(targets, path) is not None
+        except re.error:
+            return False
+    return any(str(t) == path or path.endswith("." + str(t)) for t in targets)
+
+
+def run_head_inputs(cfg: "PorosConfig", model_config: Optional[dict],
+                    gpu: Optional[PlanGpu], total_bytes: Optional[int] = None):
+    """poros.core.compute.RunHeadInputs as the plan can know them for ``gpu``: what the run reads
+    from its loaded model (poros.train.compute.RunCompute.head_inputs), read here from config.json
+    and the config: a dense CUDA run; a chunked soft-capped loss; a head linear without a bias
+    (config.json names no head bias); frozen (freeze_lm_head, and no LoRA target taking it by
+    PEFT's rule); its table computing in fp32 (NF4's k-bit preparation casts it, or an fp32
+    model); the vocabulary; the card's total; the rows a pass (pass_rows: a Python first slice
+    larger than the config can only raise them, which moves the run to the chunked head, holding
+    less: the plan's are the side that holds more). A resume's checkpoint head reaches the plan
+    as chunked_head (poros.preflight.resume.adopt_recorded)."""
+    from poros.core.compute import RunHeadInputs, pass_rows
+
+    s = _sizes(model_config)
+    text = _text(model_config) if model_config else {}
+    return RunHeadInputs(
+        dense_cuda=bool(s is not None and not s.experts_nf4 and s.visits <= s.layers
+                        and gpu is not None and not gpu.unified and gpu.total_gib),
+        loss_chunked=softcap_loss(cfg, model_config) == "chunked",
+        linear_no_bias=not bool((text or {}).get("lm_head_bias")
+                                or (text or {}).get("head_bias")),
+        frozen=bool(cfg.freeze_lm_head) and not head_targets(cfg.lora_target_modules,
+                                                             model_config or {}),
+        table_fp32=cfg.quantization == "nf4" or cfg.torch_dtype == "float32",
+        vocab=int(s.vocab) if s is not None else 0,
+        total_bytes=total_bytes if total_bytes is not None else (
+            int(gpu.total_gib * 2**30) if gpu is not None and gpu.total_gib else None),
+        rows=pass_rows(cfg),
+        # a resume's head as its checkpoint ran it, where chunked_head leaves it to the record
+        pinned=(getattr(cfg, "_resumed_head", None)
+                if getattr(cfg, "chunked_head", None) is None else None))
+
+
+def run_head_of(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu]):
+    """poros.Run's head on ``gpu`` (poros.core.compute.run_head_decision, the run's own decision
+    from run_head_inputs). Where ``gpu``'s total is a rounded figure and the decision flips
+    within that rounding of the exact bytes the run reads, the side that holds more: the full
+    logits."""
+    from poros.core.compute import run_head_decision
+
+    def decided(total: Optional[int]):
+        return run_head_decision(cfg, run_head_inputs(cfg, model_config, gpu, total))
+
+    if gpu is None or not gpu.total_gib:
+        return decided(None)
+    low, high = (decided(int((gpu.total_gib + d) * 2**30))
+                 for d in (-_TOTAL_ROUNDING_GIB, _TOTAL_ROUNDING_GIB))
+    if low.kernel != high.kernel:  # on the line, within the card total's rounding
+        return low if low.kernel == "full" else high
+    return decided(int(gpu.total_gib * 2**30))
+
+
+def run_head(cfg: "PorosConfig", model_config: Optional[dict],
+             gpu: Optional[PlanGpu]) -> str:
+    """The head poros.Run takes for ``cfg`` on ``gpu`` (run_head_of): "chunked" or "full"."""
+    return run_head_of(cfg, model_config, gpu).kernel
+
+
+def _effective_head(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu],
+                    r=None) -> str:
+    """The head ``cfg``'s run computes, for its estimate: "chunked" (the classic loop's fused
+    head on the fused compute of a dense model whose logits are not soft-capped, or a chunked
+    soft-capped loss), "run-chunked" (poros.Run's chunked head, run_head), else "full"."""
+    told = _head_of(cfg)
+    if told == "run":
+        return "run-chunked" if run_head(cfg, model_config, gpu) == "chunked" else "full"
+    if told == "chunked":
+        from poros.core.compute import classic_head
+
+        loss = softcap_loss(cfg, model_config) == "chunked"
+        if loss and (r is None or r.entry != "dense"):
+            return "chunked"  # a looped decoder's chunked loss (its own head)
+        fused = r.fused_compute if r is not None else True
+        dense = r.entry == "dense" if r is not None else True
+        # the trainer's rule (DeviceHead.fused_dense_applies): the head a plain linear without
+        # a bias (no adapter on it, by PEFT's rule: run_head_inputs reads both as the run does;
+        # an NF4 run's table computes in fp32)
+        heads = run_head_inputs(cfg, model_config, gpu)
+        return classic_head(fused=dense and fused, capped=_softcap_of(model_config),
+                            loss_chunked=loss, plain=heads.linear_no_bias and heads.frozen)
+    return "full"
+
+
+def _head_key(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu],
+              r=None) -> str:
+    """The head a receipt of ``cfg``'s run keys (receipts._key_value's "head"): a chunked
+    soft-capped loss is keyed by the loss alone (Request.loss), its head "full", as every legacy
+    soft-capped or looped receipt reads; else _effective_head."""
+    if softcap_loss(cfg, model_config) == "chunked":
+        return "full"
+    return _effective_head(cfg, model_config, gpu, r)
+
+
+def _told(cfg: "PorosConfig") -> bool:
+    """Whether ``cfg``'s caller told the plan the loop it runs (tell_loop, tell_head, or a
+    recipe set): only then does a receipt's head and rows a pass key the match."""
+    return (getattr(cfg, "_head", None) is not None or getattr(cfg, "_loop", None) is not None
+            or getattr(cfg, "recipe", None) not in (None, "auto", "classic"))
+
+
+def _run_shape(cfg: "PorosConfig", model_config: Optional[dict] = None,
+               gpu: Optional[PlanGpu] = None, r=None) -> tuple[str, bool]:
+    """(the head ``cfg``'s run computes (_effective_head), a pair a pass) as its caller said."""
+    from poros.core.compute import pass_rows
+
+    return (_effective_head(cfg, model_config, gpu, r),
+            pass_rows(cfg) > cfg.per_device_batch_size)
+
+
+def _receipt_shape(cell_id: Optional[str]) -> tuple[str, bool]:
+    """(the head's shape, a pair a pass) of the run cell ``cell_id`` measured: a recipe's
+    certification run (its id "recipe-<key>-...") trained through poros.Run, every position's
+    logits at once, a pair recipe two rows a pass; every other receipt the classic loop's head."""
+    from poros.recipes import PAIRS
+    from poros.recipes.presets import DEFINED
+
+    if not cell_id or not cell_id.startswith("recipe-"):
+        return "chunked", False
+    keys = [r for r in DEFINED if cell_id.startswith(f"recipe-{r.key}-")]
+    r = max(keys, key=lambda r: len(r.key), default=None)
+    return "full", r is not None and r.loop in PAIRS
 
 
 def over_card(p: PlanOutput) -> bool:

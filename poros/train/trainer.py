@@ -27,6 +27,7 @@ The 5-line example must work verbatim:
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import sys
@@ -85,14 +86,9 @@ def _allocator_env_expandable() -> Optional[bool]:
     """None unless the environment configures torch's allocator (PYTORCH_ALLOC_CONF or
     PYTORCH_CUDA_ALLOC_CONF, its older name, not empty), whose choice then wins; else whether
     expandable segments are on in what torch reads: the first of its variables that is set."""
-    if not any(os.environ.get(name) for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")):
-        return None
-    for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
-        if name in os.environ:
-            said = dict(part.split(":", 1) for part in os.environ[name].replace(" ", "").split(",")
-                        if ":" in part)
-            return said.get("expandable_segments") == "True"
-    return None  # pragma: no cover - one of the two above is set
+    from poros.core.compute import allocator_env_expandable
+
+    return allocator_env_expandable()  # the plan's coverage reads the same
 
 
 def apply_expandable_segments(config: PorosConfig, device: torch.device) -> None:
@@ -205,6 +201,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         import uuid
 
         self._run_id = uuid.uuid4().hex[:16]
+        # a looped decoder's attention: what this construction was given to decide it from (an
+        # argument of from_pretrained, never the config), and its one decision
+        self._attention_start = AttentionStart()
+        self._inkling_choice: Optional[Dict[str, Any]] = None
         self._is_setup = False
         self.history = RunHistory()  # what the run has done so far (poros.train.progress)
         # A front end's progress sink (poros.train.reporting). None = the
@@ -230,6 +230,15 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         self._uncast_tables: List[nn.Parameter] = []
         self._compact_tables: Dict[int, torch.dtype] = {}
         self._witness: Optional[Any] = None
+        # the on-card check's record (poros.moe.card_check), for a carried MoE family asserted
+        self.card_check: Optional[Dict[str, Any]] = None
+        # the model_type of a carried MoE family built without that check: it takes no update
+        self._card_check_due: Optional[str] = None
+        # the asserted carried family the route read before the download (preflight.start.route)
+        self._routed_asserted: Optional[str] = None
+        # A looped decoder's visits on the Mac's layer manager (_setup_moe_on_metal); None for
+        # every other model, whose block loop runs each layer once a forward.
+        self._visit_runner: Optional[Any] = None
         # Block-major accumulation's walk of the sequential loop's random states: the CUDA
         # offset one dropout draw of a size moves on this device (poros.core.sequential_rng).
         self._rng_memo: Dict[Any, int] = {}
@@ -240,10 +249,19 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         # Which loop the updates ran: None before the first, then whether any ran block-major
         # (ran_path, the records' "ran_path").
         self._block_major_ran: Optional[bool] = None
+        # set by the block-major driver as its backward begins: an adapter's gradient can be
+        # written from then on (poros.Run resets it at each forward_backward and reads it)
+        self._adapter_grads_began = False
         # Block-major given up for the run: a draw its walk cannot follow (block_major.update).
         self._block_major_off = False
-        # path: efficient's host slabs for block inputs, made by the first update that needs them.
+        # path: efficient's host slabs for block inputs, made by the first update that needs them
+        # (the sequential loop's saved inputs share them: offload_suffix_inputs_to_cpu)
         self._boundary_offload: Optional[Any] = None
+        # the sequential loop's parked inputs by block, and the ones fetched a block ahead
+        self._seq_parked: Dict[int, Any] = {}
+        self._seq_fetched: Dict[int, Any] = {}
+        # a looped decoder's visit-major waiting gradients' host slabs (poros.train.visit_major)
+        self._visit_major_arena: Optional[Any] = None
         self._watchdog: Optional[Any] = None
         # The newest held-out score: (updates done when it was scored, its numbers). The
         # checkpoint saved after that many updates keeps it in eval.json (poros.train.evals).
@@ -270,6 +288,8 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         check_fit: bool = True,
         store: str = "ram",
         store_path: Optional[str] = None,
+        for_training: bool = True,
+        attention: Optional["AttentionStart"] = None,
         **kwargs: Any,
     ) -> "PorosTrainer":
         """Load model + attach LoRA + set up blockwise residency.
@@ -282,8 +302,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             lora_alpha: LoRA alpha scaling.
             lora_dropout: LoRA dropout rate. None: the config's (0.05).
             lora_target_modules: Target modules for LoRA (None = auto).
-            block_size: Layers resident per block (None = validated default 4,
-                not guessed from VRAM; memory<->speed knob, never affects parity).
+            block_size: Layers resident per block (None = validated default 4, which the
+                check lowers to 2 or 1 as its last step where the run would not leave the
+                GPU's headroom, saying why; a value you set is kept; memory<->speed knob, never
+                affects parity).
             config: Full PorosConfig (overrides individual args).
             store: Where a MoE model's quantized experts live: ``"ram"``
                 (pinned host RAM, default) or ``"ssd"`` (a ``.sss`` file under
@@ -303,6 +325,9 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             check_fit: On CUDA, refuse before the download when the plan says the
                 run cannot fit the GPU on any path it could take (``PorosVramError``, with
                 what would fit). False skips the check (``poros train --force``).
+            for_training: Whether this trainer will train. A carried MoE family run on its
+                user's assertion takes the on-card check first (``poros.moe.card_check``);
+                built with False (an evaluation, an export) it takes none and refuses an update.
             **kwargs: Additional config overrides.
 
         Returns:
@@ -359,7 +384,11 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                 )
                 config.model_name_or_path = model_name_or_path
 
+        config.tell_head("chunked")  # train()'s classic loop, unless its caller said otherwise
         trainer = cls(config)
+        trainer._for_training = for_training
+        if attention is not None:  # what a looped decoder's attention is decided from
+            trainer._attention_start = attention
         from poros import preflight
         from poros.core.env import quiet_hub_notice
 
@@ -411,26 +440,35 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             return trainer
 
         # Load model + attach adapters via PorosModel
-        poros_model = PorosModel.from_pretrained(
-            model_name_or_path,
-            quantization=quantization,
-            torch_dtype=config.torch_dtype,
-            lora_rank=lora_rank,
-            lora_alpha=lora_alpha,
-            lora_dropout=lora_dropout,
-            lora_target_modules=lora_target_modules,
-            lora_bias=config.lora_bias,
-            adapter_backend=config.adapter_backend,
-            revision=config.model_revision,
-            trust_remote_code=config.trust_remote_code,
-            attn_implementation=config.attn_implementation,
-            nf4_load_strategy=getattr(config, "nf4_load_strategy", "auto"),
-            loader=trainer._load_on_metal if trainer._metal else None,
-            # resident blocks are quantized straight onto the GPU and never take host RAM
-            resident=((config.block_size or _DEFAULT_BLOCK_SIZE, config.resident_blocks)
-                      if config.resident_blocks and trainer.device.type == "cuda" else None),
-            defer_table_cast=True,  # the tables are cast where they are placed (exact)
-        )
+        from poros.train.streamed_load import load_attempt
+
+        # one load attempt, one resolved commit: the snapshot poros train fetched for it (its
+        # decision at the load) or this load's own fetch, and never another attempt's
+        with load_attempt(model_name_or_path) as attempt:
+            revision = _load_revision(config, attempt)
+            poros_model = PorosModel.from_pretrained(
+                model_name_or_path,
+                quantization=quantization,
+                torch_dtype=config.torch_dtype,
+                lora_rank=lora_rank,
+                lora_alpha=lora_alpha,
+                lora_dropout=lora_dropout,
+                lora_target_modules=lora_target_modules,
+                lora_bias=config.lora_bias,
+                adapter_backend=config.adapter_backend,
+                revision=revision,
+                trust_remote_code=config.trust_remote_code,
+                attn_implementation=config.attn_implementation,
+                nf4_load_strategy=getattr(config, "nf4_load_strategy", "auto"),
+                loader=trainer._load_on_metal if trainer._metal else None,
+                # resident blocks are quantized straight onto the GPU and never take host RAM
+                resident=((config.block_size or _DEFAULT_BLOCK_SIZE, config.resident_blocks)
+                          if config.resident_blocks and trainer.device.type == "cuda" else None),
+                defer_table_cast=True,  # the tables are cast where they are placed (exact)
+            )
+        # what the loader that succeeded read: the streamed load's snapshot; none for the
+        # standard loader, whose commit the revision pinned below records
+        trainer._loaded_snapshot = attempt.loaded
         # Record the RESOLVED base revision for provenance: transformers
         # stamps the commit hash it actually loaded onto the config, which
         # covers the normal Hub-id path (the cache-snapshot path below also
@@ -478,6 +516,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         # Set up blockwise residency
         trainer._setup_blockwise_training()
         trainer.compute.install_dense()
+        trainer.compute.install_head_loss()
+        trainer.compute.install_attention()
+        trainer.compute.install_run_head()
+        trainer.compute.install_linear_attention()
 
         # Startup parity self-check. OFF by default -- the validated archs are
         # already validated 0.00e+00, so this is an internal regression tool
@@ -536,12 +578,19 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
         return trainer
 
-    def _load_on_metal(self) -> nn.Module:
+    def _load_on_metal(self, check: Optional[Callable[[Any], None]] = None) -> nn.Module:
+        """``check``: called with the resolved snapshot's folder (its small files), after its
+        revision is pinned and before the pack (the Mac MoE setup's: a looped decoder's bound)."""
         from poros.metal.load import fetch, load
 
         # poros_config.json keeps it, so a resume or a merged export can tell the base has moved.
-        self.config.model_revision = fetch(self.config)[2]
+        files, _, self.config.model_revision = fetch(self.config)
+        if check is not None:  # the same snapshot the load below packs: its revision is pinned
+            check(files)
         model = load(self.config, self.device)
+        from poros.metal.chunked import install
+
+        install(self, model)  # long rows: attention and the loss a chunk at a time, or as before
         if hasattr(model.poros_source, "mark_step"):  # the SSD store: recorded as CUDA's is
             self._sss_source = model.poros_source
         return model
@@ -647,11 +696,13 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
     # What close() lets go of: by name, set to None, [] or {} (anything it does not name it leaves).
     _CLOSE_NONE = ("_boundary_offload", "block_manager", "optimizer", "_lr_scheduler", "model",
                    "_peft_model", "_poros_model", "_sss_source", "_sss_probe", "keyed_rng",
-                   "_witness", "_prefetch_stream", "head", "compute", "_watchdog")
+                   "_witness", "_prefetch_stream", "head", "compute", "_watchdog",
+                   "_visit_runner")
     _CLOSE_LISTS = ("trainable_parameters", "static_trainable_params", "trainable_parameter_names",
                     "_retained_forward_blocks", "_uncast_tables", "_unreached_params",
                     "_sss_pass_shapes", "_remat_event_log")
-    _CLOSE_DICTS = ("block_trainable_params", "_compact_tables", "_rng_memo", "_signature_cache")
+    _CLOSE_DICTS = ("block_trainable_params", "_compact_tables", "_rng_memo", "_signature_cache",
+                    "_seq_parked", "_seq_fetched")
 
     def close(self) -> None:
         """Free what this trainer holds, now: an SSD store's reader threads, file descriptors and
@@ -706,7 +757,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def _fit_at_length(self) -> None:
+    def _fit_at_length(self, resume_from: Optional[str] = None) -> None:
         """The fit at ``max_seq_length`` as train() runs it: asked where the load deferred it (no
         length was set) or planned another length, decided as the load decides it. A path the
         run left to Poros is chosen again at this length (the path a load at this length
@@ -722,23 +773,32 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         if not getattr(self, "_fit_deferred", False) and seq == getattr(self, "_planned_seq", seq):
             return
         self._fit_deferred, self._planned_seq = False, seq
+        from pathlib import Path
+
         from poros.core.arch_registry import registry_type
-        from poros.plan.configs import read_model_config
+        from poros.plan.configs import read_config, read_model_config
         from poros.preflight import fit
 
         cfg = self.config
-        model_json = read_model_config(cfg.model_name_or_path, cfg.model_revision)
+        # the model's shape as this trainer's own load read it: the snapshot it fetched, not a
+        # cache's older file nor another load's; else the revision the load pinned
+        held = getattr(self, "_loaded_snapshot", None)
+        model_json = (read_config(Path(held) / "config.json") if held is not None
+                      else read_model_config(cfg.model_name_or_path, cfg.model_revision))
         tables = (cfg.offload_embeddings_and_head, cfg.offload_reason)
+        # a looped decoder's decided attention, given to its check; any other run: as before
+        looped = ({"attention": self._attention_for_checks(resume_from)}
+                  if getattr(self, "_inkling_choice", None) is not None else {})
         try:
             found = fit.check(cfg, fit.planner_here(
                 registry_type(model_json) if model_json else None, model_json,
-                entry=getattr(self, "_fit_entry", None)))
+                entry=getattr(self, "_fit_entry", None), **looped), may_lower_block=False)
         finally:  # placed at the load: whatever the check would choose now
             cfg.offload_embeddings_and_head, cfg.offload_reason = tables
-        if found.path is not None:
-            logger.warning("path: %s: %s", *found.path)
-        if found.warning:
-            logger.warning("may not fit: %s", found.warning)
+        # the same said set as the gate before the download (the tables stay where the load put
+        # them: none decided here)
+        fit.tell(found, cfg, logger.warning, check_host_ram=getattr(self, "_fit_host", True),
+                 tables_said=cfg.offload_reason)
         fit.refuse(found, check_fit=True,
                    check_host_ram=getattr(self, "_fit_host", True))
 
@@ -763,8 +823,11 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         # How the experts are held, decided once from the checkpoint and the setting, before the
         # checks size them and before anything downloads; recorded: checkpoints, adapter, export
         config.moe_expert_format, told = _expert_format(config)
+        self._decide_looped_attention()  # before the fit check judges its memory
+        looped = ({"attention": self._attention_for_checks()}  # a looped decoder's, decided
+                  if getattr(self, "_inkling_choice", None) is not None else {})
         moe_on_cuda(config, check_fit=check_fit, check_host_ram=check_host_ram,
-                    at_any_length=bool(getattr(self, "_fit_deferred", False)))
+                    at_any_length=bool(getattr(self, "_fit_deferred", False)), **looped)
         config.adapter_backend = "native"  # what save() writes is what ran
         ssd_options = None
         if config.store == "ssd":
@@ -790,21 +853,52 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         # by prepare_moe once the model's layers are known; else reference, for a reason
         compute = self.compute.moe_request()
         build = getattr(config, "_store_build_path", None)
-        model = load_moe_streamed(
-            config.model_name_or_path,
-            getattr(torch, config.torch_dtype),
-            trust_remote_code=config.trust_remote_code,
-            attn_implementation=config.attn_implementation,
-            revision=config.model_revision,
-            store=config.store,
-            store_path=config.store_path,
-            ssd_options=ssd_options,
-            store_options=config.store_options,
-            device=str(self.device),  # where "auto" quantizes: the training GPU
-            # a run folder's recorded store_path is only read (poros.stores.recorded_store)
-            build_path=build if config.store == "ssd" else None,
-            expert_format=told,
-        )
+
+        def load(folder: Any = None) -> Any:
+            # ``folder``: a slice the on-card check cut (poros.moe.card_check), loaded as the run
+            # loads, its own SSD store beside it
+            return load_moe_streamed(
+                config.model_name_or_path if folder is None else str(folder),
+                getattr(torch, config.torch_dtype),
+                trust_remote_code=config.trust_remote_code,
+                attn_implementation=config.attn_implementation,
+                revision=config.model_revision if folder is None else None,
+                store=config.store,
+                store_path=(config.store_path if folder is None or config.store != "ssd"
+                            else os.path.join(str(folder), "sss")),
+                ssd_options=ssd_options,
+                store_options=config.store_options,
+                device=str(self.device),  # where "auto" quantizes: the training GPU
+                # a run folder's recorded store_path is only read (poros.stores.recorded_store)
+                build_path=build if config.store == "ssd" and folder is None else None,
+                expert_format=told,
+            )
+
+        from poros.moe import card_check
+
+        # None for every run but an asserted carried family: the family the route read before
+        # the download (preflight.start.route), else read here
+        asserted = getattr(self, "_routed_asserted", None) or card_check.needed(config)
+        if asserted is not None and getattr(self, "_for_training", True):
+            self._check_on_card(asserted, load, compute, told)
+        elif asserted is not None:  # an evaluation or an export: no check, and no update
+            self._card_check_due = asserted
+        model = load()
+        if asserted is None:
+            # what loaded, against what was read before it: a carried family the check did not
+            # see (its config.json unread then) takes no update unchecked
+            from poros.core.arch_registry import carried_moe_types, registry_type
+
+            kind = registry_type(model.config)
+            if kind in carried_moe_types():
+                if getattr(self, "_for_training", True):
+                    from poros.core.errors import PorosStepCheckError
+
+                    card_check._close(model)
+                    del model
+                    raise PorosStepCheckError(card_check.NOT_SEEN.format(model_type=kind),
+                                              remediation=card_check.NOT_SEEN_FIX)
+                self._card_check_due = kind
         if hasattr(model, "_poros_expert_format"):  # what the load held them as, from its files
             config.moe_expert_format = model._poros_expert_format
         if build is not None and getattr(model, "_poros_store_path", None) == build:
@@ -815,11 +909,20 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         if model.config.name_or_path != config.model_name_or_path:
             # A Hub snapshot directory: save() pins its revision from the path.
             self._resolved_base_path = model.config.name_or_path
+        texts = self._attention_models(model)
+        if texts:  # a looped decoder: its attention, decided once for the run (here, or the check)
+            choice = self._inkling_attention(
+                "inkling2_loop", lambda: sorted({layer.self_attn.head_dim
+                                                 for text in texts for layer in text.layers}))
+            self.compute.take_default_attention(choice, texts)
         report = self.compute.prepare_moe(model, compute)
         for warning in report.warnings:
             logger.warning(warning)
         self.model = model
         self.compute.install_moe()
+        self.compute.install_linear_attention()  # a MoE Qwen3.5: the reference, recorded
+        self.compute.install_head_loss()
+        self.compute.install_run_head()  # a MoE model: refuses a chunked_head it would ignore
         from poros.moe.modules import ManagedMoeBlock
 
         residency = next((m.residency for m in model.modules()
@@ -831,12 +934,176 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         self._adapter_backend = "native"
         self._initialize_optimizer()
         self._event_writer = EventWriter(config.output_dir)
+        runner = getattr(model.get_decoder(), "poros_visit_runner", None) \
+            if getattr(model, "poros_visits", False) else None
+        if asserted is not None and runner is not None:
+            # a carried family on its user's assertion: every visit's recompute against its
+            # forward, every step (poros.moe.inkling2.witness); a validated family's run has none
+            from poros.moe.inkling2.witness import VisitWitness
+
+            remats = sum(len(runner._managed_blocks(layer)) for layer, _ in runner.schedule)
+            self._witness = runner.witness = VisitWitness(
+                lambda: self._event_writer, config.output_dir,
+                visits_per_forward=len(runner.schedule), note=self.compute.note,
+                remats_per_forward=remats)
+            for layer in range(len(model.get_decoder().layers)):
+                for block in runner._managed_blocks(layer):
+                    block.visit_witness = self._witness
+            self.compute.note(visit_witness="on", visit_witness_covers=(
+                "every visit of every micro-batch: its recompute's outputs (attention, the "
+                "MoE inputs and the expert compute) against its forward's, and the expert "
+                "function's second evaluation in the backward, which gives the gradients, "
+                "against its first, bit for bit"),
+                visit_witness_visits_per_forward=len(runner.schedule),
+                visit_witness_expert_remats_per_forward=remats)
         self._is_setup = True
         logger.info(
             "Poros MoE training initialized: %d experts quantized, guarantee=%s",
             report.experts_quantized,
             report.guarantee,
         )
+
+    def _check_on_card(self, model_type: str, load: Callable[[], Any], compute: str,
+                       told: Optional[str]) -> None:
+        """A carried MoE family run on its user's assertion: streamed against resident on this
+        device, on this model, before the run's own load (``poros.moe.card_check``); raises
+        E_STEP_CHECK where the two differ or the resident arm cannot fit."""
+        import dataclasses
+
+        from poros.core.config import moe_grouping
+        from poros.moe import card_check
+        from poros.moe.prepare import streaming_config
+        from poros.plan.configs import read_model_config
+
+        config = self.config
+
+        def moe_config(model: Any, streamed: bool) -> Any:
+            # the run's own (RunCompute.prepare_moe): streamed at one MoE layer's budget
+            run = streaming_config(
+                model.config,
+                store=None if (getattr(model, "_poros_store_plugin", None) is None
+                               and not hasattr(model._poros_moe_store, "max_layer_nbytes"))
+                else model._poros_moe_store,
+                lora_rank=config.lora_rank, lora_alpha=config.lora_alpha,
+                lora_dropout=config.lora_dropout, seed=config.seed, device=str(self.device),
+                expert_compute=compute, expert_grouping=moe_grouping(config),
+                dense_block_size=1 if trains_block_major(config) else None)
+            if streamed:
+                return run
+            return dataclasses.replace(run, streamed=False, capacity_bytes=0, look_ahead=0)
+
+        from poros.moe.inkling2.formats import expected
+
+        model_json = read_model_config(config.model_name_or_path, config.model_revision)
+        # sized as the load will hold the experts: where the checkpoint cannot be judged yet,
+        # released, the larger (poros.moe.inkling2.formats.expected)
+        held = told or config.moe_expert_format or expected(config, model_json)[0]
+        # a looped decoder's arms run the attention the run will train on, named in the
+        # identity so a check on one attention is not reused for a run on the other
+        choice = self._inkling_attention(model_type, lambda: modeling_head_dims(model_json),
+                                         checked=True)
+        attention = choice["mode"]
+        ident = card_check.identity(config, self.device, model_type, held, compute, attention)
+
+        def arm_load(*folder: Any) -> Any:
+            model = load(*folder)
+            for text in _inkling_text_models(model):
+                text.poros_attention = attention
+                if choice["default"] is not None and attention == "fused":
+                    text.poros_attention_run["default"] = True  # its first call: the kernel
+            return model
+
+        reused = card_check.reusable(config, ident)  # a resume of this run, on what it checked
+        if reused is not None:
+            logger.info("on-card check: reused the passed one in %s", config.output_dir)
+            self.card_check = reused
+            return
+        from poros.moe.load import _resolve_checkpoint_dir
+
+        self.card_check = card_check.run(
+            model_type, config, self.device, load=arm_load, moe_config=moe_config,
+            model_json=model_json, expert_format=held, ident=ident,
+            # where the whole model's resident arm cannot fit: a slice of the user's checkpoint
+            source=lambda: _resolve_checkpoint_dir(config.model_name_or_path,
+                                                   config.model_revision),
+            load_from=arm_load)
+
+    def _inkling_attention(self, model_type: str, head_dims: Any,
+                           checked: bool = False) -> Dict[str, Any]:
+        """The Inkling 2 attention this training run trains on: ONE decision for this trainer's
+        construction, kept on the trainer (``_inkling_choice``), made from what the
+        construction was given (``_attention_start``, an argument of from_pretrained: poros
+        train's decision, the checkpoint the run opens, whether its start is known, whether it
+        replaces its folder) and from nothing on its config: poros train's decision where given,
+        else ``looped_attention_choice`` (the switch, the opened checkpoint, else the folder
+        history this start resumes, else the default). Asked at setup by a training engine only
+        (an evaluation or an export takes nothing). ``checked``: an on-card check runs in this
+        mode (then the default needs a known start). ``head_dims``: the head sizes, or a callable
+        giving them, called only where the default checks the card. ``{mode, default}``."""
+        from poros.moe.inkling2.formats import FAMILIES
+
+        if model_type not in FAMILIES or not getattr(self, "_for_training", True):
+            return {"mode": "eager", "default": None}  # another family, an evaluation, an
+            # export: eager, read from nothing, kept nowhere
+        choice = getattr(self, "_inkling_choice", None)
+        if choice is not None:
+            return choice
+        start = getattr(self, "_attention_start", None) or AttentionStart()
+        choice = start.decided or looped_attention_choice(
+            self.config, self.device, model_type, head_dims, checked=checked,
+            for_training=getattr(self, "_for_training", True), start_known=start.start_known,
+            opened=start.checkpoint, history=not start.replacing)
+        self._inkling_choice = choice
+        return choice
+
+    def _attention_models(self, model: Any) -> list:
+        """The looped decoder's text models whose attention this construction sets at setup:
+        a training run's only (an evaluation or an export takes nothing at setup, as on
+        a8d784071: its model runs the switch, then whatever checkpoint it loads)."""
+        if not isinstance(model, nn.Module) or not getattr(self, "_for_training", True):
+            return []
+        return _inkling_text_models(model)
+
+    def _attention_for_checks(self, resume_from: Optional[str] = None) -> Optional[str]:
+        """The looped decoder's attention this construction's own fit checks are given (the
+        plan's ``looped_attention_mode``): the mode that will train. The switch where set; a
+        resume train() is about to load (``resume_from``), its checkpoint's mode (the load takes
+        it); else this construction's decision. None: no decision (another model, an evaluation
+        or an export, not decided)."""
+        choice = getattr(self, "_inkling_choice", None)
+        if choice is None:
+            return None
+        from poros.moe.inkling2.modeling import attention_setting
+
+        setting = attention_setting()
+        if setting is not None:
+            return setting
+        if resume_from is not None:
+            from poros.train.compute import recorded_attention_mode
+
+            return recorded_attention_mode(resume_from) or "eager"
+        return choice["mode"]
+
+    def _decide_looped_attention(self) -> None:
+        """A looped decoder's attention on CUDA, decided before the MoE fit check judges its
+        memory (``moe_on_cuda``, and the check at train time), so the check judges the attention
+        the run will take. Only where the route found the family (``_routed_type``): nothing is
+        read for any other model."""
+        from poros.moe.inkling2.formats import FAMILIES
+
+        kind = getattr(self, "_routed_type", None)
+        if kind not in FAMILIES or getattr(self, "device", None) is None or (
+                self.device.type != "cuda") or not getattr(self, "_for_training", True):
+            return
+        from poros.moe import card_check
+        from poros.plan.configs import read_model_config
+
+        config = self.config
+        asserted = getattr(self, "_routed_asserted", None) or card_check.needed(config)
+        self._inkling_attention(
+            kind, lambda: modeling_head_dims(read_model_config(config.model_name_or_path,
+                                                               config.model_revision)),
+            checked=asserted is not None and getattr(self, "_for_training", True))
 
     def _setup_moe_on_metal(self) -> None:
         """A MoE model on a Mac is a dense one whose layers hold more linears, so the block loop
@@ -845,11 +1112,205 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
         config = self.config
         config.block_size = 1
-        self.model = self._load_on_metal()
+        # the snapshot the load resolves, held to what passed the checks, before its pack
+        self.model = self._load_on_metal(check=self._check_resolved_on_metal)
+        self._check_loaded_on_metal(self.model)
         experts.attach_adapters(self.model, rank=config.lora_rank, alpha=config.lora_alpha,
                                 dropout=config.lora_dropout, seed=config.seed)
         self._adapter_backend = "experts"
+        looped = bool(getattr(self.model, "poros_visits", False))
+        if looped:
+            # its experts are the pack's NF4 (re-rounded from the release): recorded, so a start
+            # from this run's adapter elsewhere holds them the same way (preflight.resume)
+            config.moe_expert_format = "nf4"
+            self._attach_attention_on_metal()
+            from poros.metal import looped as looped_ops
+
+            # its two gathers, whose backward MPS cannot run deterministically: on the CPU
+            looped_ops.install(self.model)
         self._setup_blockwise_training()
+        if looped:
+            self._setup_visits_on_metal()
+
+    def _check_resolved_on_metal(self, files: Any) -> None:
+        """The snapshot a Mac MoE run resolved (``files``, its small files; its revision pinned),
+        held before the pack to what passed the checks before the download, which read the
+        config cached then:
+
+        * its config.json is read whole (no size cap: it is the snapshot's own file) and must
+          parse, or the run stops (``RESOLVED_UNREAD``): the pack reads the same file through
+          transformers, so no config the pack takes fails here;
+        * a looped decoder meets the gate the route applies: refused where its visits are not
+          the Mac's to run, not validated unless its user asserts it;
+        * where a looped decoder is on either side (the routed family or the resolved one), the
+          resolved family must be the routed one (``_routed_type``), or the run stops
+          (``RESOLVED_OTHER_FAMILY``); a change between two families that run each layer once
+          goes on exactly as before, as does a snapshot of the routed family;
+        * a looped decoder's loop within ``poros.metal.layout.MOST_VISITS``.
+
+        The visit schedule's own config is checked again where it is built
+        (``_check_visits_on_metal``): this is the early stop, before the pack.
+        """
+        import json
+        from pathlib import Path
+
+        from poros import metal
+        from poros.core.arch_registry import arch_status, registry_type
+        from poros.metal import layout
+        from poros.moe.carried import declares_visits
+
+        model = self.config.model_name_or_path
+        try:
+            raw = json.loads((Path(files) / "config.json").read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON table")
+        except (OSError, ValueError, RecursionError) as exc:
+            raise PorosConfigError(
+                metal.RESOLVED_UNREAD.format(model=model, error=type(exc).__name__) + ".",
+                remediation=metal.RESOLVED_UNREAD_FIX) from None
+        kind = registry_type(raw)
+        if declares_visits(raw):  # as poros.preflight.start.route gates it
+            if metal.refuses_looped(raw):
+                from poros.preflight.arch import LoopedOnAMacError, mac_looped, mac_looped_fix
+
+                raise LoopedOnAMacError(f"{model} ({kind}): {mac_looped(raw)}.",
+                                        remediation=mac_looped_fix(raw))
+            if arch_status(kind) not in ("user_asserted", "validated"):
+                from poros.preflight.start import require_arch
+
+                require_arch(kind, "error")
+        routed = getattr(self, "_routed_type", None)
+        looped = declares_visits(raw) or metal.declares_visits_of(routed)
+        if routed is not None and metal.family_of(kind) != metal.family_of(routed) and looped:
+            raise PorosConfigError(
+                metal.RESOLVED_OTHER_FAMILY.format(model=model, resolved=kind, routed=routed)
+                + ".", remediation=metal.RESOLVED_OTHER_FAMILY_FIX)
+        visits = layout.visits_past_bound(raw)
+        if visits is not None:
+            raise PorosConfigError(
+                layout.TOO_MANY_VISITS.format(visits=visits, most=layout.MOST_VISITS) + ".",
+                remediation=layout.TOO_MANY_VISITS_FIX)
+
+    def _check_loaded_on_metal(self, model: nn.Module) -> None:
+        """The model the loader actually loaded, held to the family the route decided on
+        (``_routed_type``) wherever either declares visits (a wrapper and its text decoder are
+        one family, ``metal.family_of``): a local path switched to another model between the
+        pre-pack check and the load is stopped here, before its adapters or its visits. Two
+        families that run each layer once are not compared, as before."""
+        from poros import metal
+
+        routed = getattr(self, "_routed_type", None)
+        config = getattr(model, "config", None)
+        text = config.get_text_config() if hasattr(config, "get_text_config") else config
+        loaded = getattr(text, "model_type", None)
+        if routed is None:
+            return
+        looped = (metal.declares_visits_of(routed) or metal.declares_visits_of(loaded)
+                  or bool(getattr(model, "poros_visits", False)))
+        if looped and metal.family_of(loaded) != metal.family_of(routed):
+            raise PorosConfigError(
+                metal.RESOLVED_OTHER_FAMILY.format(model=self.config.model_name_or_path,
+                                                   resolved=loaded, routed=routed) + ".",
+                remediation=metal.RESOLVED_OTHER_FAMILY_FIX)
+
+    def _check_visits_on_metal(self, config: Any) -> None:
+        """The config the visit schedule is built from (the loaded model's own, whatever the
+        loader read), checked as the route and the pre-pack check hold a looped decoder: refused
+        where the Mac does not run its visits, not validated unless asserted, its loop within
+        ``poros.metal.layout.MOST_VISITS``. Arithmetic on the config: nothing is built first."""
+        from poros import metal
+        from poros.core.arch_registry import arch_status
+        from poros.metal import layout
+
+        text = config.get_text_config() if hasattr(config, "get_text_config") else config
+        kind = getattr(text, "model_type", None)
+        if metal.refuses_looped(kind):
+            from poros.preflight.arch import LoopedOnAMacError, mac_looped, mac_looped_fix
+
+            raise LoopedOnAMacError(
+                f"{self.config.model_name_or_path} ({kind}): {mac_looped(kind)}.",
+                remediation=mac_looped_fix(kind))
+        if metal.runs_visits(kind):
+            from poros.moe.carried import CARRIED
+
+            # the family under either of its names: a wrapper's assertion (inkling2_loop) is its
+            # decoder's (inkling2_loop_text), which is what a loaded model's config says
+            names = [t for t in CARRIED if CARRIED[t] == CARRIED[kind]]
+            if not any(arch_status(t) in ("user_asserted", "validated") for t in names):
+                from poros.preflight.start import require_arch
+
+                require_arch(kind, "error")
+        visits = getattr(text, "visits_per_forward", None)
+        if metal.runs_visits(kind) and isinstance(visits, int) and visits > layout.MOST_VISITS:
+            raise PorosConfigError(
+                layout.TOO_MANY_VISITS.format(visits=visits, most=layout.MOST_VISITS) + ".",
+                remediation=layout.TOO_MANY_VISITS_FIX)
+
+    def _attach_attention_on_metal(self) -> None:
+        """A looped decoder trains what its CUDA route trains (poros.moe.prepare): the experts and
+        the family's own attention adapters (``poros_attach_attention_adapters``, seed + 1, fp32
+        ``NativeLoraLinear`` around the frozen raw ``Nf4Linear``), and saves as that run saves
+        (``adapter_weights.pt``), so one recipe gives one adapter on either machine. The family's
+        attach reseeds every generator torch.manual_seed reaches: a Mac's own is put back."""
+        config = self.config
+        mps = self.device.type == "mps"
+        held = torch.mps.get_rng_state() if mps else None
+        self.model.poros_attach_attention_adapters(
+            config.lora_rank, config.lora_alpha, config.lora_dropout, config.seed)
+        if held is not None:
+            torch.mps.set_rng_state(held)
+        self._adapter_backend = "native"
+
+    def _setup_visits_on_metal(self) -> None:
+        """A looped decoder (a layer run once per pass, poros.moe.inkling2) on the Mac's layer
+        manager: every visit, one layer in one pass, is the family's own visit boundary
+        (``poros.core.visits``), its bytes pointed at by the manager, read ahead in the visits'
+        order. The forward is the decoder's own (``final_hidden``), then the trainer's head."""
+        from poros.moe.inkling2.visits import install_visits
+
+        assert self.block_manager is not None and self.model is not None
+        self._check_visits_on_metal(self.model.config)
+        self._visit_runner = install_visits(self.model, self.block_manager)
+        visits = [layer for layer, _ in self._visit_runner.schedule]
+        self.block_manager.follow(visits)
+        self._keep_loop_layers_on_metal(visits)
+
+    def _keep_loop_layers_on_metal(self, visits: List[int]) -> None:
+        """From the SSD store, a looped decoder's loop layers are read at every visit: as many
+        as the plan's arithmetic leaves room for on a Mac's GPU, or as the measured run at this
+        length, rank and batch shape kept there (``table.layers_to_keep``), are held on the
+        device for the run instead, the most visited first, and recorded (ran_compute's
+        ``mac_kept_layers``). The developer's ``KEEP_LAYERS_ENV`` can lower that count on a Mac,
+        never raise it; off a Mac's GPU (the CPU double), where no Mac's budget applies, it alone
+        decides. A device with no room for them keeps none, and the run says why
+        (``mac_kept_layers_fallback``)."""
+        from poros.metal import KEEP_LAYERS_ENV, device_class, table
+
+        repeated = sorted({v for v in visits if visits.count(v) > 1},
+                          key=lambda v: (-visits.count(v), v))
+        if not repeated or not hasattr(self.block_manager.source, "keep"):
+            return
+        said = os.environ.get(KEEP_LAYERS_ENV, "")
+        if self.device.type == "mps":
+            at = (self.config.model_name_or_path, self.config.max_seq_length, device_class(),
+                  self.config.lora_rank, self.config.per_device_batch_size,
+                  self.config.gradient_accumulation_steps)
+            count = table.layers_to_keep(*at)
+            why = table.KEPT_BY_PLAN if table.kept_measured(*at) is None else table.KEPT_AS_MEASURED
+            if said.isdigit() and int(said) < count:
+                count, why = int(said), f"{KEEP_LAYERS_ENV}={said}"
+        elif said.isdigit():
+            count, why = int(said), f"{KEEP_LAYERS_ENV}={said}"
+        else:
+            return
+        kept = self.block_manager.keep(repeated[:count])
+        fell_back = getattr(self.block_manager.source, "fallback_reason", None)
+        self.compute.note(mac_kept_layers=kept, mac_kept_layers_reason=why,
+                          **({"mac_kept_layers_fallback": fell_back} if fell_back else {}))
+        if fell_back:
+            logger.warning("Mac: %s", fell_back)
+        elif kept:
+            logger.info("Mac: %d loop layers kept on the device (%s): %s", len(kept), why, kept)
 
     def train(
         self,
@@ -902,7 +1363,21 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         if isinstance(dataset, str):
             config.dataset = dataset
         self._dataset_record = trained_on(dataset)
-        self._fit_at_length()  # the GPU fit at the length this run trains at
+        if getattr(self, "_inkling_choice", None) is not None:  # a looped decoder: the mode
+            if resume_from is not None:  # the resume's mode is read from the checkpoint the
+                # load will take: a save a kill left at .tmp / .old is adopted first (the same
+                # recovery the load runs below, which then finds nothing to do)
+                from pathlib import Path as _Path
+
+                from poros.core.checkpoints import recover_checkpoint_dirs
+
+                recover_checkpoint_dirs(_Path(resume_from).absolute().parent)
+            self._fit_at_length(resume_from)  # that trains is the resume's, judged at this length
+        else:
+            self._fit_at_length()  # the GPU fit at the length this run trains at
+        if getattr(self, "compute", None) is not None:  # the kernel at that length, before
+            self.compute.reconsider_attention()  # any forward (an engine without one: none)
+            self.compute.reconsider_run_head()  # and poros.Run's head, likewise
         from poros.preflight.disk import require_output_dir
 
         require_output_dir(config.output_dir)  # before any data is read: events land there
@@ -945,6 +1420,11 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                     remediation="Continue that run with train(..., resume_from=<its checkpoint>) "
                     "(poros train <config> --resume-from latest), or set another output_dir.")
             self.start_from_adapter()  # config.init_adapter: an earlier adapter, a fresh optimizer
+            # linear_attention and POROS_LINEAR_ATTENTION set to different modes: a new run is
+            # refused (a resume, or a checkpoint loaded before this, runs its recorded mode)
+            clash = getattr(getattr(self, "compute", None), "linear_attention_clash", None)
+            if clash is not None:
+                raise clash
         if resume_from is not None:
             from pathlib import Path as _Path
 
@@ -986,6 +1466,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                         "offload_embeddings_and_head": bool(config.offload_embeddings_and_head),
                         **({"offload_reason": config.offload_reason}
                            if config.offload_reason else {}),
+                        **({"inputs_reason": config.inputs_reason}
+                           if config.inputs_reason else {}),
+                        **({"block_size_reason": config.block_size_reason}
+                           if config.block_size_reason else {}),
                         **self.compute.record(),
                         "torch_num_threads": torch.get_num_threads(),
                     },
@@ -1060,3 +1544,134 @@ def _expert_format(config: Any) -> Tuple[Optional[str], Optional[str]]:
             f"{config.model_name_or_path} holds its experts in NF4.",
             remediation="Leave moe_expert_format unset.")
     return None, None
+
+
+def _load_revision(config: Any, attempt: Any) -> Optional[str]:
+    """The revision a load attempt loads: where a measured placement stands, the commit of the
+    snapshot it was judged on (the attempt's), so a fallback load (a checkpoint the streamed
+    load cannot take) loads that commit and never a newer one; a local folder is its own pin.
+    Otherwise the config's, exactly as before."""
+    if getattr(config, "_measured_placement", None) is not None and attempt.sha:
+        return attempt.sha
+    return config.model_revision
+
+
+def _inkling_text_models(model: Any) -> list:
+    """A looped decoder's text models (poros.moe.inkling2), none for any other model."""
+    from poros.moe.inkling2.modeling import Inkling2LoopTextModel
+
+    return [m for m in model.modules() if isinstance(m, Inkling2LoopTextModel)]
+
+
+def modeling_head_dims(model_json: Optional[dict]) -> Tuple[int, ...]:
+    """A looped decoder's head sizes from its config.json (``modeling.config_head_dims``)."""
+    from poros.moe.inkling2.modeling import config_head_dims
+
+    return config_head_dims(model_json)
+
+
+def _run_attention(config: Any, model_type: str,
+                   default: Optional[Callable[[], str]] = None, *, opened: Optional[str] = None,
+                   history: bool = True) -> str:
+    """The Inkling 2 attention a run will train on, before anything loads: eager for every other
+    family (the switch does not touch them, so their checks' identities do not change); the
+    switch's where it is set; unset, the mode the checkpoint the run opens recorded
+    (``opened``: ``Run.open``, ``poros train --resume-from``), else the
+    newest complete checkpoint's in the run's folder (a resume in place follows its checkpoint,
+    and a new run there is refused), else, a new run, ``default()`` (the trainer's: the card's
+    check, ``PorosTrainer._inkling_attention``; none given: eager). A resume from a checkpoint
+    whose mode differs from the check's is refused at its load
+    (RunCompute.checkpoint_attention)."""
+    from pathlib import Path
+
+    from poros.core.checkpoints import list_checkpoints
+    from poros.moe.inkling2.formats import FAMILIES
+    from poros.moe.inkling2.modeling import attention_setting
+    from poros.train.compute import recorded_attention_mode
+
+    if model_type not in FAMILIES:
+        return "eager"
+    setting = attention_setting()
+    if setting is not None:
+        return setting
+    if opened:  # the checkpoint the run opens, before any history in its folder; unreadable:
+        return recorded_attention_mode(opened) or "eager"  # eager, as its load takes it
+    folder = getattr(config, "output_dir", None) if history else None  # a replaced folder: none
+    found = list_checkpoints(Path(folder)) if folder and Path(folder).is_dir() else []
+    if found:
+        return recorded_attention_mode(found[-1][1]) or "eager"
+    return default() if default is not None else "eager"
+
+
+def looped_attention_choice(config: Any, device: Any, model_type: str, head_dims: Any, *,
+                            checked: bool, for_training: bool, start_known: bool,
+                            opened: Optional[str] = None, history: bool = True,
+                            before_probe: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+    """The Inkling 2 attention one construction's inputs give (``_run_attention``), cached
+    nowhere: ``opened`` the checkpoint the run opens, ``history`` False for a start that
+    replaces its folder (poros train --overwrite: the folder's checkpoints are cleared, not
+    resumed). The default, a new training run's only, checks the card: first ``before_probe``
+    (poros train's process settings, applied only where a probe runs), then the run's
+    determinism (``enforce_determinism`` where the config asks for it)."""
+    decided: Dict[str, Any] = {}
+
+    def default() -> str:
+        if not for_training:  # an evaluation or an export: not a new run, eager as before
+            return "eager"
+        if checked and not start_known:
+            return "eager"  # a bare trainer's or Run.create's check: eager, as before
+        from poros.moe.inkling2.modeling import default_attention
+
+        if torch.cuda.is_available():
+            if before_probe is not None:
+                before_probe()
+            if getattr(config, "deterministic", False):
+                enforce_determinism(fill_uninitialized=bool(
+                    getattr(config, "fill_uninitialized_memory", False)))
+        dims = head_dims() if callable(head_dims) else head_dims  # a callable, or the sizes
+        decided.update(default_attention(device, getattr(torch, config.torch_dtype), dims))
+        return decided["mode"]
+
+    mode = _run_attention(config, model_type, default, opened=opened, history=history)
+    return {"mode": mode, "default": decided or None}
+
+
+def decide_looped_attention_before_the_plan(
+        config: Any, model_type: Optional[str], *, opened: Optional[str] = None,
+        replacing: bool = False,
+        before_probe: Optional[Callable[[], None]] = None) -> Optional[Dict[str, Any]]:
+    """``poros train`` on a CUDA card: a looped decoder's attention decided before its fit check
+    (the plan judges the attention the run will take), on the trainer's device, from this
+    start's inputs (``opened``: its --resume-from checkpoint, else the folder history it
+    resumes, none where it ``replacing`` the folder, else the default: the start is known
+    here). Returned, for poros train to give its plan gate and its one trainer construction
+    (``AttentionStart.decided``); None for any other family, or where no CUDA device is
+    available (nothing is read or probed)."""
+    from poros.moe.inkling2.formats import FAMILIES
+
+    if model_type not in FAMILIES or not torch.cuda.is_available():
+        return None
+    from poros.core.arch_registry import asserted_moe_types
+    from poros.plan.configs import read_model_config
+
+    return looped_attention_choice(
+        config, torch.device("cuda:0"), model_type,
+        lambda: modeling_head_dims(read_model_config(config.model_name_or_path,
+                                                     config.model_revision)),
+        checked=model_type in asserted_moe_types(), for_training=True, start_known=True,
+        opened=opened, history=not replacing, before_probe=before_probe)
+
+
+@dataclasses.dataclass(frozen=True)
+class AttentionStart:
+    """What a looped decoder's attention is decided from, given to one trainer construction as
+    an argument (``from_pretrained(attention=...)``), never kept on a config: the checkpoint the
+    run opens, whether its start is known before the setup (poros train, Run.open: where an
+    on-card check runs, only then is the fused default taken; never Run.create or a bare
+    PorosTrainer, whose later load may bring a checkpoint the setup never saw), whether it
+    replaces its folder, and poros train's decision where it made one."""
+
+    checkpoint: Optional[str] = None
+    start_known: bool = False
+    replacing: bool = False
+    decided: Optional[Dict[str, Any]] = None

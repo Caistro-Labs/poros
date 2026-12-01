@@ -79,8 +79,8 @@ costs, with the experts in host RAM, beside the `moe-30b-ssd` recipe with them o
 
 | Experts wait in | Path | Time per step | VRAM reserved | Host RAM |
 |---|---|---:|---:|---:|
-| host RAM | `efficient` (default) | 4.6 s | 9.1 GiB | 19.9 GiB |
-| SSD store (`moe-30b-ssd`) | `fast` | 4.3 s | 21.6 GiB | 11.2 GiB |
+| host RAM | `efficient` (default) | 4.6 s | 9.1 GiB | 19.8 GiB |
+| SSD store (`moe-30b-ssd`) | `fast` | 4.2 s | 21.6 GiB | 10.1 GiB |
 <!-- /fill:experts -->
 
 A run that leaves `path` unset takes the first path the check does not turn down, and never moves the experts to the SSD by

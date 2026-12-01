@@ -162,17 +162,24 @@ _QUIET_FLAGS = {
 if sys.platform == "darwin":  # a Mac's question for which disk answers with this
     _QUIET_FLAGS["models"] += ("--store",)
 _EVERY_VERB = ("--json", "--help", "-h", "--plain", "--no-anim", "--theme")
+# The flags `poros agents train` names: train's, less the one it adds itself, and with its own
+# (--allow-unvalidated stays: the not_in_catalog question offers it). Every train flag is read.
+_NOT_AN_AGENTS = ("--detach",)
+_AGENTS_TRAIN = ("--download", "--wait")
 
 
 def _known_flags(verb: str, s) -> None:
     """A flag the verb does not read is refused, never ignored: a typo
     that trains the wrong thing is worse than a question."""
     from poros.cli.ui.complete import VERB_FLAGS
+    from poros.core.env import under_agent
 
     if verb == "runs" and s.action == "continue":
         return  # it says why itself: a continue takes the run's own settings
     shown = VERB_FLAGS.get(verb, ())
     known = set(shown) | set(_QUIET_FLAGS.get(verb, ())) | set(_EVERY_VERB)
+    if verb == "train" and under_agent():  # the flags `poros agents train` takes, named and near
+        shown = tuple(f for f in shown if f not in _NOT_AN_AGENTS) + _AGENTS_TRAIN
     unknown = [f for f in s.flags if f not in known]
     if not unknown:
         return

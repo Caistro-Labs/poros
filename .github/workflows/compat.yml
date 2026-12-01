@@ -7,6 +7,8 @@ name: Compat
 # canary green: the range's top can move to these releases once the GPU gates pass on them.
 # control red: a Poros change broke it, or the pins stopped resolving.
 # Both run the CPU suite; the canary also holds tests/moe to skipping only its CUDA cases.
+# control runs on every trigger below; the canary runs on the schedule and by hand only, since
+# a new upstream release is no pull request's doing and must not turn a pull request red.
 on:
   schedule:
     - cron: "23 5 * * *"
@@ -26,14 +28,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  compat:
-    name: ${{ matrix.leg }}
+  control:
+    name: control
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        leg: [control, canary]
+    # the whole of tests/ on a CPU runner: about 40 minutes on the 1.0.1 pull request
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,10 +40,27 @@ jobs:
 
       - uses: ./.github/actions/setup-poros
         with:
-          constraints: ${{ matrix.leg == 'control' && 'ci/control.txt' || '' }}
+          constraints: ci/control.txt
+
+      - name: Versions under test
+        run: python -m pip list --format=freeze | grep -iE '^(torch|transformers|peft|accelerate|datasets|safetensors|bitsandbytes|huggingface-hub)==' || true
+
+      - run: pytest -v -ra -m "not gpu"
+
+  canary:
+    name: canary
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    # the whole of tests/, then tests/moe again
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-poros
 
       - name: Upgrade to the newest upstream releases
-        if: matrix.leg == 'canary'
         env:
           CANARY_PACKAGES: transformers peft accelerate datasets safetensors bitsandbytes huggingface-hub
         run: |
@@ -58,7 +74,6 @@ jobs:
       - run: pytest -v -ra -m "not gpu"
 
       - name: MoE tests skip only their CUDA cases
-        if: matrix.leg == 'canary'
         shell: bash # -o pipefail: fail on pytest's status, not tee's
         run: |
           pytest -v -ra -m "not gpu" tests/moe | tee pytest.log

@@ -81,11 +81,15 @@ class Experts(nn.Module):
         )
         self.down_proj = nn.ModuleList(nn.Linear(mid, hidden, bias=False) for _ in range(count))
         self.act_fn = fused.act_fn
+        # A family whose activation takes both halves (Inkling 2 Mini's softcapped SwiGLU,
+        # ``act_fn(gate, up)``) sums its experts' shares in fp32, as its own expert loop does.
+        self.act_takes_up = bool(getattr(fused, "act_takes_up", False))
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        total = torch.zeros_like(hidden_states)
+        total = torch.zeros_like(
+            hidden_states, dtype=torch.float32 if self.act_takes_up else hidden_states.dtype)
         device, top_k = hidden_states.device, top_k_index.shape[1]
         picks = top_k_index.T.cpu()  # [top_k, tokens]: one sync per layer per pass
         weights = top_k_weights.reshape(-1)
@@ -99,11 +103,11 @@ class Experts(nn.Module):
             x = _Take.apply(hidden_states, ids)
             gate_up = self.gate_up_proj[e](x) + lora.delta(x, a_gate_up[e], b_gate_up[e])
             gate, up = gate_up.chunk(2, dim=-1)
-            y = self.act_fn(gate) * up
+            y = self.act_fn(gate, up) if self.act_takes_up else self.act_fn(gate) * up
             y = self.down_proj[e](y) + lora.delta(y, a_down[e], b_down[e])
             y = y * _Take.apply(weights, (tokens * top_k + slots).to(device)).unsqueeze(-1)
             total = _Add.apply(total, ids, y.to(total.dtype))
-        return total
+        return total.to(hidden_states.dtype) if self.act_takes_up else total
 
 
 def _sparse_blocks(model: nn.Module) -> Iterator[tuple[str, nn.Module]]:

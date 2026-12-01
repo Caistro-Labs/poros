@@ -83,7 +83,8 @@ class MoeConfig:
     device: str = "cpu"
     expert_batch: int = 0
     #: Reuse each MoE layer's block-forward output in the backward rematerialization
-    #: when dense blocks stream (verified equal inputs and RNG; bitwise the recompute).
+    #: when dense blocks stream (verified equal inputs and RNG; bitwise the recompute). A
+    #: decoder that runs as visits starts without it (VisitRunner.set_output_reuse).
     reuse_remat_output: bool = True
     #: "reference" (bucketed bmm; the bitwise reference), "grouped" (poros.moe.grouped:
     #: grouped GEMM over exact rows, chunked backward; opt-in, pinned per CUDA host), "fused"
@@ -440,6 +441,19 @@ def prepare_moe(
     if visits:
         model.poros_attach_attention_adapters(
             config.lora_rank, config.lora_alpha, config.lora_dropout, config.seed)
+        # its experts' next layers are the visit schedule's (poros.moe.inkling2.fused prefetches
+        # by it), not layer + 1
+        from poros.moe.inkling2.fused import attach_visit_schedule
+
+        attach_visit_schedule(model, arch.moe_layer_indices)
+        # its experts' copies are bounded ahead of the compute (poros.moe.residency
+        # COPY_AHEAD_LOOPED): the host runs a visit's layers ahead, and freed layer buffers
+        # waiting on the compute stream would hold the copy stream's memory; other families run
+        # unbounded, as released
+        from poros.moe.residency import COPY_AHEAD_LOOPED
+
+        if hasattr(residency, "set_copy_ahead"):
+            residency.set_copy_ahead(COPY_AHEAD_LOOPED)
     from poros.moe.modules import ManagedMoeBlock
     from poros.moe.residency import ExpertBlockManager
     from poros.moe.store import MoeExpertStore
@@ -522,7 +536,11 @@ def prepare_moe(
     for module in model.modules():
         if isinstance(module, ManagedMoeBlock):
             # a visit decoder reruns a layer several times a forward, its backward in reverse
-            # visit order: the reuse queue (one forward, then its remat) does not apply there
+            # visit order: the reuse queue (one forward, then its remat) does not apply there,
+            # so its runner keys the reuse by visit. It holds two hidden states a visit from a
+            # forward to its backward, so it starts off: the trainer turns it on where the run's
+            # measured room holds it (poros.train.compute; VisitRunner.set_output_reuse).
+            module.remat_keyed = visits
             module.reuse_remat_output = (dense_streamed and config.reuse_remat_output
                                          and not visits)
             if (

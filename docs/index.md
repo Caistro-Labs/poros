@@ -10,13 +10,13 @@ under Linux and on Apple silicon Macs, from the command line or step by step in 
 <!-- fill:results -->
 What it trains on hardware people own:
 
-- **A 72B on one 24 GB card.** The built-in `big-72b` recipe trains Qwen2.5-72B-Instruct on an RTX 4090 with 18.2 GiB of GPU memory (VRAM) reserved.
-  It needs about 45 GiB of system RAM (peak 45.2 GiB, measured on a machine with 59.6 GiB). A step takes 19.5 s. Qwen2.5-72B's 4-bit weights alone are 41.4 GiB. Qwen2.5-72B and its Instruct model are under the Qwen license; Poros itself is Apache-2.0.
+- **A 72B on one 24 GB card.** The built-in `big-72b` recipe trains Qwen2.5-72B-Instruct on an RTX 4090 with 18.1 GiB of GPU memory (VRAM) reserved.
+  It needs about 45 GiB of system RAM (peak 45.1 GiB, measured on a machine with 59.6 GiB). A step takes 19.5 s. Qwen2.5-72B's 4-bit weights alone are 41.4 GiB. Qwen2.5-72B and its Instruct model are under the Qwen license; Poros itself is Apache-2.0.
 - **A 30B MoE on an 8 GB laptop.** A measured run of the built-in `moe-30b-8gb` recipe (certified on the RTX 4090) trained Qwen3-30B-A3B-Instruct-2507 on an RTX 4060 Laptop GPU with
   6.0 GiB of VRAM reserved and 6.4 GiB of host RAM, at LoRA rank 8 and rows of 256 tokens.
   A step of 8 rows took 13.6 s. Its expert store was built on the laptop.
 - **A 72B on a 16 GB Mac.** The built-in `mac-72b` recipe trains Qwen2.5-72B-Instruct on an M4 Mac with 16 GB at 11.4 GiB of peak memory, with
-  rows of 128 tokens. A step takes 41.1 s.
+  rows of 128 tokens. A step takes 41.0 s.
 
 [Benchmarks](bench.md) has the settings, and Poros beside Unsloth on one RTX 4090.
 <!-- /fill:results -->

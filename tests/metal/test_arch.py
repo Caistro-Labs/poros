@@ -30,6 +30,7 @@ KNOWN = {
     "qwen3_8_27b": ("Qwen/Qwen3.8-27B", 64, False),
     "qwen3_6_35b_a3b": ("Qwen/Qwen3.6-35B-A3B", 40, True),
     "gemma_4_26b_a4b": ("google/gemma-4-26B-A4B-it", 30, True),
+    "inkling_2_mini": ("thinkingmachines/Inkling-2-Mini", 24, True),
 }
 
 

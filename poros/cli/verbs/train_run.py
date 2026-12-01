@@ -289,7 +289,7 @@ def _train(
             resume_from=resume_from,
             trust_remote_code=False,
             friendly_error=friendly_error,
-            plan_gate=lambda c, mt: cli_commands_train._plan_gate(c, mt, a.force),
+            plan_gate=lambda c, mt, **kw: cli_commands_train._plan_gate(c, mt, a.force, **kw),
             should_stop=(run_dir / "stop").exists,
             checked=(a.name, f"run {run_id}"),
             shown_run=run_id,

@@ -132,6 +132,18 @@ def checkpoint_first(trainer: Any) -> None:
         pass
 
 
+def is_cap_oom(exc: BaseException) -> bool:
+    """torch's MPS allocator refusing an allocation past its cap (its plain RuntimeError, which
+    names the cap: "max allowed"), not a command buffer that failed for want of memory."""
+    return not _is_torch_oom(exc) and "MPS backend out of memory" in str(exc)
+
+
+def _is_torch_oom(exc: BaseException) -> bool:
+    import torch
+
+    return isinstance(exc, torch.OutOfMemoryError)
+
+
 def is_mps_oom(exc: BaseException) -> bool:
     """Both forms torch raises on ``mps``: the allocator's plain RuntimeError, and
     OutOfMemoryError from a failed command buffer, which arrives at the next sync."""
@@ -140,12 +152,47 @@ def is_mps_oom(exc: BaseException) -> bool:
     return isinstance(exc, torch.OutOfMemoryError) or "MPS backend out of memory" in str(exc)
 
 
-def oom_error(trainer: Any, why: str = "This Mac ran out of memory") -> PorosOOMError:
+# torch's MPS allocator refused one allocation past its cap (the high watermark times the GPU's
+# working set): a fixed limit that closing other apps does not move, so its remedy is a shorter
+# row, or the chunked long-row paths where the run left one whole.
+CAP_WHY = "This run hit this Mac's fixed GPU memory cap and stopped"
+CAP_SHORTER = "Start a fresh run with a shorter --seq-len"
+CAP_LONGEST = " (the plan allows up to {seq:,} tokens on this Mac)"
+CAP_MEASURED = " (measured training on a Mac of this class succeeded at {seq:,} tokens)"
+CAP_CHUNKED = ", or with mac_long_rows: true to run attention and loss in chunks where supported"
+
+
+def _cap_remedy(trainer: Any) -> str:
+    """What a run that hit the allocator's cap can do: a shorter row (the longest the check allows
+    here, where it can say), and the chunked paths where this run computed one of them whole."""
+    words = CAP_SHORTER
+    try:
+        from poros.metal.plan import longest_here
+
+        seq, measured = longest_here(trainer.config)
+        if seq:
+            words += (CAP_MEASURED if measured else CAP_LONGEST).format(seq=seq)
+    except Exception:  # noqa: BLE001 -- the remedy stands without the figure
+        pass
+    ran = (getattr(trainer.config, "ran_compute", None) or {}).get("mac_long_rows") or {}
+    could = set(ran.get("true_chunks") or ())  # what mac_long_rows: true would chunk here
+    whole = [k for k, v in (("attention", "eager"), ("loss", "whole"))
+             if ran.get(k) == v and k in could]
+    return words + (CAP_CHUNKED if whole else "") + "."
+
+
+def oom_error(trainer: Any, why: str = "This Mac ran out of memory",
+              exc: Any = None) -> PorosOOMError:
     """The error for a Mac out of memory, or nearly. No block_size advice: halving it does not
-    relieve one shared pool."""
+    relieve one shared pool. ``exc``: torch's own error; where it is the allocator refusing past
+    its cap (``is_cap_oom``) the remedy is a shorter row, never closing other apps. A failed
+    command buffer (the machine short of memory) keeps the words that say to free some."""
     import torch
 
     trainer.optimizer.zero_grad(set_to_none=True)
     trainer._release_retained_forward_blocks()
     torch.mps.empty_cache()
+    if exc is not None and is_cap_oom(exc):
+        return PorosOOMError(f"{CAP_WHY} at step {trainer.global_step}.",
+                             remediation=_cap_remedy(trainer))
     return PorosOOMError(f"{why} at step {trainer.global_step}.", remediation=_next_steps(why))

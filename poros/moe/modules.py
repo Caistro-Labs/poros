@@ -148,13 +148,16 @@ def _prefetch_hint(block: ManagedMoeBlock, keys: list[ExpertKey]) -> None:
         prefetch(keys)
 
 
-def prefetch_neighbor(block: ManagedMoeBlock, step: int) -> None:
+def prefetch_neighbor(block: ManagedMoeBlock, step: int,
+                      following: Sequence[int] | None = None) -> None:
     """Start the next MoE layers' experts (``layer_idx + step``, ``+ 2 * step``, ...: +1 in a
-    forward pass, -1 in a backward one) toward the device while this layer computes: every
-    expert, since a layer call of a few hundred tokens routes to all of them. Layers already
-    resident are passed over; the first that finds no room ends it (the layers between this one
-    and it are never evicted for it). So the copies of the layers a pass streams start as soon as
-    the layers it has run make room, and run beside its compute instead of after it.
+    forward pass, -1 in a backward one; ``following``: the layers in the order the run computes
+    them next, where that is not those, as in a looped decoder's visits) toward the device while
+    this layer computes: every expert, since a layer call of a few hundred tokens routes to all
+    of them. Layers already resident are passed over; the first that finds no room ends it (the
+    layers between this one and it are never evicted for it). So the copies of the layers a pass
+    streams start as soon as the layers it has run make room, and run beside its compute instead
+    of after it.
 
     From a streaming source (the SSD store) only what it can hand over without a disk read is
     started -- slabs in its host cache, or whose read has landed (``ready``) -- so this never
@@ -177,8 +180,9 @@ def prefetch_neighbor(block: ManagedMoeBlock, step: int) -> None:
     resident = getattr(block.residency, "layer_resident", None)
     held = getattr(block.residency, "_resident", {})
     keep = [block.layer_idx]
-    for d in range(1, depth + 1):
-        nxt = block.layer_idx + d * step
+    if following is None:
+        following = [block.layer_idx + d * step for d in range(1, depth + 1)]
+    for nxt in list(following)[:depth]:
         if not 0 <= nxt < block.store.layout.num_layers:
             break
         if resident is not None and resident(nxt):
@@ -302,17 +306,28 @@ class _ManagedExpertFunction(torch.autograd.Function):
             ctx.cuda_rng_state = torch.cuda.get_rng_state(device_index)
         else:
             ctx.cuda_rng_state = None
-        ctx.save_for_backward(hidden_states, top_k_index, top_k_weights)
         precomputed = block._remat_hit
         if precomputed is not None:  # ManagedMoeBlock verified it is this call's exact output
             block._remat_hit = None
-            return precomputed.clone()
-        return _experts_compute(hidden_states, top_k_index, top_k_weights, block)
+            out = precomputed.clone()
+        else:
+            out = _experts_compute(hidden_states, top_k_index, top_k_weights, block)
+        # a visit witness (an asserted run of a carried family, poros.moe.inkling2.witness): this
+        # evaluation's output is kept to the backward, where the rematerialization that gives
+        # the gradients is compared with it; the visit running it names the comparison
+        ctx.witness_key = (block.remat_key if getattr(block, "visit_witness", None) is not None
+                           else None)
+        if ctx.witness_key is not None:
+            ctx.save_for_backward(hidden_states, top_k_index, top_k_weights, out)
+        else:
+            ctx.save_for_backward(hidden_states, top_k_index, top_k_weights)
+        return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
-        hidden_states, top_k_index, top_k_weights = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        hidden_states, top_k_index, top_k_weights = saved[:3]
         block = ctx.block
         device = grad_output.device
         fork_devices: list[int] = []
@@ -328,6 +343,13 @@ class _ManagedExpertFunction(torch.autograd.Function):
                 remat_input = hidden_states.detach().requires_grad_(True)
                 remat_weights = top_k_weights.detach().requires_grad_(True)
                 remat_output = _experts_compute(remat_input, top_k_index, remat_weights, block)
+            if ctx.witness_key is not None:  # the evaluation the gradients come from, compared
+                block.visit_witness.saw_remat(ctx.witness_key, saved[3], remat_output)
+            if getattr(block, "remat_keyed", False):
+                # a visit's backward shares its recompute's decoded experts with this
+                # rematerialization, the last to use them (poros.moe.inkling2.visits): from here
+                # only its graph holds them, freed with it before the rest of the visit's backward
+                EXPERT_DQ_CACHE.clear()
             adapter = block.adapter
             params = list(adapter.parameters()) if adapter is not None else []
             grads = torch.autograd.grad(
@@ -397,7 +419,8 @@ class ManagedMoeBlock(nn.Module):
         self.expert_grouping = "pow2"
         # Remat output reuse (see ``_remat_reuse``); prepare_moe turns it on when the dense
         # engine streams the decoder blocks, the one setting with a no-grad pass followed by
-        # a rematerializing grad pass of the same inputs.
+        # a rematerializing grad pass of the same inputs (a decoder run as visits has one too:
+        # its trainer turns it on where the run has room, VisitRunner.set_output_reuse).
         self.reuse_remat_output = False
         # "reference" (_experts_compute), "grouped" (poros.moe.grouped, opt-in, pinned) or
         # "fused" (poros.moe.fused: Triton kernels over the exact rows, CUDA)
@@ -407,6 +430,14 @@ class ManagedMoeBlock(nn.Module):
         # block's forward then its remat; block-major MoE holds one per microstep)
         self.remat_slots = 1
         self._remat_cache: list | None = None
+        # A decoder that runs a layer several times a forward and its backwards in reverse visit
+        # order (poros.moe.inkling2.visits) keys the reuse by visit instead of the queue: its
+        # runner names the visit running in ``remat_key`` (None: outside a visit, no reuse).
+        self.remat_keyed = False
+        self.remat_key: Any = None
+        # poros.moe.inkling2.witness.VisitWitness where an asserted run has one (None: none)
+        self.visit_witness: Any = None
+        self._remat_by_key: dict = {}
         self._remat_hit: torch.Tensor | None = None
         # block-major batching (poros.moe.batching): a no-grad call records its inputs here and
         # returns -0.0 (shadow: not into the remat cache); backward results computed ahead
@@ -547,6 +578,10 @@ def _remat_reuse(
         if why is not None:
             raise RuntimeError(f"expert_compute='fused' cannot run this call: {why}")
         function = FusedExpertFunction
+        if self.act_takes_up:  # Inkling 2's softcapped SwiGLU: the family's own kernels
+            from poros.moe.inkling2.fused import InklingFusedFunction
+
+            function = InklingFusedFunction
     elif self.expert_compute == "grouped":
         from poros.moe.grouped import GroupedExpertFunction
 
@@ -555,6 +590,8 @@ def _remat_reuse(
         function = _ManagedExpertFunction
     if not self.reuse_remat_output:
         return function.apply(hidden, top_k_index, top_k_weights, self)
+    if self.remat_keyed:
+        return _keyed_remat_reuse(self, function, hidden, top_k_index, top_k_weights)
     device = hidden.device
     if not grad_pass and self._defer is not None:  # poros.moe.batching runs the experts later
         state = _rng_state(device)
@@ -611,6 +648,52 @@ def _remat_reuse(
             _set_rng_state(device, after)
             self.remat_hits += 1
             return out
+    return function.apply(hidden, top_k_index, top_k_weights, self)
+
+
+def _keyed_remat_reuse(
+    self: ManagedMoeBlock,
+    function: Any,
+    hidden: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """``_remat_reuse`` for a decoder whose layers run as visits (``remat_keyed``).
+
+    Each visit's no-grad forward keeps (inputs, output, RNG before / after) under the visit's
+    key (``remat_key``: its layer and pass); the visit's recompute in its backward, under the same
+    key, returns that output where its inputs are ``torch.equal`` to the kept ones and its RNG
+    state equals the kept "before", and advances the RNG to the kept "after", exactly as the
+    compute would. Anything else computes. A layer visited in several passes keeps one entry per
+    pass, and its backwards (in reverse visit order) find theirs by key, where the queue would
+    pair them in forward order. The entry is dropped once its recompute has run.
+    """
+    key = self.remat_key
+    if key is None:
+        return function.apply(hidden, top_k_index, top_k_weights, self)
+    device = hidden.device
+    if not torch.is_grad_enabled():
+        before = _rng_state(device)
+        out = function.apply(hidden, top_k_index, top_k_weights, self)
+        self._remat_by_key[key] = RematEntry(
+            hidden, top_k_index, top_k_weights, out, before, _rng_state(device)
+        )
+        return out
+    cached = self._remat_by_key.pop(key, None)
+    if (
+        cached is not None
+        and cached.out is not None
+        and cached.hidden.shape == hidden.shape
+        and torch.equal(cached.hidden, hidden.detach())
+        and torch.equal(cached.index, top_k_index)
+        and torch.equal(cached.weights, top_k_weights.detach())
+        and _same_rng(cached.rng_before, _rng_state(device))
+    ):
+        self._remat_hit = cached.out
+        out = function.apply(hidden, top_k_index, top_k_weights, self)
+        _set_rng_state(device, cached.rng_after)
+        self.remat_hits += 1
+        return out
     return function.apply(hidden, top_k_index, top_k_weights, self)
 
 

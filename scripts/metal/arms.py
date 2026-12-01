@@ -163,6 +163,14 @@ def write_checkpoint(path, cfg, *, seed=1, **save_kwargs) -> None:
     model.to(torch.bfloat16).save_pretrained(path, **save_kwargs)
 
 
+def scored_vocab(model) -> int:
+    """How many token ids the model's head scores: its vocabulary, or, where the embedding table
+    is padded past what the head scores (a config that states ``unpadded_vocab_size``), that
+    smaller number. A label above it has no logit."""
+    text = model.config.get_text_config()
+    return getattr(text, "unpadded_vocab_size", None) or text.vocab_size
+
+
 def token_stream(vocab: int, seq: int, rows: int) -> DataLoader:
     """The gate scripts' stream: uniform tokens from a CPU generator at seed 99."""
     ids = torch.randint(0, vocab, (rows, seq), generator=torch.Generator().manual_seed(99))
@@ -183,6 +191,11 @@ def chat_rows(vocab: int, seq: int, rows: int, g: int) -> Data:
 
 def _one_graph_logits(trainer, batch):
     """The trainer's own pieces with no block Function and no remat."""
+    if trainer._visit_runner is not None:
+        # One graph over a looped decoder sums the gradient its visits fan out in another order
+        # than the visit boundaries do: equal to rounding, never bit for bit (poros.moe.inkling2.
+        # visits). Its arms are the loop arms, each visit compared as a layer is.
+        raise ValueError("a looped decoder has no one-graph arm: run the loop arms")
     hidden, mask, positions, labels = trainer._build_inputs(batch)
     hidden = hidden.detach().requires_grad_(True)
     for block in range(trainer.block_manager.num_blocks):
@@ -211,7 +224,14 @@ class Recorder:
         self._real_layers = trainer._forward_block_layers
         setattr(trainer, self.FORWARD, self._on_forward)
         trainer._adapter_optimizer_step = self._on_step
-        if layers:
+        runner = trainer._visit_runner
+        if layers and runner is not None:
+            # a looped decoder: each visit, by its place in the schedule, is a layer of the
+            # transcript (``layers`` is the schedule's length)
+            self.runner, self._real_visit = runner, runner.run_visit
+            self._real_release, self._pending = runner.release_visit, None
+            runner.run_visit, runner.release_visit = self._on_visit, self._on_release
+        elif layers:
             trainer._forward_block_layers = self._on_layers
             trainer._record_remat_event = self._on_event
 
@@ -257,6 +277,42 @@ class Recorder:
         surfaces["output"] = capture(output)
         return output
 
+    def _on_visit(self, key, tensors):
+        """A visit's forward (no grad): its random state, inputs and outputs. Its backward's
+        recompute: the cotangent its outputs receive, and the gradient it gives its parameters,
+        taken as the gradient is computed (``_on_release`` digests it)."""
+        if torch.is_grad_enabled():
+            outs = self._real_visit(key, tensors)
+            self.first_turn = self.first_turn or machine.memory_sample(tensors[0].device)
+            surfaces = self.at_layer[key.position]
+
+            def on_cotangent(g):
+                surfaces["cotangent"] = capture(g)
+
+            outs[0].register_hook(on_cotangent)
+            names = {id(p): n for n, p in self.params.items()}
+            grads: dict = {}
+            handles = [p.register_hook(lambda g, n=names[id(p)]: grads.__setitem__(n, g))
+                       for p in self.runner.visit_params(key)]
+            self._pending = (surfaces, grads, handles)
+            return outs
+        rng = {"cpu": torch.get_rng_state()}
+        if tensors[0].device.type == "mps":
+            rng["mps"] = torch.mps.get_rng_state()
+        surfaces = self.at_layer[key.position] = {"rng": capture(rng), "input": capture(tensors)}
+        outs = self._real_visit(key, tensors)
+        surfaces["output"] = capture(outs)
+        return outs
+
+    def _on_release(self, key, backward):
+        self._real_release(key, backward)
+        if backward and self._pending is not None:
+            surfaces, grads, handles = self._pending
+            for handle in handles:
+                handle.remove()
+            surfaces["lora_grad"] = capture(grads)
+            self._pending = None
+
     def _on_event(self, event, block):
         if event == "adapter_backward_release":
             params = self.trainer.block_trainable_params[block]
@@ -281,7 +337,7 @@ class RunRecorder(Recorder):
 
 def _train_on_chats(trainer, recorder, a) -> None:
     """What the SFT recipe does. A Mac pads to the run's length itself; a CPU double is told to."""
-    data = chat_rows(trainer.model.config.get_text_config().vocab_size, a.seq, a.g * a.steps, a.g)
+    data = chat_rows(scored_vocab(trainer.model), a.seq, a.g * a.steps, a.g)
     run = Run.from_trainer(trainer)
     for step in run.steps(a.steps):
         batch = data.batch(step)
@@ -395,7 +451,8 @@ def run_arm(a) -> None:
     stats = _instrument()
     memory = {"loaded": machine.memory_sample(trainer.device)}
     records = 0 if tag == "quiet" else a.g * a.steps
-    layers = manager.num_layers if loop and records else 0
+    visits = trainer._visit_runner  # a looped decoder's transcript has a layer per visit
+    layers = (len(visits.schedule) if visits else manager.num_layers) if loop and records else 0
     writer = TranscriptWriter(
         out / f"{a.arm}.jsonl", arm=a.arm, gate=a.gate, model=_label(a.model), seq=a.seq, g=a.g,
         steps=a.steps, lora_dropout=a.dropout, layers=layers, expected_records=records,
@@ -415,8 +472,8 @@ def run_arm(a) -> None:
         if chats:
             _train_on_chats(trainer, recorder, a)
         else:
-            vocab = trainer.model.config.get_text_config().vocab_size
-            trainer.train(token_stream(vocab, a.seq, a.g * a.steps), steps=a.steps)
+            trainer.train(token_stream(scored_vocab(trainer.model), a.seq, a.g * a.steps),
+                          steps=a.steps)
     except PorosStepCheckError as exc:
         report.update(error=exc.code, witness=exc.witness)
         _write_json(out / f"{a.arm}.json", report)

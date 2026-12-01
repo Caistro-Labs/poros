@@ -15,7 +15,7 @@ import re
 import subprocess
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from poros.core.errors import (
     PorosConfigError,
@@ -29,6 +29,10 @@ from poros.core.errors import (
 DEVICE_CLASSES = ("apple-m4-10gpu-16gb",)
 # A test tool for a developer: plan and guard as if this Mac had this many GB, no more than it has.
 DEV_MEMORY_ENV = "POROS_DEV_MAC_MEMORY_GB"
+# A test tool for a developer: how many of a looped decoder's loop layers a run from the SSD keeps
+# on the device (a whole number), in place of what the plan's arithmetic allows
+# (poros.metal.table.layers_to_keep). Only where bytes come from changes, never a result.
+KEEP_LAYERS_ENV = "POROS_MAC_KEEP_LAYERS"
 _CLASS = re.compile(r"apple-[a-z0-9-]+-\d+gpu-[1-9]\d*gb")
 
 PINS = {
@@ -79,7 +83,13 @@ _ACCEPTED = {
     "path": (None, "sequential"),
     # PEFT's modules: false says what a Mac runs.
     "fused_compute": (None, False),
+    # Attention and the loss a chunk at a time for long rows (poros.metal.longrow).
+    "mac_long_rows": (None, True, False),
 }
+# What a field takes on a Mac beside its default for a looped decoder whose visits this path runs
+# alone (``runs_visits``): its experts are its pack's NF4, and its runs record so (a resume or an
+# evaluation reads it back). Any other model is refused the field here, as before.
+_LOOPED_ACCEPTED = {"moe_expert_format": ("nf4",)}
 # Why a CUDA setting has no Mac counterpart, and what to set instead: a refusal says both.
 _CUDA_ONLY = {
     "path": ("a Mac trains one micro-batch at a time through every layer (path: sequential), and "
@@ -246,7 +256,8 @@ def validate(config: Any) -> None:
     for name in sorted(set(fields) - ALLOWED - _FROM_TABLE):
         value = getattr(config, name)
         accepted = _ACCEPTED.get(name, (fields[name].get_default(call_default_factory=True),))
-        if value not in accepted:
+        if value not in accepted and not (value in _LOOPED_ACCEPTED.get(name, ())
+                                          and _looped_config(config)):
             refused.append(f"{name}={value!r}")
     if refused:
         names = [r.split("=", 1)[0] for r in refused]
@@ -260,6 +271,116 @@ def validate(config: Any) -> None:
                                           "them for the model"] if rest else [])) + "."
             if fix else "Remove these settings. On a Mac, Poros picks them for the model.",
         )
+
+
+# The looped decoders (a layer run once per loop pass, poros.moe.carried.declares_visits) whose
+# visits this path runs, on the family's own visit runner (PorosTrainer._setup_visits_on_metal):
+# Inkling 2 Mini's. Such a family is any other family here: trained where it is validated or its
+# user asserts it. Any other looped decoder is refused on a Mac (poros.preflight.arch.MAC_LOOPED).
+VISIT_FAMILIES = frozenset({"inkling2_loop", "inkling2_loop_text"})
+
+
+# Why a Mac MoE run stops after resolving the snapshot it
+# would pack (PorosTrainer._check_resolved_on_metal), before the pack.
+#: its config.json could not be read or parsed (the pack could not have read it either)
+RESOLVED_UNREAD = ("Poros resolved {model} but could not read or parse its config.json ({error}), "
+                   "so this run stopped")
+RESOLVED_UNREAD_FIX = ("Fix or replace the model files, or set model_revision to a revision with a "
+                       "valid config.json.")
+#: it names another family than the one the run was checked as before the download
+RESOLVED_OTHER_FAMILY = ("Poros checked {model} as {routed}, but the model here is {resolved}, so "
+                         "this run stopped")
+RESOLVED_OTHER_FAMILY_FIX = ("Set model_revision to the intended Hub revision, or restore the "
+                             "local model folder, then start the run again.")
+
+
+def _as_family(source: Any) -> Any:
+    """``source`` as a family, never as a path: a bare model_type is ``{"model_type": it}``
+    (``poros.moe.carried.declares_visits`` reads a string that names a folder as that folder,
+    so a stray ``./qwen3_moe/`` in the working directory would answer for the family); a
+    config.json dict or a config object as it is."""
+    return {"model_type": source} if isinstance(source, str) else source
+
+
+def _type_of(source: Any) -> Any:
+    """The model_type ``source`` names: a config.json dict's, a bare model_type itself, or a
+    config's. Nothing here reads a path."""
+    if isinstance(source, dict):
+        return source.get("model_type")
+    return source if isinstance(source, str) else getattr(source, "model_type", None)
+
+
+def family_of(model_type: Any) -> Any:
+    """One key per family: a carried family's names (Inkling 2 Mini's wrapper and its text
+    decoder) are one family, poros.moe.carried's module for them; any other type is itself."""
+    from poros.moe.carried import CARRIED
+
+    return CARRIED.get(model_type, model_type) if isinstance(model_type, str) else model_type
+
+
+def runs_visits(source: Any) -> bool:
+    """Whether this path runs the decoder of ``source`` (a model_type, a config.json dict or a
+    config; never read as a path) as visits: a looped decoder of a family in
+    ``VISIT_FAMILIES``."""
+    from poros.moe.carried import declares_visits
+
+    source = _as_family(source)
+    return declares_visits(source) and _type_of(source) in VISIT_FAMILIES
+
+
+# What the Mac's pack reads as the family's release (poros.metal.pack._released, the family's
+# codec): config.json's quantization marker as the release writes it, with most of its weights
+# stored as NVFP4 codes or MXFP8 scales (bytes) or MXFP8 values and NVFP4 scales (float8 e4m3);
+# and, with no quantization config, a save of the decoder in bf16.
+RELEASE_MARK = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+RELEASE_DTYPES = frozenset({"U8", "F8_E4M3"})
+
+
+def reads_release(raw: Optional[dict], weights_format: Optional[str]) -> bool:
+    """Whether the Mac's pack reads a checkpoint of ``raw`` (its config.json) whose weights are
+    mostly ``weights_format`` (a safetensors dtype as ``poros arch`` reads it): a looped family
+    this path runs (``runs_visits``) that is either the release (its own quantization marker,
+    and bytes or float8 e4m3) or an unquantized bf16 save. Nothing else is: not an unmarked
+    bytes or float8 conversion, an F16 or F32 one, another quantizer's (AWQ, GPTQ), nor weights
+    whose format could not be read (None, "unknown": their own reason stands)."""
+    if not raw or not runs_visits(raw):
+        return False
+    text = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
+    marks = [q for q in (raw.get("quantization_config"), text.get("quantization_config"))
+             if q is not None]
+    if not marks:
+        return weights_format == "BF16"
+    if any(not isinstance(q, dict) or any(q.get(k) != v for k, v in RELEASE_MARK.items())
+           for q in marks):
+        return False
+    return weights_format in RELEASE_DTYPES
+
+
+def declares_visits_of(source: Any) -> bool:
+    """``poros.moe.carried.declares_visits`` of ``source`` read as a family, never as a path
+    (``_as_family``)."""
+    from poros.moe.carried import declares_visits
+
+    return declares_visits(_as_family(source))
+
+
+def refuses_looped(source: Any) -> bool:
+    """Whether ``source`` (a model_type, a config.json dict or a config; never read as a path)
+    is a looped decoder this path does not run (``runs_visits``): refused on a Mac before any
+    row, store or download, whatever its status or assertion."""
+    return declares_visits_of(source) and not runs_visits(source)
+
+
+def _looped_config(config: Any) -> bool:
+    """Whether ``config`` trains a looped decoder whose visits this path runs, as its config.json
+    says; False where that cannot be read (nothing is let through on a guess)."""
+    from poros.plan.configs import read_model_config
+
+    try:
+        raw = read_model_config(config.model_name_or_path, getattr(config, "model_revision", None))
+    except Exception:  # unreadable: as a model that is not one
+        return False
+    return bool(raw) and runs_visits(raw)
 
 
 def names_experts(raw: dict) -> bool:
@@ -295,14 +416,26 @@ def settle(config: Any) -> None:
 
 
 def _refuse_a_looped_decoder(config: Any) -> None:
-    """A decoder that runs its layers as visits (a looped one, as its config class declares) is
-    not the Mac's path's to train, whatever its status or assertion: refused before any row,
-    store or download (poros.preflight.arch.MAC_LOOPED)."""
-    from poros.moe.carried import declares_visits
+    """A decoder that runs its layers as visits (a looped one, as its config class declares)
+    whose visits this path does not run (``refuses_looped``) is refused, whatever its status or
+    assertion, before any row, store or download (poros.preflight.arch.MAC_LOOPED). One it runs
+    (``VISIT_FAMILIES``) trains where it is validated or its user asserts it: else it meets the
+    not-validated refusal here, before its row is looked up, as the route would refuse it
+    (poros.preflight.start.route)."""
     from poros.plan.configs import read_model_config
 
     raw = read_model_config(config.model_name_or_path, getattr(config, "model_revision", None))
-    if raw and declares_visits(raw):
+    if raw and runs_visits(raw):
+        # not validated and not asserted: the refusal any such family meets, before its row is
+        # looked up (whose absence would say only that it does not train on a Mac)
+        from poros.core.arch_registry import arch_status, registry_type
+
+        kind = registry_type(raw)
+        if isinstance(kind, str) and arch_status(kind) not in ("validated", "user_asserted"):
+            from poros.preflight.start import require_arch
+
+            require_arch(kind, "error")
+    if raw and refuses_looped(raw):
         from poros.preflight.arch import LoopedOnAMacError, mac_looped, mac_looped_fix
 
         raise LoopedOnAMacError(f"{config.model_name_or_path}: {mac_looped(raw)}.",

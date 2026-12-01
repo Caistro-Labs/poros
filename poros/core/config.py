@@ -133,10 +133,69 @@ def sequential_reason(cfg: Any, model: Optional[dict] = None) -> Optional[str]:
 
     if registry_type(model) in validated_arch_types("moe") and text.get("output_router_logits"):
         return "a MoE model's router aux loss (output_router_logits)"
-    if registry_type(model) in ("inkling2_loop", "inkling2_loop_text"):
+    if not VISIT_MAJOR_ENABLED and _looped(model):  # its visit-major loop is off (above)
         return ("a decoder that reruns its middle layers once per loop pass (Inkling 2 Mini), "
                 "whose layer visits block-major order does not walk")
     return None
+
+
+# Why a path left unset is sequential for a looped decoder (Inkling 2 Mini), whose block-major
+# paths (visit-major, poros.train.visit_major) train when set: recorded as path_reason.
+LOOPED_DEFAULT_SEQUENTIAL = ("a decoder that reruns its middle layers once per loop pass "
+                             "(Inkling 2 Mini): the sequential loop unless path is set")
+
+
+# The field descriptions of the two long-row settings: what ``poros schema config`` and the docs
+# say of each.
+CHUNKED_SOFTCAP_LOSS_TEXT = (
+    "Models with a soft-capped LM head (Gemma 2, Gemma 4, Gemma 4 MoE): compute cross-entropy loss "
+    "in row chunks, applying the soft cap per chunk instead of building the full [tokens, vocab] "
+    "logits. false (default): compute full logits and cross-entropy; true: require chunked loss. "
+    "Looped decoders (Inkling 2 Mini) enable this automatically on CUDA when supported. Recorded "
+    "in ran_compute.")
+MEMORY_EFFICIENT_ATTENTION_TEXT = (
+    "Dense models on CUDA: use the memory-efficient attention kernel instead of building a [heads, "
+    "tokens, tokens] score matrix. null (default): enabled in deterministic mode when the math "
+    "backend's score matrix at max_seq_length would exceed 20% of total GPU memory "
+    "(poros.core.compute.attention_choice), otherwise off; true: require it (refused off CUDA, "
+    "without SDPA, or with attention dropout or a soft cap); false: keep the math backend in "
+    "deterministic mode (when deterministic is false, torch still chooses the SDPA kernel). Chosen "
+    "once per run and recorded in ran_compute.")
+
+CHUNKED_HEAD_TEXT = (
+    "Chats, pairs, and the Python API (poros.Run) on a dense model: compute the LM head's "
+    "per-token log probabilities in row chunks instead of building the full [tokens, vocabulary] "
+    "logits. null (default): enabled when one pass's logits would exceed 12.5% of total GPU memory "
+    "(poros.core.compute.head_choice), otherwise off; true: require it (refused off CUDA or on an "
+    "unsupported LM head); false: off. Chosen once per run and recorded in ran_compute.")
+
+CHUNKED_SETTINGS_CLASH = (
+    "Cannot set chunked_softcap_loss: true with chunked_head: false. chunked_softcap_loss covers a "
+    "soft-capped head (loss and poros.Run log probabilities), while chunked_head applies to "
+    "uncapped heads, so these settings conflict.")
+CHUNKED_SETTINGS_FIX = "Unset chunked_head, or set chunked_softcap_loss: false."
+
+
+# The looped family's visit-major loop (poros.train.visit_major), exact but measured slower than
+# the sequential loop, is off in this release: with this False the family's block-major paths
+# are refused as before the loop existed (``sequential_reason``). The one switch: no setting or
+# environment variable.
+VISIT_MAJOR_ENABLED = False
+
+
+def _looped(model: Optional[dict]) -> bool:
+    if not model:
+        return False
+    from poros.core.arch_registry import registry_type
+
+    return registry_type(model) in ("inkling2_loop", "inkling2_loop_text")
+
+
+def default_sequential_reason(model: Optional[dict] = None) -> Optional[str]:
+    """Why a CUDA run whose path is left unset takes the sequential loop though block-major could
+    train it (``sequential_reason`` finds nothing): a looped decoder, until its visit-major order
+    is measured against the sequential loop on a GPU. None for every other model."""
+    return LOOPED_DEFAULT_SEQUENTIAL if _looped(model) else None
 
 
 def moe_grouping(cfg: Any) -> str:
@@ -217,10 +276,12 @@ class PorosConfig(BaseModel):
     # max_grad_norm=0, max_steps=-1, save_total_limit<=0) stay allowed.
 
     # -- Blockwise Residency --
-    # None = validated default 4 (not guessed from VRAM)
+    # None = validated default 4; the check may lower it as its last step (block_size_reason)
     block_size: Optional[int] = Field(None, ge=1, description=(
         "Frozen decoder layers streamed to the GPU together. null (default): 4, the validated "
-        "value, the same on every machine (never guessed from free VRAM). Larger is faster "
+        "value; where a run would not leave the GPU's headroom after every cheaper move, the "
+        "check lowers it to 2, then 1, and says so (block_size_reason). A value you set is "
+        "kept. Larger is faster "
         "and takes more VRAM; smaller takes less VRAM and is slower. It never changes a "
         "value."))
     freeze_embeddings: bool = Field(True, description=(
@@ -475,7 +536,16 @@ class PorosConfig(BaseModel):
         "(YAML and the CLI also take 4G, 512M). Default 4 GiB."))
     offload_suffix_inputs_to_cpu: bool = Field(False, description=(
         "Keep each streamed block's saved input in host RAM, not VRAM, until its backward "
-        "reads it; less VRAM, same values."))
+        "reads it; less VRAM, same values. Left unset, the check turns it on where it moves a "
+        "run to the sequential loop and its inputs on the GPU are past this GPU's memory "
+        "(inputs_reason says so)."))
+    block_size_reason: Optional[str] = Field(None, description=(
+        "Machine-written: why block_size, left unset, was lowered for the run, from what, and "
+        "that a smaller block is slower (the check's last step)."))
+    inputs_reason: Optional[str] = Field(None, description=(
+        "Machine-written: why offload_suffix_inputs_to_cpu, left unset, was turned on for the "
+        "run (the check, moving it to the sequential loop where its inputs on the GPU are "
+        "past this GPU's memory)."))
 
     # -- Data --
     dataset: Optional[str] = Field(None, description=(
@@ -558,6 +628,16 @@ class PorosConfig(BaseModel):
         "On a Mac: stop the run before memory pressure hurts the machine "
         "(poros/metal/watchdog.py). Read only; never written to a run's records, and nothing "
         "reads it off a Mac."))
+    # On a Mac, attention a chunk of queries at a time and the loss a chunk of logits at a time
+    # (poros.metal.longrow decides, poros.metal.chunked computes); what ran is ran_compute's
+    # mac_long_rows. Written to a run's records only where set, so a config that leaves it unset
+    # dumps as it did before the field.
+    mac_long_rows: Optional[bool] = Field(None, description=(
+        "On a Mac: attention a chunk of queries at a time and the loss a chunk of logits at a "
+        "time, so long rows never hold the whole score matrix or the whole logits; values differ "
+        "from the whole computation by rounding. null (default): on where the row length needs "
+        "it (poros/metal/longrow.py); true: on; false: off. What ran is ran_compute's "
+        "mac_long_rows. Nothing reads it off a Mac."))
     # Live stdout progress display. When True (default), PorosTrainer.train()
     # prints a compact per-`logging_steps` line and a final summary directly to
     # stdout, independent of any root-logger configuration -- so a plain script
@@ -681,6 +761,25 @@ class PorosConfig(BaseModel):
         "to the others. null (default): on where it applies; false: PEFT's modules. On a MoE "
         "model with the fused expert compute, its attention, RMSNorms and loss. What ran is "
         "ran_compute."))
+    # The looped decoder's soft-capped loss runs a chunk of rows at a time always; another
+    # soft-capped head's only where this is set (poros.train.compute: install_head_loss).
+    chunked_softcap_loss: bool = Field(False, description=CHUNKED_SOFTCAP_LOSS_TEXT)
+    # The dense models' attention through the memory-efficient SDPA kernel (no T x T matrix),
+    # decided once a run (poros.core.compute.attention_choice; poros.train.compute).
+    memory_efficient_attention: Optional[bool] = Field(
+        None, description=MEMORY_EFFICIENT_ATTENTION_TEXT)
+    # poros.Run's LM head (chats, pairs, the Python API) at long rows: the per-token log
+    # probabilities a chunk of rows at a time, decided once a run (poros.core.compute.head_choice)
+    chunked_head: Optional[bool] = Field(None, description=CHUNKED_HEAD_TEXT)
+    # A dense Qwen3.5 model's linear-attention layers (poros.core.compute.linear_attention_choice;
+    # poros.train.compute.install_linear_attention): the same switch as POROS_LINEAR_ATTENTION,
+    # which it takes the place of where set (the two set to different modes are refused).
+    linear_attention: Optional[Literal["reference", "windowed", "kernel"]] = Field(
+        None, description=(
+            "Linear-attention mode for dense Qwen3.5, 3.6, and 3.8 models on CUDA. Default null "
+            "uses POROS_LINEAR_ATTENTION or reference (standard implementation). Use kernel for "
+            "the GPU kernel, or windowed for slower testing. Resumes keep the checkpoint mode. "
+            "Recorded in ran_compute."))
     # Machine-written, read back with a saved config, never a setting: what computed the run
     # (poros.core.compute decides; the trainer records), beside the settings, as ran_path is.
     ran_compute: Optional[Dict[str, Any]] = Field(None, description=(
@@ -779,6 +878,17 @@ class PorosConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
+    def _one_setting_per_head(self) -> "PorosConfig":
+        """chunked_softcap_loss decides a soft-capped head (its loss and poros.Run's log
+        probabilities alike), chunked_head an uncapped one: chunked_softcap_loss: true with
+        chunked_head: false says two things of a soft-capped head and is refused."""
+        if self.chunked_softcap_loss and self.chunked_head is False:
+            from poros.core.errors import PorosConfigError
+
+            raise PorosConfigError(CHUNKED_SETTINGS_CLASH, remediation=CHUNKED_SETTINGS_FIX)
+        return self
+
+    @model_validator(mode="after")
     def _check_store_installed(self) -> "PorosConfig":
         from poros.stores import check_store_name
 
@@ -832,12 +942,63 @@ class PorosConfig(BaseModel):
 
     # Whether path was decided for the run (apply_cuda_defaults, decide_path) rather than set.
     _path_decided: bool = PrivateAttr(False)
+    # The length poros train proved its data reaches: a row the run's own builder keeps, tokenized
+    # with the model's tokenizer, fills it (poros.cli.verbs.train_data.proven_length); None: no
+    # evidence. A config is reached only at exactly that max_seq_length (poros.plan.make.
+    # rows_reach): at any other a copy plans, a cap. Batches pad to their longest row, so where
+    # it is not proven max_seq_length is only a cap. Not saved.
+    _reached_length: Optional[int] = PrivateAttr(None)
+    # A plan of the release's figures and rules (b7df188e1): what the check decides a cap's path
+    # and tables on (poros.plan.make.as_released). Not saved.
+    _as_released: bool = PrivateAttr(False)
+    # The LM head the run's loop takes, told by its caller, never guessed: "chunked" (the
+    # classic loop's head, a chunk of rows at a time: PorosTrainer.train, poros train's classic
+    # loop), "run" (poros.Run's, a recipe's, a loop file's: poros.core.compute.head_choice
+    # decides it, and the plan decides it alike: poros.plan.make.run_head) or "full" (the whole
+    # logits, told as such). None: not told (poros.plan.make._head_of). Not saved.
+    _head: Optional[str] = PrivateAttr(None)
+    # The loop poros train resolved for the run (poros.recipes.choose: "classic", a recipe's name,
+    # a loop file), told once: a pair recipe passes two rows. None: not told. Not saved.
+    _loop: Optional[str] = PrivateAttr(None)
     # store: ssd with a store_path a run folder recorded (poros.stores.recorded_store): that
     # store is only read, and the load builds here instead when it cannot be reused. Not saved.
     _store_build_path: Optional[str] = PrivateAttr(None)
     # moe_expert_format read from a run's own record (poros eval): it is that run's base, so
     # POROS_INKLING_EXPERTS does not contradict it (poros.moe.inkling2.formats.asked_format).
     _expert_format_recorded: bool = PrivateAttr(False)
+    # A Mac resume: the long-row decision its checkpoint's run recorded (ran_compute's
+    # mac_long_rows; {} for a checkpoint written before it), which the pre-run check sizes and the
+    # run computes with (poros.metal.longrow.adopt_checkpoint, effective). Not saved.
+    _mac_long_rows_resumed: Optional[dict] = PrivateAttr(None)
+    # The data's shape as the recipe resolved it (poros.recipes.choose: "chats", "text" or
+    # "pairs"), set once by whoever resolved it: a pair file passes two rows a pass whatever
+    # recipe was named ("auto"). Read by poros.core.compute.pass_rows. Not saved.
+    _data_shape: Optional[str] = PrivateAttr(None)
+    # A resume's checkpoint as its run took them (ran_compute): its run head ("chunked", "full";
+    # "" none recorded, or a bare checkpoint: the full logits) and whether its soft-capped loss
+    # ran in chunks; set by poros.preflight.resume.resumed_compute where chunked_head is unset or
+    # null, read by the plan (poros.plan.make) for the head and loss the resume keeps (the run's
+    # own RunCompute.keep_checkpoint_run_head and keep_checkpoint_head_loss). Not saved.
+    _resumed_head: Optional[str] = PrivateAttr(None)
+    _resumed_loss: Optional[bool] = PrivateAttr(None)
+    # and the attention kernel it ran (RunCompute.keep_checkpoint_attention: none recorded, the
+    # math backend), which the resume restores whatever this card would choose
+    _resumed_attention: Optional[str] = PrivateAttr(None)
+    # The placement a measured run's coverage granted at the gate (poros.preflight.fit
+    # .release_floor: path, block, tables in host RAM, inputs in host RAM): the run's own load
+    # checks it again. Not saved.
+    _measured_placement: Optional[tuple] = PrivateAttr(None)
+    # A resume of a kernel run whose path poros train took from its checkpoint's ran_path, before
+    # the pre-run check (poros.preflight.resume.adopt_kernel_path): that path, whose memory
+    # refusal names the two ways on (LINEAR_ATTENTION_PATH_ADOPTED_FIX). None: not taken. Not
+    # saved.
+    _kernel_path: Optional[str] = PrivateAttr(None)
+    # A resume's checkpoint's linear-attention mode as its run recorded it (ran_compute's
+    # linear_attention and linear_attention_reason; mode "" where none was recorded), set by
+    # poros.preflight.resume.resumed_compute (poros train --resume-from, Run.open): the trainer
+    # decides from it at setup, and the check's linear-attention note is for new runs. None: not
+    # a resume known before the setup. Not saved.
+    _resumed_linear_attention: Optional[dict] = PrivateAttr(None)
 
     @property
     def path_decided(self) -> bool:
@@ -856,12 +1017,19 @@ class PorosConfig(BaseModel):
         """Every field, but offload_reason only where a run wrote one: a config that never
         decided the tables' place dumps as it did before the field was added; and
         moe_expert_format only where a run uses it (Inkling 2 Mini): every other family's
-        poros_config.json, and so its adapter's manifest, is as it was before the field."""
+        poros_config.json, and so its adapter's manifest, is as it was before the field; and
+        mac_long_rows only where it is set. The long-row settings likewise: chunked_head,
+        memory_efficient_attention and linear_attention only where set, chunked_softcap_loss
+        only where true."""
         out = handler(self)
         if isinstance(out, dict):
-            for name in ("offload_reason", "moe_expert_format"):
+            for name in ("offload_reason", "moe_expert_format", "inputs_reason",
+                         "block_size_reason", "mac_long_rows", "chunked_head",
+                         "memory_efficient_attention", "linear_attention"):
                 if out.get(name) is None:
                     out.pop(name, None)
+            if out.get("chunked_softcap_loss") is False:  # unset: as before the field
+                out.pop("chunked_softcap_loss", None)
         return out
 
     def decide_offload(self, on: bool, reason: Optional[str] = None) -> None:
@@ -871,6 +1039,28 @@ class PorosConfig(BaseModel):
             return
         self.offload_embeddings_and_head = on
         self.offload_reason = reason if on else None
+
+    def tell_loop(self, loop: str) -> None:
+        """The loop the run trains, from its caller (poros train: poros.recipes.choose), read by
+        the plan: "classic" takes the chunked head; a recipe or a loop file trains through
+        poros.Run, whose head poros.core.compute.head_choice decides ("run": the plan decides it
+        the same way, poros.plan.make.run_head)."""
+        self._loop = loop
+        self._head = "chunked" if loop == "classic" else "run"
+
+    def tell_head(self, head: str) -> None:
+        """The LM head, from a caller that knows its own loop (PorosTrainer's classic loop:
+        "chunked"; poros.Run: "run", as head_choice decides it), where no caller told it
+        already."""
+        if self._head is None:
+            self._head = head
+
+    def decide_inputs(self, reason: str) -> None:
+        """Turn ``offload_suffix_inputs_to_cpu`` on for the run, for ``reason``, where it was left
+        unset (a value you set stays as set)."""
+        if "offload_suffix_inputs_to_cpu" in self.model_fields_set:
+            return
+        self.offload_suffix_inputs_to_cpu, self.inputs_reason = True, reason
 
     def apply_cuda_defaults(self, model: Optional[dict] = None) -> None:
         """Decides ``path`` where this config left it unset, for a CUDA run: block-major's
@@ -883,7 +1073,7 @@ class PorosConfig(BaseModel):
         train); the Mac and the CPU never call it, so they train sequentially."""
         if self.path is not None:
             return
-        why = sequential_reason(self, model)
+        why = sequential_reason(self, model) or default_sequential_reason(model)
         if why is not None:
             self.decide_path("sequential", why)
         else:

@@ -101,7 +101,7 @@ def test_part_of_a_name_asks_which_never_guesses(argv, ctx, capsys):
 
 def test_models_lists_the_catalog(ctx, capsys):
     code, obj = run(["models"], ctx, capsys)
-    assert code == 0 and obj["schema"] == "poros.models.v1" and len(obj["models"]) == 23
+    assert code == 0 and obj["schema"] == "poros.models.v1" and len(obj["models"]) == 24
 
 
 def test_a_download_of_unknown_size_needs_a_yes(ctx, capsys, monkeypatch):

@@ -26,7 +26,7 @@ jobs:
     # ML tests skip themselves; -ra shows why, so an empty run is visible.
     name: Torch-free (${{ matrix.python }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 25
+    timeout-minutes: 75 # the whole of tests/
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +60,7 @@ jobs:
     # them or fails: a cell never tests a release it did not name.
     name: Linux torch (${{ matrix.cell }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    timeout-minutes: 75 # the whole of tests/: 40 to 49 minutes on the 1.0.1 pull request
     strategy:
       fail-fast: false
       matrix:

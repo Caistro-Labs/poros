@@ -59,6 +59,9 @@ class _TrainerState:
     # what a recipe trains on (poros.data.Data: fingerprint, rows, kind), written beside each
     # checkpoint (poros.preflight.resume.DATA_RECORD) so a resume can check it reads the same
     _data_record: Optional[Dict[str, Any]] = None
+    # True while start_from_adapter loads an earlier run's adapter: its weights only, no compute
+    # of that run restored (checkpointing.load_checkpoint)
+    _weights_only: bool = False
     # the held-out score the next save keeps in its eval.json, with the step whose weights it
     # scored (poros.train.evals.write_score): the loop and Run.evaluate set it, checkpointing
     # writes it; and the run's first score, which a resume reads back so its summary's "from"
@@ -81,6 +84,8 @@ class _TrainerState:
     _signature_cache: Dict[type, Any]
     _prefetch_stream: Optional["torch.cuda.Stream"]  # loop makes it; block_major reads it
     _witness: Optional[Any]  # the non-finite witness
+    # a looped decoder's visits on the Mac's layer manager (trainer._setup_visits_on_metal)
+    _visit_runner: Optional[Any] = None
 
     # -- the optimizer and the run's progress (trainer; loop writes) --
     optimizer: Optional["optim.Optimizer"]
@@ -96,13 +101,24 @@ class _TrainerState:
     history: "RunHistory"  # losses, grad norms, step times, ... (poros.train.progress owns it)
     _event_writer: Optional["EventWriter"]
     _watchdog: Optional[Any]  # loop's hang watchdog
+    card_check: Optional[Dict[str, Any]]  # the on-card check's record (poros.moe.card_check)
+    _card_check_due: Optional[str]  # the model type whose check this trainer was built without
+    _routed_asserted: Optional[str]  # the asserted carried family the route read (preflight)
+    # a looped decoder's attention: what this construction decides it from (from_pretrained's
+    # argument), and the one decision it trains on (PorosTrainer._inkling_attention)
+    _attention_start: Any
+    _inkling_choice: Optional[Dict[str, Any]]
 
     # -- the sequential loop and block-major (loop, forward, block_major) --
     _retained_forward_blocks: List[int]  # forward keeps them; loop clears them
     _remat_event_log: List[Tuple[str, int]]
     _block_major_ran: Optional[bool]  # None before the first update (ran_path)
+    _adapter_grads_began: bool  # the block-major driver's backward began (poros.Run reads it)
     _block_major_off: bool  # block-major given up for the run (block_major.update)
     _boundary_offload: Optional[Any]  # path: efficient's host slabs (block_major makes them)
+    _seq_parked: Dict[int, Any]  # the sequential loop's saved inputs in them, by block (blockwise)
+    _seq_fetched: Dict[int, Any]  # and those on their way back, a block ahead
+    _visit_major_arena: Optional[Any]  # visit-major's waiting gradients' host slabs
     _moe_batch: Optional[Any] = None  # block_major's per-update MoE batch state
     _moe_dq_logged: bool = False  # block_major said once that MoE experts dequantize per pass
     _boundary_offload_logged: bool = False  # block_major said once where block inputs go

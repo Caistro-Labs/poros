@@ -246,6 +246,8 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
   local vwhy; vwhy=$("$PY" "$H/visits.py" "$m" 2>"$OUT/logs/visits_$k.txt") || {
     record FAIL "$k:visits" "could not tell whether its decoder runs as visits (logs/visits_$k.txt)"; return; }
   if [ "$PLAN" = 1 ] && [[ ",${FG_PLAN_VISITS:-}," == *",$k,"* ]]; then vwhy="(its sequential reason)"; fi
+  # A looped decoder's block-major paths (visit-major, poros.train.visit_major) are refused while
+  # poros.core.config.VISIT_MAJOR_ENABLED is False, as in this release: these arms expect that.
   if want paths && [ -n "$vwhy" ]; then  # block-major is refused for it: that refusal is the check
     local refok=1
     for p in eff:path=efficient fast:path=fast; do
@@ -259,7 +261,9 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
     for tag in seq rep; do  # path left unset: the run decides the sequential path, and says why
       run "${k}_$tag" "$m" $B; local src=$?
       if [ $src != 0 ]; then ok=0; why="$why $tag:rc$src(logs/${k}_$tag.txt)"; continue; fi
-      if expect "${k}_$tag" ran=sequential "path_reason~$vwhy" offload=none $exp cache=sequential; then :
+      # no cache= item: a looped decoder's sequential loop sizes its expert cache after update 1
+      # (poros.train.compute), so it never records the plain sequential loop's one layer
+      if expect "${k}_$tag" ran=sequential "path_reason~$vwhy" offload=none $exp; then :
       else ok=0; record FAIL "$k:ran:$tag" "$(fails_of "${k}_$tag")"; fi
     done
     if [ $ok = 1 ] && [ $refok = 1 ]; then
@@ -268,7 +272,7 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
     if [ -d "$OUT/runs/${k}_rep" ] && compare "${k}_seq" "${k}_rep"; then
       record PASS "$k:repeat" "sequential twice bitwise, digest $(digest "${k}_seq__${k}_rep.json" | cut -c1-16)"
     else record FAIL "$k:repeat" "sequential run-to-run differs or did not run (cmp/${k}_seq__${k}_rep.txt)"; fi
-    [ $ok = 1 ] && record PASS "$k:ran" "every run: sequential, for its reason; no offload_reason, $exp, expert cache one layer"
+    [ $ok = 1 ] && record PASS "$k:ran" "every run: sequential, for its reason; no offload_reason, $exp"
   fi
   if want paths && [ -z "$vwhy" ]; then
   for p in seq:path=sequential eff:path=efficient fast:path=fast "res:path=fast resident_blocks=999" rep:path=fast; do
@@ -303,7 +307,15 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
   [ $ok = 1 ] && record PASS "$k:ran" "every run: the path asked ran, no offload_reason, $exp$cw"
   fi
 
-  if want moeref && [ "$entry" = moe ] && grep -q "moe=fused" <<< "$exp"; then  # the reference experts on the same model
+  if want moeref && [ "$entry" = moe ] && grep -q "moe=fused" <<< "$exp" && [ -n "$vwhy" ]; then
+    # a looped decoder: the reference experts on the sequential path it trains on, twice bitwise
+    local rok=1
+    run "${k}_mref_seq" "$m" $B moe_expert_compute=reference || rok=0
+    run "${k}_mref_rep" "$m" $B moe_expert_compute=reference || rok=0
+    if [ $rok = 1 ] && compare "${k}_mref_seq" "${k}_mref_rep" && expect "${k}_mref_seq" ran=sequential moe=reference reason=none; then
+      record PASS "$k:moe-ref" "reference experts, sequential twice bitwise, digest $(digest "${k}_mref_seq__${k}_mref_rep.json" | cut -c1-16)"
+    else record FAIL "$k:moe-ref" "rc/compare/expect failed (cmp/${k}_mref_seq__${k}_mref_rep.txt, ran/${k}_mref_seq.json)"; fi
+  elif want moeref && [ "$entry" = moe ] && grep -q "moe=fused" <<< "$exp"; then  # the reference experts on the same model
     local rok=1
     run "${k}_mref_seq" "$m" $B path=sequential moe_expert_compute=reference || rok=0
     run "${k}_mref_fast" "$m" $B path=fast moe_expert_compute=reference || rok=0
@@ -314,6 +326,7 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
 
   if [ "$tier" = full ] && want refcheck; then
     local C="lora_dropout=0.05 learning_rate=1e-4 max_steps=$UPDATES eval_split=0.0 path=fast $BS seed=42 lora_target_modules=null"
+    [ -n "$vwhy" ] && C="${C/ path=fast/}"  # a looped decoder: the sequential path its runs take
     local REF="fused_compute=false"; [ "$entry" = moe ] && REF="moe_expert_compute=reference"
     if [ "$entry" = moe ] && ! grep -q "moe=fused" <<< "$exp"; then
       record SKIP "$k:refcheck" "the default is the reference experts here (fused cannot run them: $(jget "$OUT/ran/${k}_fast.json" compute_reason | cut -c1-120))"
@@ -330,18 +343,30 @@ family() {  # family KEY ENTRY REPO REV MODE LAYERS TIER EXPECT NOTES
   fi
   if [ "$tier" = full ] && want moegate; then
     if [ "$entry" = moe ]; then  # streamed vs resident, poros.moe's own gate
+      # both arms on the expert compute the row expects its runs to take (moe=fused|reference)
+      local mexp; mexp=$(grep -o 'moe=[a-z]*' <<< "$exp" | head -1); mexp=${mexp#moe=}; mexp=${mexp:-reference}
       gpu timeout -k 30 "$RTO" "$PY" "$TREE/scripts/moe_absolute_gate.py" --model "$m" --loader streamed \
-        --lora-dropout 0.05 --seq-len 64 --steps 4 --out "$OUT/cmp/${k}_moe_gate.json" > "$OUT/logs/${k}_moe_gate.txt" 2>&1
+        --lora-dropout 0.05 --seq-len 64 --steps 4 --expert-compute "$mexp" \
+        --out "$OUT/cmp/${k}_moe_gate.json" > "$OUT/logs/${k}_moe_gate.txt" 2>&1
       local grc=$?
+      local ran; ran="$(jget "$OUT/cmp/${k}_moe_gate.json" streamed.report.expert_compute)/$(jget "$OUT/cmp/${k}_moe_gate.json" resident.report.expert_compute)"
+      # the attention each arm ran (Inkling 2: its path, kernel, torch or eager; None for a family
+      # without it): the script builds through prepare_moe, so POROS_INKLING_ATTENTION decides it
+      local attn; attn="$(jget "$OUT/cmp/${k}_moe_gate.json" streamed.attention.path)/$(jget "$OUT/cmp/${k}_moe_gate.json" resident.attention.path)"
       local gskip
       if [ $grc != 0 ] && gskip=$(resident_oom "$OUT/logs/${k}_moe_gate.txt") && [ -n "$vwhy" ]; then
         # a looped decoder's only streamed==resident comparison on this hardware: no SKIP
         record FAIL "$k:moe-gate" "a looped decoder's row needs streamed==resident here (its paths compare sequential with sequential): $gskip"
       elif [ $grc != 0 ] && gskip=$(resident_oom "$OUT/logs/${k}_moe_gate.txt"); then
         record SKIP "$k:moe-gate" "$gskip"
-      elif [ $grc = 0 ] && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" parity.passed)" = True ]; then
-        record PASS "$k:moe-gate" "streamed==resident (losses, grad norms, adapters, eval CE) $(grep -o 'streamed_over_resident[^,]*' "$OUT/cmp/${k}_moe_gate.json" | head -1)"
-      else record FAIL "$k:moe-gate" "rc=$grc parity=$(jget "$OUT/cmp/${k}_moe_gate.json" parity.passed) $(tail -1 "$OUT/logs/${k}_moe_gate.txt" | cut -c1-160)"; fi
+      elif [ $grc = 0 ] && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" passed)" = True ] \
+           && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" parity.passed)" = True ] \
+           && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" quality.passed)" = True ] \
+           && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" streamed.report.dense_streamed)" = True ] \
+           && [ "$(jget "$OUT/cmp/${k}_moe_gate.json" resident.report.dense_streamed)" = False ] \
+           && [ "$ran" = "$mexp/$mexp" ]; then
+        record PASS "$k:moe-gate" "streamed==resident (losses, grad norms, adapters, eval CE), experts $ran attention $attn $(grep -o 'streamed_over_resident[^,]*' "$OUT/cmp/${k}_moe_gate.json" | head -1)"
+      else record FAIL "$k:moe-gate" "rc=$grc passed=$(jget "$OUT/cmp/${k}_moe_gate.json" passed) parity=$(jget "$OUT/cmp/${k}_moe_gate.json" parity.passed) quality=$(jget "$OUT/cmp/${k}_moe_gate.json" quality.passed) trained=$(jget "$OUT/cmp/${k}_moe_gate.json" trained.passed) dense_streamed=$(jget "$OUT/cmp/${k}_moe_gate.json" streamed.report.dense_streamed)/$(jget "$OUT/cmp/${k}_moe_gate.json" resident.report.dense_streamed) experts asked $mexp, ran $ran attention $attn $(tail -1 "$OUT/logs/${k}_moe_gate.txt" | cut -c1-160)"; fi
     fi
   elif [ -n "$vwhy" ]; then  # a looped decoder's row is not done without it
     record FAIL "$k:moe-gate" "not run (tier $tier, FG_CHECKS ${FG_CHECKS:-all}): a looped decoder's row needs streamed==resident on this hardware"

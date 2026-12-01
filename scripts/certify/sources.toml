@@ -28,9 +28,9 @@
 # poros/plan/cells.json) does not move it. Any other change to poros/ or pyproject.toml moves it,
 # and every run is made again there; generate.py --release refuses while the package differs
 # from the pinned commit's.
-release = "1.0.0"
+release = "1.0.1"
 
-commit = "1a8d7e912b166c373fcfec862ad7297221d33a71"
+commit = "a2f7520893fc01f5d4a0b61499663be3a11b18f7"
 
 # exempt: a file of poros/ that may differ from the pinned commit, by its exact path, with why a
 # run made at the pin is the same run. Only what shows or prints a plan, never what a run
@@ -40,29 +40,102 @@ commit = "1a8d7e912b166c373fcfec862ad7297221d33a71"
 # the pin's in its text alone. The gate parses both versions and compares them with every string
 # constant blanked (code_without_text): a changed default, comparison, call, dict key or
 # f-string expression refuses. --release prints "(strings only)" beside it.
-[[exempt]]
-path = "poros/cli/train_cmd.py"
-reason = "in the session the run's card is on screen from the start of the load, with the load and the wait for the first step as its states; the held-out hint wraps onto rail rows; the trainer is built by the same call with the same arguments, and the run's config, data, hooks and records are the pinned code's; display only"
+
+# Changed after the certification commit: one file whose change is in its string constants alone
+# (strings_only: generate.py compares it with its strings blanked, code_without_text, at every
+# --release), and files that a run never executes: the agents guide, and what poros agents,
+# data, machine and train print or name as the next command before a run starts.
+# Then files changed for the lint workflow alone (strings_only): line breaks, comments and noqa
+# markers, the code with its text blanked the pin's.
 
 [[exempt]]
-path = "poros/cli/ui/components.py"
-reason = "the activity line's label is drawn still, without the moving sweep; display only"
+path = "poros/core/errors.py"
+strings_only = true
+reason = "the control-character pattern written with escapes; the same characters match (all 1,114,112 code points checked) and code with its text blanked is the pin's"
 
 [[exempt]]
-path = "poros/cli/ui/curve.py"
-reason = "a curve of one point is one dot; display only"
+path = "poros/agents.md"
+reason = "the agents guide (text read by coding agents); no run reads it"
 
 [[exempt]]
-path = "poros/cli/ui/run_card.py"
-reason = "the run card draws before its first value: an empty chart, a dash for each value not measured yet, a waiting checkpoint table; display only"
+path = "poros/cli/app.py"
+reason = "message and next-command text of poros agents and poros machine; no run executes it"
 
 [[exempt]]
-path = "poros/cli/ui/screens.py"
-reason = "the session's live surface is the run card from the first frame, or the load's one line where the card does not fit the terminal, drawn from one reading of the run; outside the session the finished summary is the pinned code's, row for row; display only"
+path = "poros/cli/contract.py"
+reason = "message and next-command text of poros agents and poros machine; no run executes it"
 
 [[exempt]]
-path = "poros/cli/ui/train_view.py"
-reason = "the live view can start before the load and is told when the load ends; its hooks pass on the same values; display only"
+path = "poros/cli/verbs/data.py"
+reason = "message and next-command text of poros agents and poros machine; no run executes it"
+
+[[exempt]]
+path = "poros/cli/verbs/machine.py"
+reason = "message and next-command text of poros agents and poros machine; no run executes it"
+
+[[exempt]]
+path = "poros/cli/verbs/train.py"
+reason = "the changed branch runs only when the --data file does not exist and the model name is partial, where no run starts; no run executes it and no setting it decides changes"
+
+[[exempt]]
+path = "poros/cli/commands/train.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/core/linear_attention.py"
+strings_only = true
+reason = "lint and Python 3.11 only: line breaks, comments, noqa markers and the spaces inside one f-string field after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/moe/inkling2/attention_kernels.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/moe/inkling2/modeling.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/plan/estimate.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/plan/make.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/plan/receipts.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/preflight/compute.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/preflight/fit.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/train/compute.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/train/datasets.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
+
+[[exempt]]
+path = "poros/train/run.py"
+strings_only = true
+reason = "lint only: line breaks, comments and noqa markers after the certification commit; code with its text blanked is the pin's"
 
 # RTX 4090, 24 GB, 64 GB host RAM
 

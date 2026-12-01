@@ -50,7 +50,13 @@ def _silu(act) -> bool:
 
 def block_reason(block) -> str | None:
     """None if the fused compute computes this block's experts, else why not (in words): what
-    the block is, whatever the call. ``supported`` adds the call's device and dtype."""
+    the block is, whatever the call. ``supported`` adds the call's device and dtype. Experts
+    whose activation takes the up projection too (Inkling 2's softcapped SwiGLU) run the
+    family's own kernels, which decide (poros.moe.inkling2.fused.block_reason)."""
+    if getattr(block, "act_takes_up", False):
+        from poros.moe.inkling2.fused import block_reason as softcapped_reason
+
+        return softcapped_reason(block)
     act = getattr(block, "act_fn", None)
     if not _silu(act):
         name = getattr(act, "__name__", None) or type(act).__name__

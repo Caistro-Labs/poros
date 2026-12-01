@@ -38,7 +38,8 @@ KEPT = ("model_name_or_path", "model_revision", "quantization", "torch_dtype", "
         "attn_implementation", "deterministic", "enable_prefetch",
         "store", "store_path", "store_options", "sss_ram", "max_seq_length",
         "per_device_batch_size", "gradient_accumulation_steps", "seed", "dataset", "eval_dataset",
-        "eval_split", "eval_rows", "train_on", "dpo_beta", "group_by_length")
+        "eval_split", "eval_rows", "train_on", "dpo_beta", "group_by_length",
+        "memory_efficient_attention", "chunked_softcap_loss", "chunked_head")
 SHAPES = ("chats", "text", "pairs")
 
 
@@ -367,7 +368,8 @@ def engine(cfg: Any, run_dir: Optional[str] = None,
     try:
         with offline():
             trainer = PorosTrainer.from_pretrained(cfg.model_name_or_path, config=cfg,
-                                                   check_fit=False)  # an eval: no fit check
+                                                   check_fit=False,  # an eval: no fit check
+                                                   for_training=False)
     except PorosHostRamError as exc:
         measured = measured_host(run_dir, cfg)
         floor = frozen_floor(cfg)  # what the base must hold there, whatever a run measured
@@ -382,7 +384,8 @@ def engine(cfg: Any, run_dir: Optional[str] = None,
             "GiB when it trained, so eval goes ahead.")
         with offline():
             trainer = PorosTrainer.from_pretrained(cfg.model_name_or_path, config=cfg,
-                                                   check_fit=False, check_host_ram=False)
+                                                   check_fit=False, check_host_ram=False,
+                                                   for_training=False)
     trainer._event_writer = None  # an eval writes no events
     return trainer
 
@@ -400,7 +403,7 @@ def score(trainer: Any, rows: Rows, end: Optional[int]) -> Side:
 
     from poros.losses import cross_entropy, sequence_logprobs
     from poros.train.evals import scoring_out_of_memory
-    from poros.train.run import Run, token_logprobs
+    from poros.train.run import Run, scored_logprobs
 
     run, model, side = Run.from_trainer(trainer), trainer.model, Side()
     pairs = rows.data.pairs
@@ -413,12 +416,9 @@ def score(trainer: Any, rows: Rows, end: Optional[int]) -> Side:
             for batch in rows.data.ordered():
                 parts = []
                 for sub, at in run._slices(batch):
-                    feed = sub.tensors(trainer.device)
                     with scoring_out_of_memory(trainer, len(at), sub.length, "run"):
-                        logits, _ = trainer._forward_eval_logits(
-                            {"input_ids": feed["input_ids"],
-                             "attention_mask": feed["attention_mask"]})
-                        lp = token_logprobs(logits, sub)
+                        # the run's own scoring: chunked where its loss is (Run.forward's)
+                        logits, lp = scored_logprobs(trainer, sub)
                         side.ends += read(logits, lp, sub, rows.ends, end)
                         del logits
                     half = len(sub) // 2 if pairs else len(sub)
@@ -453,6 +453,27 @@ def _stop_if_short(trainer: Any) -> None:
         raise PorosOOMError(f"{dog.why} while scoring.",
                             remediation="Close other apps, then eval again; --rows N scores "
                                         "fewer rows.")
+
+
+def as_trained(trainer: Any, adapter: Path) -> None:
+    """The attention kernel and soft-capped loss the run computed with (its checkpoint's
+    record), on the engine before either side is scored: the base and the run's adapter are
+    scored alike, as the run trained."""
+    keep = getattr(trainer, "keep_recorded_compute", None)  # an engine of the CLI's tests: none
+    if callable(keep):
+        keep(adapter, resume=False)
+
+
+def attention_of(trainer: Any, adapter: Path) -> Optional[str]:
+    """An Inkling 2 eval scores the base and the adapter in the attention the adapter's
+    checkpoint recorded (with POROS_INKLING_ATTENTION unset; set, the setting): the base takes
+    it before its pass, so the change measured is the adapter's, not the attention's. Returns
+    what the eval's record says where the setting is not the checkpoint's attention."""
+    compute = getattr(trainer, "compute", None)
+    take = compute.checkpoint_attention(adapter, resume=False) if compute is not None else None
+    if take is not None:
+        take()
+    return getattr(compute, "attention_eval_note", None)
 
 
 def trained(trainer: Any, adapter: Path) -> None:
@@ -574,6 +595,15 @@ def answers(trainer: Any, asked: List[Ask], end: Optional[int],
                 out.append(said)
     except RuntimeError as exc:
         trainer._raise_if_mps_oom(exc)
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            from poros.train.compute import looped_fused, out_of_memory
+
+            # a looped decoder's run on the fused expert kernels: the error names the reference
+            # compute among its fixes, as a training pass's does; any other run's error goes on
+            # as it was
+            if looped_fused(trainer):
+                raise out_of_memory(trainer, block_size=trainer.config.block_size,
+                                    seq_len=length) from exc
         raise
     finally:
         trainer._stop_watchdog()

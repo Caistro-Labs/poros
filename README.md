@@ -48,8 +48,8 @@ Chats train with **SFT** and preference pairs train with **DPO** automatically; 
       <p><b>RTX 4090 (24 GB):</b> Qwen2.5-72B (41.4 GiB in 4-bit) trains in 13.5 GiB VRAM reserved (9.9 GiB allocated) and 45.1 GiB host RAM at 17.7 s/step (512-token rows, rank 16, 8 rows/step; benchmark run on a 59.6 GiB host).</p>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/Caistro-Labs/poros/main/docs/assets/readme-mac.png" width="100%" alt="Qwen2.5-72B on a 16 GB Mac, an Apple M4. Peak memory 11.4 GiB. The 4-bit model 38.4 GiB. Step time 41.1 s. 128-token rows.">
-      <p><b>M4 Mac (16 GB):</b> Qwen2.5-72B-Instruct (38.4 GiB in 4-bit) streams from an external USB4 SSD at 11.4 GiB peak unified memory and 41.1 s/step on 128-token rows (6-step run). A 144-step run from the internal SSD took loss on 4 held-out rows from 3.01 to 0.68 at 37.9 s/step.</p>
+      <img src="https://raw.githubusercontent.com/Caistro-Labs/poros/main/docs/assets/readme-mac.png" width="100%" alt="Qwen2.5-72B on a 16 GB Mac, an Apple M4. Peak memory 11.4 GiB. The 4-bit model 38.4 GiB. Step time 41.0 s. 128-token rows.">
+      <p><b>M4 Mac (16 GB):</b> Qwen2.5-72B-Instruct (38.4 GiB in 4-bit) streams from an external USB4 SSD at 11.4 GiB peak unified memory and 41.0 s/step on 128-token rows (6-step run). A 144-step run from the internal SSD took loss on 4 held-out rows from 3.01 to 0.68 at 37.9 s/step.</p>
     </td>
   </tr>
   <tr>
@@ -58,8 +58,8 @@ Chats train with **SFT** and preference pairs train with **DPO** automatically; 
       <p><b>RTX 4060 Laptop (8 GB):</b> Qwen3-30B-A3B trains in 6.0 GiB VRAM and 6.4 GiB host RAM at 13.6 s/step (LoRA rank 8, 256-token rows; expert store built on the laptop; measured run, the recipe is certified on the RTX 4090).</p>
     </td>
     <td width="50%" valign="top">
-      <img src="https://raw.githubusercontent.com/Caistro-Labs/poros/main/docs/assets/readme-moe.png" width="100%" alt="Qwen3-30B-A3B on an RTX 4090 with its experts on the SSD, --store ssd. VRAM 21.6 GiB. System RAM 11.2 GiB. 4.3 s per step.">
-      <p><b>MoE experts on disk (<code>--store ssd</code>):</b> Qwen3-30B-A3B on an RTX 4090 runs in 21.6 GiB VRAM and 11.2 GiB host RAM at 4.3 s/step (the <code>moe-30b-ssd</code> recipe, <code>fast</code> path). With experts in host RAM it takes 19.9 GiB of RAM and 9.1 GiB of VRAM.</p>
+      <img src="https://raw.githubusercontent.com/Caistro-Labs/poros/main/docs/assets/readme-moe.png" width="100%" alt="Qwen3-30B-A3B on an RTX 4090 with its experts on the SSD, --store ssd. VRAM 21.6 GiB. System RAM 10.1 GiB. 4.2 s per step.">
+      <p><b>MoE experts on disk (<code>--store ssd</code>):</b> Qwen3-30B-A3B on an RTX 4090 runs in 21.6 GiB VRAM and 10.1 GiB host RAM at 4.2 s/step (the <code>moe-30b-ssd</code> recipe, <code>fast</code> path). With experts in host RAM it takes 19.8 GiB of RAM and 9.1 GiB of VRAM.</p>
     </td>
   </tr>
 </table>
@@ -111,6 +111,7 @@ The models below are examples: any model of a listed architecture trains at any 
 | OLMoE | OLMoE-1B-7B |
 | Qwen2 MoE | Qwen1.5-MoE-A2.7B |
 | DeepSeek-V2 | DeepSeek-V2-Lite |
+| Inkling 2 | Inkling-2-Mini (validated on Linux with an NVIDIA GPU; a machine with 32 GB of RAM trains it at default settings on a 24 GB card; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 128-token rows) |
 | **Machines** | |
 | NVIDIA | Linux, compute capability 8.0 or newer (Ampere, Ada, Hopper, Blackwell) |
 | Mac | Apple silicon, macOS 14 or later |

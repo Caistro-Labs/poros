@@ -11,6 +11,11 @@ Usage on a CUDA machine:
         # both arms read the experts from DIR's .sss (built on first use): streamed from the
         # SSD (poros.sss.SsdSource) vs every expert resident in VRAM
     python scripts/moe_absolute_gate.py --lora-dropout 0.05  # PorosConfig default
+    python scripts/moe_absolute_gate.py --expert-compute default
+        # both arms ask prepare_moe for the expert compute a CUDA run of the family's defaults
+        # asks for (poros.core.compute.choose: "auto" where the fused kernels can run here, which
+        # prepare_moe settles layer by layer: Inkling 2's fused experts on this card's check);
+        # the default, "reference", is the bucketed reference compute every receipt ran so far
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import argparse
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
 log = logging.getLogger("moe_absolute_gate")
 
@@ -109,6 +114,112 @@ def _load_model(model_id: str, loader: str, store: str = "ram", store_path: str 
     _check_model_type(model_id, registry_type(model.config))
     _log(f"loaded in {time.perf_counter() - started:.1f}s")
     return model
+
+
+EXPERT_COMPUTE = ("reference", "fused", "auto", "default")
+
+
+def resolve_expert_compute(asked: str, *, cuda: bool, triton: bool | None = None,
+                           gpu_reason: str | None = None, store: str = "ram") -> str:
+    """The ``MoeConfig.expert_compute`` both arms ask for. "default": what a run of the
+    family's default settings asks for on this machine (``poros.core.compute.choose`` on a
+    ``PorosConfig`` of defaults with this ``store``, as ``PorosTrainer`` asks it: "auto" where
+    the fused kernels can run, which ``prepare_moe`` settles layer by layer); any other value
+    as given."""
+    if asked not in EXPERT_COMPUTE:
+        raise SystemExit(f"--expert-compute {asked!r}: one of {', '.join(EXPERT_COMPUTE)}")
+    if asked != "default":
+        return asked
+    from poros.core.compute import choose
+    from poros.core.config import PorosConfig
+
+    defaults = PorosConfig(model_name_or_path="gate", store=store,
+                           store_path="." if store == "ssd" else None)
+    return choose(defaults, entry="moe", cuda=cuda, triton=triton,
+                  gpu_reason=gpu_reason).moe_expert
+
+
+def adapter_snapshot(model: Any) -> dict[str, Any]:
+    """The trainable parameters, copied to the CPU: no second copy on the card, so the peak the
+    gate reports is the arm's own."""
+    return {n: p.detach().to("cpu", copy=True) for n, p in model.named_parameters()
+            if p.requires_grad}
+
+
+def adapters_moved(before: dict[str, Any], after: dict[str, Any], *, losses=(),
+                   grad_norms=()) -> dict[str, Any]:
+    """How many adapter tensors the arm's steps changed, of how many, the largest change, and
+    whether everything the arm produced is finite: a run that trained moved some (a LoRA B starts
+    at zero), by a finite, nonzero amount, with finite losses, gradient norms and weights
+    (``trained``). Both sides are read on the CPU in float32, whatever device they come from: a
+    NaN weight never equals itself, so ``moved`` alone would count it."""
+    import math
+
+    import torch
+
+    def cpu(t: Any) -> Any:
+        return t.detach().to("cpu", torch.float32)
+
+    moved, largest, finite = 0, 0.0, True
+    for n, t in after.items():
+        a, b = cpu(t), cpu(before[n])
+        finite = finite and bool(torch.isfinite(a).all())
+        if not torch.equal(a, b):
+            moved += 1
+            largest = max(largest, float((a - b).abs().max()))
+    finite = finite and all(math.isfinite(float(x)) for x in [*losses, *grad_norms])
+    trained = bool(finite and moved > 0 and math.isfinite(largest) and largest > 0)
+    return {"tensors": len(after), "moved": moved, "max_abs_change": largest, "finite": finite,
+            "trained": trained}
+
+
+class AttentionRecord:
+    """One arm's Inkling 2 attention, as it ran: every call counted by its path (fused: the
+    tiled attention, ``ctx.attention`` set; eager: the attention with the T x T tensors), and the
+    model's one verdict (``poros_attention_run``: path kernel or torch, and why). A family without
+    that attention records nothing (``record`` returns None). Counting wraps the class's forward
+    for the arm only; it computes nothing."""
+
+    def __init__(self) -> None:
+        self.calls = {"fused": 0, "eager": 0}
+        self._real = None
+
+    def __enter__(self) -> "AttentionRecord":
+        try:
+            from poros.moe.inkling2 import modeling
+        except ImportError:  # no torch or transformers: nothing to count
+            return self
+        self._cls, self._real = modeling.Attention, modeling.Attention.forward
+        calls, real = self.calls, self._real
+
+        def forward(attn, hidden, key_hidden, value_hidden, ctx, *a, **k):
+            calls["fused" if getattr(ctx, "attention", None) is not None else "eager"] += 1
+            return real(attn, hidden, key_hidden, value_hidden, ctx, *a, **k)
+
+        self._cls.forward = forward
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._real is not None:
+            self._cls.forward = self._real
+
+    def record(self, model: Any) -> Optional[dict[str, Any]]:
+        """``{"asked", "calls", "verdict", "path"}`` for a model with Inkling 2's attention."""
+        runs = [m.poros_attention_run for m in model.modules()
+                if isinstance(getattr(m, "poros_attention_run", None), dict)]
+        if not runs and not any(self.calls.values()):
+            return None
+        from poros.moe.inkling2.modeling import attention_setting
+
+        verdict = next((r.get("verdict") for r in runs if r.get("verdict")), None)
+        verdict = {k: (list(v) if isinstance(v, tuple) else v) for k, v in verdict.items()} \
+            if isinstance(verdict, dict) else None
+        ran = ("fused" if self.calls["fused"] and not self.calls["eager"] else
+               "eager" if self.calls["eager"] and not self.calls["fused"] else
+               "mixed" if any(self.calls.values()) else "none")
+        return {"asked": attention_setting(), "ran": ran, "calls": dict(self.calls),
+                "verdict": verdict,
+                "path": (verdict or {}).get("path") if ran == "fused" else ran}
 
 
 def _gpu_identity() -> dict[str, Any]:
@@ -220,6 +331,7 @@ def run_gate(
     padded_rows: int = 0,
     store: str = "ram",
     store_path: str | None = None,
+    expert_compute: str = "reference",
 ) -> dict[str, Any]:
     import gc
     import resource
@@ -258,6 +370,12 @@ def run_gate(
     backends = default_backends()
     arms: dict[str, dict[str, Any]] = {}
     gpu = _gpu_identity()
+    from poros.core.card import capability, triton_reason
+
+    compute = resolve_expert_compute(
+        expert_compute, cuda=True, gpu_reason=triton_reason(capability(torch.device(device))),
+        store=store)
+    _log(f"expert compute asked: {expert_compute} -> {compute}")
     _log(
         f"gpu={gpu['name']} sm={gpu['compute_capability']} "
         f"vram={gpu['total_memory_bytes']} one_layer={capacity}"
@@ -282,6 +400,7 @@ def run_gate(
             lora_dropout=lora_dropout,
             seed=seed,
             device=device,
+            expert_compute=compute,
         )
         _log(f"prepare_moe {label} streamed={streamed}")
         prepared = time.perf_counter()
@@ -289,21 +408,37 @@ def run_gate(
         _log(
             f"prepare_moe {label} done in {time.perf_counter() - prepared:.1f}s "
             f"dense_streamed={report.dense_streamed} "
-            f"experts={report.experts_quantized} blocks={report.blocks_installed}"
+            f"experts={report.experts_quantized} blocks={report.blocks_installed} "
+            f"expert_compute={report.expert_compute} reason={report.expert_compute_reason}"
         )
+        if compute in ("reference", "fused") and report.expert_compute != compute:
+            raise SystemExit(f"the {label} arm asked for the {compute} expert compute and runs "
+                             f"{report.expert_compute} ({report.expert_compute_reason})")
+        before = adapter_snapshot(model)
         _log(f"train {label} steps={steps} seq_len={seq_len}")
         model.train()  # as PorosTrainer does; from_pretrained leaves the base in eval mode
-        if padded is None:
-            trace, sec_per_step = _train(model, train_ids, steps=steps, lr=lr)
-        else:
-            trace, sec_per_step = _train(
-                model,
-                padded["input_ids"],
-                steps=steps,
-                lr=lr,
-                attention_mask=padded["attention_mask"],
-                labels=padded["labels"],
-            )
+        with AttentionRecord() as attention_seen:
+            if padded is None:
+                trace, sec_per_step = _train(model, train_ids, steps=steps, lr=lr)
+            else:
+                trace, sec_per_step = _train(
+                    model,
+                    padded["input_ids"],
+                    steps=steps,
+                    lr=lr,
+                    attention_mask=padded["attention_mask"],
+                    labels=padded["labels"],
+                )
+        attention = attention_seen.record(model)
+        _log(f"{label} attention: {json.dumps(attention, default=str)}")
+        moved = adapters_moved(before, trace.final_adapters, losses=trace.losses,
+                               grad_norms=trace.grad_norms)
+        del before
+        # the trained adapters to the CPU, and their copy on the card (poros.moe.gates clones them
+        # where they live: the on-card check's code, left as it is) released before the eval and
+        # the next arm
+        final_adapters = {k: v.detach().cpu() for k, v in trace.final_adapters.items()}
+        trace.final_adapters.clear()
         eval_loss = _eval_ce_tensor(model, eval_ids).detach().cpu()
         peak = _peak_vram()
         _log(
@@ -311,7 +446,11 @@ def run_gate(
             f"eval_ce={float(eval_loss):.6f} last_loss={float(trace.losses[-1]):.6f}"
         )
         arms[label] = {
+            "adapters": moved,
+            "attention": attention,
             "report": {
+                "expert_compute": report.expert_compute,
+                "expert_compute_reason": report.expert_compute_reason,
                 "guarantee": report.guarantee,
                 "streamed": report.streamed,
                 "dense_streamed": report.dense_streamed,
@@ -322,14 +461,14 @@ def run_gate(
             "losses": [float(x) for x in trace.losses],
             "loss_tensors": [t.detach().cpu() for t in trace.losses],
             "grad_tensors": [t.detach().cpu() for t in trace.grad_norms],
-            "adapter_tensors": {k: v.detach().cpu() for k, v in trace.final_adapters.items()},
+            "adapter_tensors": final_adapters,
             "eval_loss_tensor": eval_loss,
             "eval_loss": float(eval_loss),
             "sec_per_step": sec_per_step,
             "peak_vram_bytes": peak,
             "capacity_bytes": capacity if streamed else 0,
         }
-        del model
+        del model, trace, final_adapters  # nothing of this arm's on the card in the next one
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -344,6 +483,8 @@ def run_gate(
     max_abs = max(float((a - b).abs().max()) for a, b in zip(s["loss_tensors"], r["loss_tensors"]))
     parity_ok = bool(loss_equal and grad_equal and adapter_equal and max_abs == 0.0)
     quality_ok = bool(eval_equal)
+    # both arms trained: finite, and their adapters moved (adapters_moved)
+    trained_ok = bool(s["adapters"]["trained"] and r["adapters"]["trained"])
 
     def _arm_public(arm: dict[str, Any]) -> dict[str, Any]:
         skip = {"loss_tensors", "grad_tensors", "adapter_tensors", "eval_loss_tensor"}
@@ -370,6 +511,8 @@ def run_gate(
         },
         "steps": steps,
         "seq_len": seq_len,
+        "expert_compute_asked": expert_compute,
+        "expert_compute_requested": compute,
         "lr": lr,
         "lora_dropout": lora_dropout,
         "seed": seed,
@@ -397,13 +540,20 @@ def run_gate(
             "eval_ce_bitwise_equal": bool(eval_equal),
             "passed": quality_ok,
         },
+        "trained": {"streamed": s["adapters"], "resident": r["adapters"], "passed": trained_ok},
         "streamed": _arm_public(s),
         "resident": _arm_public(r),
-        "passed": bool(parity_ok and quality_ok),
+        "passed": bool(parity_ok and quality_ok and trained_ok),
     }
     headline = {
         "parity": receipt["parity"]["passed"],
         "quality": receipt["quality"]["passed"],
+        "trained": trained_ok,
+        # what each arm ran: its expert compute, and its attention's path and calls (Inkling 2)
+        "ran": {arm: {"experts": a["report"]["expert_compute"],
+                      "attention": None if a["attention"] is None else {
+                          "path": a["attention"]["path"], **a["attention"]["calls"]}}
+                for arm, a in (("streamed", s), ("resident", r))},
         "max_abs_loss_diff": max_abs,
         "streamed_sec_per_step": s["sec_per_step"],
         "resident_sec_per_step": r["sec_per_step"],
@@ -433,6 +583,9 @@ def main() -> None:
         default=0,
         help="train on this many real oasst1 rows, padded, with an attention mask",
     )
+    parser.add_argument("--expert-compute", default="reference", choices=EXPERT_COMPUTE,
+                        help="what both arms ask prepare_moe for (default: reference, as every "
+                        "receipt so far); default: a run of the family's default settings' ask")
     parser.add_argument("--out", default="moe_absolute.json")
     args = parser.parse_args()
     if args.store == "ssd" and (args.loader != "streamed" or not args.store_path):
@@ -449,6 +602,7 @@ def main() -> None:
         padded_rows=args.padded_rows,
         store=args.store,
         store_path=args.store_path,
+        expert_compute=args.expert_compute,
     )
     if args.padded_rows:
         receipt["train_data"] = (
@@ -459,6 +613,8 @@ def main() -> None:
         handle.write(text)
         handle.write("\n")
     print(text)
+    if not receipt.get("passed"):  # the receipt says FAIL: so does the exit code
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

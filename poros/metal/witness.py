@@ -2,6 +2,8 @@
 
 Forward hooks on the decoder layers, so the block engine knows nothing of it. A forward's output is
 already the next layer's saved input, so holding it costs nothing, and it is dropped at the remat.
+A looped decoder runs a layer once per pass (``poros_visit_pass``, set before each visit): each
+visit's forward is kept under (layer, pass), so a recompute is compared with its own forward.
 Nothing sits on the autograd ``ctx``, where it would form a cycle only the cyclic GC frees. The
 compare is encoded when the remat ends and read after the step's own sync, so it adds none.
 """
@@ -23,7 +25,7 @@ class RematWitness:
     def __init__(self, layers, events, output_dir: str):
         self.events, self.output_dir = events, Path(output_dir)
         self.checked = self.mismatches = 0
-        self._forward: dict[int, torch.Tensor] = {}
+        self._forward: dict[tuple[int, int], torch.Tensor] = {}
         self._flags: list[tuple[int, torch.Tensor]] = []
         self._hooks = [
             layer.register_forward_hook(partial(self._on_layer, index))
@@ -37,11 +39,15 @@ class RematWitness:
     def _on_layer(self, index: int, module, args, output: torch.Tensor) -> None:
         if not module.training:  # an evaluation has no remat
             return
+        key = (index, getattr(module, "poros_visit_pass", 0))
         if not torch.is_grad_enabled():
-            self._forward[index] = output
+            self._forward[key] = output
             return
-        forward = self._forward.pop(index).view(torch.int32)
-        self._flags.append((index, forward.ne(output.detach().view(torch.int32)).any()))
+        # bits, as int32: a looped decoder's layer returns a transposed view, laid out
+        # contiguously for the compare (a no-op where the output already is)
+        forward = self._forward.pop(key).contiguous().view(torch.int32)
+        self._flags.append(
+            (index, forward.ne(output.detach().contiguous().view(torch.int32)).any()))
 
     def check(self, step: int, loss: float) -> None:
         """Call right after the step's loss read. Raises ``E_STEP_CHECK`` if a layer's remat

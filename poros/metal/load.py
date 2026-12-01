@@ -89,7 +89,12 @@ def build(pack_path: Path, cfg: Any, *, file_rows: bool = False,
 
     embed = rows(EMBED_BLOCK)
     scale = getattr(model.get_input_embeddings(), "embed_scale", None)
-    model.set_input_embeddings(EmbedRows(embed, scale=None if scale is None else float(scale)))
+    # A looped decoder's embedding norms its rows (poros.moe.inkling2's NormedEmbedding): its
+    # weights came with the small tensors. Any other family's embedding is taken as it was.
+    norm = (getattr(model.get_input_embeddings(), "embed_norm", None)
+            if getattr(model, "poros_visits", False) else None)
+    model.set_input_embeddings(EmbedRows(embed, scale=None if scale is None else float(scale),
+                                         **({} if norm is None else {"embed_norm": norm})))
     model.set_output_embeddings(ChunkedHead(rows(HEAD_BLOCK) if parts.head else embed))
     if parts.moe:  # it computes in bf16, as on CUDA
         model.get_input_embeddings().to(torch.bfloat16)
