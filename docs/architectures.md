@@ -20,6 +20,7 @@ Poros validates models by family, reading `model_type` from a model's `config.js
 | Qwen2 MoE | MoE | Qwen1.5-MoE-A2.7B |
 | DeepSeek-V2 | MoE | DeepSeek-V2-Lite |
 | Inkling 2 | MoE | Inkling-2-Mini (validated on Linux with an NVIDIA GPU; a machine with 32 GB of RAM trains it at default settings on a 24 GB card; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 128-token rows) |
+| Qwen4 MoE | MoE | Qwen4-35B-A3B-FP8 and Qwen4-35B-A3B (validated on Linux with an NVIDIA GPU on a 24 GB card, per-layer embedding table kept on disk, no remote code, and `checked` on a 16 GB M4 Mac at 128-token rows) |
 
 ## Run a model
 

@@ -90,6 +90,11 @@ naming `store_package` when the config sets it.
   check. Training matches standard attention: over 100 updates, loss fell the same way and its
   difference averaged about a tenth of standard attention's run-to-run noise. Force it on or off
   with `POROS_INKLING_ATTENTION=fused` or `=eager` (a resume or eval keeps its checkpoint's choice).
+- **Qwen4-35B-A3B.** Validated on Linux NVIDIA with no remote code (`qwen4`, `qwen4-35b`, and BF16):
+  run `poros train Qwen/Qwen4-35B-A3B-FP8 --data FILE`. It trains the text part (skipping vision and
+  the draft head) and reads its per-layer embedding table from disk with no GPU memory on 24 GB.
+  Both checkpoints default to 4-bit NF4 experts (`moe_expert_format: released` keeps FP8 on the FP8
+  checkpoint), matching paths and resumes. Macs train without `--unvalidated` (`checked`, 16 GB M4).
 - **Host RAM.** Without the SSD store the experts wait in host RAM: [Host
   RAM](training.md#host-ram).
 - **Router aux loss.** A model whose config sets `output_router_logits` trains on the sequential

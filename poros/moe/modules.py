@@ -407,6 +407,9 @@ class ManagedMoeBlock(nn.Module):
         # Experts whose activation takes the up projection too, ``act_fn(gate, up)`` (Inkling
         # 2's softcapped SwiGLU), instead of ``act_fn(gate) * up``.
         self.act_takes_up = bool(getattr(experts, "act_takes_up", False))
+        # Qwen4 MoE experts: eligible for fused dequant-in-GEMM + zero-host-sync segmented plan.
+        self.qwen4_fused = bool(getattr(experts, "qwen4_fused", False))
+        self._qwen4_inject_w: list | None = None
         self.swiglu_limit = getattr(experts, "swiglu_limit", None)
         self.store = store
         self.residency = residency
@@ -582,6 +585,12 @@ def _remat_reuse(
             from poros.moe.inkling2.fused import InklingFusedFunction
 
             function = InklingFusedFunction
+        elif self.qwen4_fused:
+            from poros.moe.qwen4.fused import Qwen4FusedFunction
+            from poros.moe.qwen4.fused import block_reason as qwen4_reason
+
+            if qwen4_reason(self) is None:
+                function = Qwen4FusedFunction
     elif self.expert_compute == "grouped":
         from poros.moe.grouped import GroupedExpertFunction
 

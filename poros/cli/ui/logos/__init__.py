@@ -2,7 +2,8 @@
 the two paths a model trains on (a Mac, through Metal; Linux, through CUDA).
 
 The SVGs are LobeHub's monochrome icons (MIT, see LICENSE here), one path
-each on a 24 by 24 box. They are drawn in Poros' own inks, never the brands'
+each on a 24 by 24 box; thinkingmachines.svg (the lab's mark, a rounded square) is drawn here
+on the same box, as LobeHub has none. They are drawn in Poros' own inks, never the brands'
 colors, as an image where the terminal shows one (kitty's protocol). A
 terminal without images (Terminal.app) names each lab in words and shows
 the Mac path as Apple's own glyph. Pure Python: the paths are flattened and
@@ -30,7 +31,7 @@ LABS: Dict[str, Tuple[str, str]] = {
     "meta-llama": ("Llama", "meta"),
     "mistralai": ("Mistral", "mistral"),
     "microsoft": ("Phi", "microsoft"),
-    "thinkingmachines": ("Inkling", ""),  # no mark yet: named in words
+    "thinkingmachines": ("Inkling", "thinkingmachines"),
 }
 PATHS = ("nvidia", "apple")  # Linux / CUDA, then Mac / Metal
 

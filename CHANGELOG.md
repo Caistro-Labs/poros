@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-04
+
+Poros 1.0.2 adds Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B-FP8` and `Qwen/Qwen4-35B-A3B`) on Linux NVIDIA
+GPUs and Macs, loading its tokenizer from shipped files with no remote code. Its per-layer
+embedding table (about 20 GB) stays on disk and reads as needed, taking no GPU memory so the model
+trains on a 24 GB card.
+
+### Added
+- **Qwen4-35B-A3B on Linux.** Validated on NVIDIA: `poros train Qwen/Qwen4-35B-A3B-FP8 --data FILE`
+  (`qwen4`, `qwen4-35b`). RTX 4090 at 1,024 tokens (8 rows): 8.98 s, 16.1 GiB VRAM, 43.9 GB RAM,
+  10.16 s at 2,048, 38.0 s at 4,096 on `sequential`. `--store ssd:/path`: 27.9 GB RAM, 24.1 s.
+- **Qwen4-35B-A3B on Macs.** Trains on a Mac without `--unvalidated`. On a 16 GB M4 it is
+  `checked` at 128-token rows.
+- **GPU kernels for Qwen4.** Default on NVIDIA for linear attention, sparse attention, 4-stream
+  residual mixing, and experts (4-bit NF4 by default, or FP8 via `moe_expert_format: released` or
+  `POROS_QWEN4_EXPERTS=released`). All paths (`sequential`, `efficient`, `fast`) and resumes match.
+
+### Measured vs. estimated
+- **Expert format.** Both checkpoints load experts as 4-bit (NF4) by default, and all RTX 4090
+  figures above use NF4. On the RTX 4090 machine, FP8 experts took 58.9 GB of host RAM at 1,024
+  tokens and passed a 64 GB limit at 2,048, while NF4 takes about half.
+- **Hardware coverage.** Measurements come from one RTX 4090 and one 16 GB M4 Mac. Other NVIDIA
+  cards and other Macs are planned from estimates.
+- **BF16 checkpoint.** `Qwen/Qwen4-35B-A3B` always holds experts in 4-bit (NF4) and is not
+  measured separately. Poros plans it as the same shape as the FP8 checkpoint.
+- **Mac grade.** On a 16 GB M4 Mac, Qwen4-35B-A3B is `checked`, not `validated` (repeated runs
+  matched, while full validation has not run on a Mac).
+- **Scope.** Training updates the text part, while vision and the draft head are not trained.
+- **Recipes.** Built-in recipes keep their 1.0.1 certifications (each on the machine `poros recipes`
+  names) and were not all run again on 1.0.2. Four ran again on 1.0.2 and trained the same adapter
+  as in 1.0.1: `first-run`, `support`, and `moe-30b` on the RTX 4090, plus `mac-first-run` on the
+  16 GB M4 Mac. No speed or memory figures changed.
+
 ## [1.0.1] - 2026-12-01
 
 Poros 1.0.1 adds Inkling 2 Mini on Linux NVIDIA GPUs and Macs, speeds up Qwen3.8-27B on 24 GB

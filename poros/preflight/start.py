@@ -149,12 +149,12 @@ def route(trainer: Any, model_name_or_path: str, start: Startup) -> str:
                 and arch_status(pre_mt) not in ("user_asserted", "validated")):
             require_arch(pre_mt, "error")
     if config.moe_expert_format is not None and pre_mt is not None:
-        from poros.moe.inkling2.formats import FAMILIES
+        from poros.moe.carried import CARRIED
 
-        if pre_mt not in FAMILIES:  # a setting this model would not use: said, not ignored
+        if pre_mt not in CARRIED:  # a setting this model would not use: said, not ignored
             raise PorosConfigError(
                 f"moe_expert_format: {config.moe_expert_format} says how Inkling 2 Mini's "
-                f"experts are held; {model_name_or_path} ({pre_mt}) has no such choice.",
+                f"or Qwen4's experts are held; {model_name_or_path} ({pre_mt}) has no such choice.",
                 remediation="Leave moe_expert_format unset.")
     # A MoE family Poros carries but has not validated takes its own route on its user's
     # assertion (poros.moe.card_check runs first), and is never sent down the dense one: not

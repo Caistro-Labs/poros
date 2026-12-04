@@ -308,7 +308,9 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         key = (g, h.dtype, h.device, tuple(h.shape))
         d = dec_cache.get(key)
         if d is None:
-            d = dec_cache[key] = trainer._prepare_decoder_attention(h, attn[g], pos[g])
+            d = dec_cache[key] = trainer._prepare_decoder_attention(
+                h, attn[g], pos[g], input_ids=batches[g].get("input_ids")
+            )
         return d
 
     def _load(block_id: int, ahead: Optional[int]) -> None:

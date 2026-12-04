@@ -57,6 +57,11 @@ def block_reason(block) -> str | None:
         from poros.moe.inkling2.fused import block_reason as softcapped_reason
 
         return softcapped_reason(block)
+    if getattr(block, "qwen4_fused", False):
+        from poros.moe.qwen4.fused import block_reason as qwen4_reason
+
+        if qwen4_reason(block) is None:
+            return None
     act = getattr(block, "act_fn", None)
     if not _silu(act):
         name = getattr(act, "__name__", None) or type(act).__name__

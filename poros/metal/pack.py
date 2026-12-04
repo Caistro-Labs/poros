@@ -116,8 +116,12 @@ def parts_of(model: nn.Module) -> Parts:
         fp32,
     )
     held = parts.weights | {parts.embed}
-    return parts._replace(small=[n for n in model.state_dict()
-                                 if n.startswith(parts.backbone) and n not in held])
+    small = [n for n in model.state_dict() if n.startswith(parts.backbone) and n not in held]
+    from poros.metal import qwen4 as metal_qwen4
+
+    if metal_qwen4.is_qwen4_model(model):
+        small = metal_qwen4.drop_ple_from_small(small)
+    return parts._replace(small=small)
 
 
 class Stored(NamedTuple):
@@ -182,11 +186,12 @@ def _tensors(source: Path, to_model_name: Callable[[str], str]) -> dict[str, Sto
 
 
 def _released(source: Path, model: nn.Module) -> Optional[dict[str, Any]]:
-    """A looped family's released checkpoint (Inkling 2 Mini's names, ``model.llm.``...) under
-    the decoder's names, from the shard headers alone; None for any other checkpoint. Experts are
-    decoded to bf16, one at a time, when the pack reads them (a second rounding to NF4 follows,
-    its quality unmeasured); the head drops its padded rows; the two message query tensors become
-    one; the vision tower and the draft head are not read."""
+    """A carried family's released checkpoint (Inkling 2 Mini or Qwen4 MoE) under the decoder's
+    names, from the shard headers alone; None for any other checkpoint."""
+    from poros.metal import qwen4 as metal_qwen4
+
+    if metal_qwen4.is_qwen4_model(model):
+        return metal_qwen4.released_tensors(source, model)
     if not getattr(model, "poros_visits", False):
         return None
     stored = _tensors(source, lambda name: name)
@@ -221,7 +226,8 @@ def _refuse_what_has_no_place(source: Path, tensors: dict, model: nn.Module, par
     lost = [n for n in tensors if n not in state and not any(re.search(p, n) for p in ignored)]
     lost += [n for n, m in model.named_modules() if isinstance(m, nn.Linear)
              and n.startswith(parts.backbone) and f"{n}.weight" not in parts.weights
-             and not (parts.keeps_fp32(f"{n}.weight") and f"{n}.weight" in parts.small)]
+             and not (parts.keeps_fp32(f"{n}.weight") and f"{n}.weight" in parts.small)
+             and not ("hyper_connection_mixer" in n and f"{n}.weight" in parts.small)]
     if getattr(model.get_output_embeddings(), "bias", None) is not None:
         lost.append("the head's bias")
     rows = {parts.embed, parts.head} - {None}
@@ -235,7 +241,7 @@ def _refuse_what_has_no_place(source: Path, tensors: dict, model: nn.Module, par
         if stored.shape != list(state[name].shape):
             raise ValueError(f"cannot pack {source}: {name} is {stored.shape}, "
                              f"and its config says {list(state[name].shape)}")
-        if stored.dtype != "BF16" and not (stored.dtype == "F32" and name in parts.small):
+        if stored.dtype != "BF16" and not (stored.dtype in ("F32", "I64") and name in parts.small):
             raise ValueError(f"cannot pack {source}: {name} is {stored.dtype}, "
                              "and a Mac store holds bf16 only")
 
@@ -302,7 +308,10 @@ def pack(source: str | os.PathLike, store: str | os.PathLike, *, model_id: str,
     out = pack_dir(store, model_id, revision)
 
     def read(name: str) -> torch.Tensor:
-        return _read(tensors[name], torch.float32 if parts.keeps_fp32(name) else torch.bfloat16)
+        st = tensors[name]
+        if getattr(st, "dtype", None) == "I64":
+            return _read(st, torch.int64)
+        return _read(st, torch.float32 if parts.keeps_fp32(name) else torch.bfloat16)
 
     with SssWriter(out / "model.sss", slabs, meta=meta, kinds=kinds, views=views) as writer:
         for key, nbytes in slabs:
@@ -327,5 +336,9 @@ def pack(source: str | os.PathLike, store: str | os.PathLike, *, model_id: str,
         state = model.state_dict()
         small = {n: read(n) if n in tensors else state[n] for n in sorted(parts.small)}
         save_file(small, out / "small.safetensors")
+        from poros.metal import qwen4 as metal_qwen4
+
+        if metal_qwen4.is_qwen4_model(model):
+            metal_qwen4.pack_ple(source, out, model)
         writer.finish().close()
     return out

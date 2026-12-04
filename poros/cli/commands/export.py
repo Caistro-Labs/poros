@@ -455,15 +455,17 @@ def export(
         _show_done(t, views.export_done(str(out_path), _time.monotonic() - t0, w))
         return
     model_type = preflight_arch.resolve_model_type(cfg.model_name_or_path)[0]
-    if model_type in ("inkling2_loop", "inkling2_loop_text"):
-        # Inkling 2 Mini: its experts and attention merged into the released layout, unquantized
+    from poros.moe.carried import CARRIED
+    from poros.moe.carried import part as carried_part
+
+    if model_type in CARRIED:
+        # a family Poros carries (Inkling 2 Mini, Qwen4): its experts and attention merged into
+        # the released layout, unquantized, by the family's own export module
         try:
             import torch
 
-            from poros.moe.inkling2.export import export_merged as inkling_merged
-
             with t.activity("Merging experts and attention, shard by shard") as act:
-                inkling_merged(
+                carried_part(model_type, "export").export_merged(
                     cfg.model_name_or_path,
                     torch.load(adapter_dir / "adapter_weights.pt", weights_only=True),
                     str(out_path),

@@ -14,12 +14,14 @@ import os
 from importlib import import_module
 from typing import Any
 
-__all__ = ["CARRIED", "LOOPED", "declares_visits", "ensure_registered"]
+__all__ = ["CARRIED", "LOOPED", "declares_visits", "ensure_registered", "part"]
 
 #: model_type -> the module whose ``register()`` registers its config and model classes.
 CARRIED = {
     "inkling2_loop": "poros.moe.inkling2.config",
     "inkling2_loop_text": "poros.moe.inkling2.config",
+    "qwen4_moe": "poros.moe.qwen4.config",
+    "qwen4_moe_text": "poros.moe.qwen4.config",
 }
 
 
@@ -41,6 +43,15 @@ def _model_type(source: Any) -> Any:
         except (OSError, ValueError):
             return None
     return getattr(source, "model_type", None)
+
+
+def part(source: Any, name: str) -> Any:
+    """The module ``name`` (formats, load, released, export) of the carried family ``source`` is
+    (a model_type, a config.json dict, a checkpoint folder or a config): each family's package
+    has the same modules. None for any other model."""
+    kind = _model_type(source)
+    module = CARRIED.get(kind) if isinstance(kind, str) else None
+    return None if module is None else import_module(f"{module.rpartition('.')[0]}.{name}")
 
 
 def ensure_registered(source: Any) -> bool:

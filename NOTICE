@@ -59,6 +59,9 @@ same license as Poros, LICENSE):
   (models/inkling2_loop/, and the Inkling 2 entries of conversion_mapping.py and
   core_model_loading.py), Copyright 2026 the HuggingFace Team, rewritten as a decoder
   run by visits.
+- poros/moe/qwen4/ (modeling.py and config.py): the Qwen4 MoE implementation of
+  transformers 5.26.0 (models/qwen4_moe/), Copyright 2026 The Qwen Team and the
+  HuggingFace Team, rewritten as a decoder Poros streams.
 
 LobeHub icons (MIT License)
 ---------------------------

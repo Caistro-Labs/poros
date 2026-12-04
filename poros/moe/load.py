@@ -243,10 +243,11 @@ def load_moe_streamed(
     folder's recorded ``store_path`` comes this way
     (``poros.stores.recorded_store``).
 
-    ``expert_format`` (Inkling 2 Mini): ``released`` or ``nf4``, how its experts are held (the
-    run's ``moe_expert_format``); None reads ``POROS_INKLING_EXPERTS``, else the checkpoint
-    decides (``poros.moe.inkling2.formats.decide``: released where its experts are quantized,
-    nf4 where they are not); ``model._poros_expert_format`` is what it held.
+    ``expert_format`` (a carried family: Inkling 2 Mini, Qwen4): ``released`` or ``nf4``, how its
+    experts are held (the run's ``moe_expert_format``); None reads the family's environment
+    variable (``POROS_INKLING_EXPERTS``, ``POROS_QWEN4_EXPERTS``), else the checkpoint decides
+    (its ``formats.decide``: released where its experts are quantized, nf4 where they are not);
+    ``model._poros_expert_format`` is what it held.
     """
     from accelerate import init_empty_weights
     from safetensors import safe_open
@@ -276,10 +277,13 @@ def load_moe_streamed(
         raise ValueError("store='ssd' needs store_path (a directory on a local SSD)")
     ssd_options = dict(ssd_options or {})
     checkpoint_dir = _resolve_checkpoint_dir(model_name_or_path, revision)
-    visits = _is_inkling_checkpoint(checkpoint_dir)
     from poros.moe.carried import ensure_registered
+    from poros.moe.carried import part as carried_part
 
-    ensure_registered(checkpoint_dir)  # a family Poros carries (Inkling 2 Mini) registers itself
+    # a family Poros carries (Inkling 2 Mini, Qwen4): its own names, formats and expert store
+    formats = carried_part(checkpoint_dir, "formats")
+
+    ensure_registered(checkpoint_dir)  # a family Poros carries registers itself
     config = AutoConfig.from_pretrained(checkpoint_dir, trust_remote_code=trust_remote_code)
     if attn_implementation is not None:
         config._attn_implementation = attn_implementation
@@ -291,7 +295,7 @@ def load_moe_streamed(
             config, dtype=dtype, trust_remote_code=trust_remote_code
         )
     roles = functools.cache(lambda: _check_fusion(model))  # a checkpoint of fused experts asks not
-    remap = (lambda name: name) if visits else _key_remapper(model)
+    remap = (lambda name: name) if formats is not None else _key_remapper(model)
     defined = _model_keys(model)  # what from_pretrained fills; any other key is left unread
     left: list[str] = []
 
@@ -302,18 +306,16 @@ def load_moe_streamed(
         )
         for name in arch.layout.tensor_names
     }
-    released = None  # Inkling 2 Mini: each MoE layer's released expert format, when kept
-    if visits:
-        from poros.moe.inkling2 import formats
-        from poros.moe.inkling2.load import released_formats
-
-        # the one decision (poros.moe.inkling2.formats): the run's format, checked against what
+    released = None  # a carried family: each MoE layer's released expert format, when kept
+    if formats is not None:
+        # the one decision (the family's formats module): the run's format, checked against what
         # the checkpoint stores, never replaced silently
         names = [n for ns in _shard_map(checkpoint_dir).values() for n in ns]
         expert_format = formats.decide(formats.checkpoint_state(names),
                                        expert_format or formats.asked_format(None))
         if expert_format == formats.RELEASED:
-            released = released_formats(_shard_map(checkpoint_dir), ordinal)
+            released = carried_part(checkpoint_dir, "load").released_formats(
+                _shard_map(checkpoint_dir), ordinal)
     source: SlabSource | None = None
     sss_path: Path | None = None
     reused = False
@@ -339,20 +341,18 @@ def load_moe_streamed(
     if source is None:
         quant_device = _quantize_device(quantize_on, device)
         if released is not None:
-            from poros.moe.inkling2.released import ReleasedSlabArena
-
-            arena = ReleasedSlabArena(arch.layout, tensor_shapes, released, sink=sink)
+            arena = carried_part(checkpoint_dir, "released").ReleasedSlabArena(
+                arch.layout, tensor_shapes, released, sink=sink)
         else:
             arena = ExpertSlabArena(arch.layout, tensor_shapes, sink=sink,
                                     quant_device=quant_device)
     halves: dict[ExpertKey, dict[str, torch.Tensor]] = {}  # gate/up awaiting a partner
     try:
         shard_names = _shard_map(checkpoint_dir)
-        if visits:  # its own names and expert formats (poros.moe.inkling2.load)
-            from poros.moe.inkling2.load import fill
-
-            left = fill(model, checkpoint_dir, shard_names, dtype=dtype, ordinal=ordinal,
-                        arena=arena, assign=_assign, locate=_locate, released=released)
+        if formats is not None:  # its own names and expert formats (the family's load module)
+            left = carried_part(checkpoint_dir, "load").fill(
+                model, checkpoint_dir, shard_names, dtype=dtype, ordinal=ordinal, arena=arena,
+                assign=_assign, locate=_locate, released=released)
             shard_names = {}
         for shard, names in sorted(shard_names.items()):
             with safe_open(os.path.join(checkpoint_dir, shard), framework="pt", device="cpu") as f:
@@ -425,15 +425,14 @@ def load_moe_streamed(
             source.close()
         raise
     if source is not None and released is not None:
-        from poros.moe.inkling2.released import ReleasedExpertStore
-
-        model._poros_moe_store = ReleasedExpertStore.over_released(
-            source, arch.layout, tensor_shapes, released, dtype)
+        kept = carried_part(checkpoint_dir, "released").ReleasedExpertStore
+        model._poros_moe_store = kept.over_released(source, arch.layout, tensor_shapes, released,
+                                                    dtype)
     elif source is not None:
         model._poros_moe_store = MoeExpertStore.over_source(
             source, arch.layout, tensor_shapes, dtype
         )
-    if visits:  # what the experts are held as: the run's record says the same
+    if formats is not None:  # what the experts are held as: the run's record says the same
         model._poros_expert_format = expert_format
     model.eval()
     logger.info(
@@ -444,20 +443,6 @@ def load_moe_streamed(
         f", {sss_path}" if sss_path is not None else "",
     )
     return model
-
-
-def _is_inkling_checkpoint(checkpoint_dir: str) -> bool:
-    """Whether the checkpoint's config.json names Inkling 2 Mini (read before transformers'
-    AutoConfig, which knows it only once Poros registers its classes)."""
-    import json
-
-    path = os.path.join(checkpoint_dir, "config.json")
-    try:
-        with open(path) as f:
-            model_type = json.load(f).get("model_type")
-    except (OSError, ValueError):
-        return False
-    return model_type in ("inkling2_loop", "inkling2_loop_text")
 
 
 def declares_visits(checkpoint_dir: str) -> bool:

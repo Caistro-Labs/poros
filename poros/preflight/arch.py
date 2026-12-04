@@ -371,7 +371,17 @@ def carried_refusal(model: str, model_type: str, revision: Optional[str] = None)
     except Exception as exc:  # its name alone: its words may be the config's
         return CARRIED_CONFIG_UNREAD.format(model_type=model_type, error=type(exc).__name__)
     from poros.moe.inkling2 import formats
+    from poros.moe.qwen4 import formats as q4_formats
 
+    if model_type in q4_formats.FAMILIES:
+        state, _ = q4_formats.state_before_download(model, revision)
+        if state is None:
+            return ""
+        try:
+            q4_formats.decide(state, None)
+        except PorosError as exc:
+            return exc.info.message
+        return ""
     if model_type not in formats.FAMILIES:
         return ""
     try:

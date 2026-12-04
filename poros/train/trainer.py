@@ -1128,6 +1128,11 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
             # its two gathers, whose backward MPS cannot run deterministically: on the CPU
             looped_ops.install(self.model)
+        else:
+            from poros.metal import qwen4 as metal_qwen4
+
+            if metal_qwen4.is_qwen4_model(self.model):
+                config.moe_expert_format = "nf4"
         self._setup_blockwise_training()
         if looped:
             self._setup_visits_on_metal()
@@ -1538,10 +1543,25 @@ def _expert_format(config: Any) -> Tuple[Optional[str], Optional[str]]:
             return formats.decide(state, asked), asked
         except PorosConfigError:  # a marker may be left over: the load decides from its files
             return asked, asked
+    if model_type in ("qwen4_moe", "qwen4_moe_text"):
+        from poros.moe.qwen4 import formats as q4_formats
+
+        asked = q4_formats.asked_format(config)
+        state, certain = q4_formats.state_before_download(
+            config.model_name_or_path, config.model_revision, model_json)
+        if certain:
+            held = q4_formats.decide(state, asked)
+            return held, held
+        if state is None:
+            return asked or q4_formats.NF4, asked
+        try:
+            return q4_formats.decide(state, asked), asked
+        except PorosConfigError:
+            return asked, asked
     if config.moe_expert_format is not None:
         raise PorosConfigError(
-            f"moe_expert_format: {config.moe_expert_format} applies to Inkling 2 Mini only; "
-            f"{config.model_name_or_path} holds its experts in NF4.",
+            f"moe_expert_format: {config.moe_expert_format} applies to Inkling 2 Mini and Qwen4 "
+            f"only; {config.model_name_or_path} holds its experts in NF4.",
             remediation="Leave moe_expert_format unset.")
     return None, None
 

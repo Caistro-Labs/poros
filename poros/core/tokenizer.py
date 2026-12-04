@@ -30,6 +30,9 @@ _TABLE = "tokenizer.json"  # the library's arguments as well: a class is handed 
 _FILES = ("vocab.json", "vocab.txt", "merges.txt", "tokenizer.model", "spiece.model",
           "sentencepiece.bpe.model", "added_tokens.json", "chat_template.jinja",
           "chat_template.json")
+# where a model whose root tokenizer is custom code keeps the standard files (Qwen4-35B-A3B): read
+# only when the root holds no vocabulary, so no remote code runs
+_COMPAT = "tokenizer-compat"
 _CAP = 256 << 20  # the largest tokenizer.json in the catalog is about 30 MB
 _QUIET = dict(_raise_exceptions_for_missing_entries=False, _raise_exceptions_for_gated_repo=False,
               _raise_exceptions_for_connection_errors=False)
@@ -109,25 +112,32 @@ def _stage(name: str, revision: Optional[str], local_only: bool = False,
 
     digest, staged = hashlib.sha256(), []
 
-    def fetched(file: str) -> Optional[bytes]:
+    def fetched(file: str, subfolder: str = "") -> Optional[bytes]:
         try:
-            found = cached_file(name, file, revision=revision, token=hub_token(),
-                                local_files_only=local_only, **_QUIET)
+            found = cached_file(name, file, subfolder=subfolder, revision=revision,
+                                token=hub_token(), local_files_only=local_only, **_QUIET)
         except OSError:  # one that cannot be had: if nothing can, the load says why
             return None
         raw = read_once(found) if found else None
         if raw is not None and file != "config.json":
-            staged.append(file)
+            staged.append(f"{subfolder}/{file}" if subfolder else file)
             digest.update(file.encode() + b"\0" + hashlib.sha256(raw).digest())
         return raw
 
-    for file in _FILES:
-        if (raw := fetched(file)) is not None:
-            (stage / file).write_bytes(raw)
-    if (raw := fetched(_TABLE)) is not None:
-        (stage / _TABLE).write_bytes(_table(raw))
+    def vocab(sub: str) -> bool:
+        held = False
+        for file in _FILES:
+            if (raw := fetched(file, sub)) is not None:
+                (stage / file).write_bytes(raw)
+                held = True
+        if (raw := fetched(_TABLE, sub)) is not None:
+            (stage / _TABLE).write_bytes(_table(raw))
+            held = True
+        return held
+
+    sub = "" if vocab("") else _COMPAT if vocab(_COMPAT) else None
     for paper in _PAPERS:
-        if (raw := fetched(paper)) is not None:
+        if (raw := fetched(paper, sub or "")) is not None:
             kept = {k: v for k, v in _paper(raw).items() if _kept(k, v)}
             (stage / paper).write_text(json.dumps(kept, ensure_ascii=False))
     if (raw := fetched("config.json")) is not None:  # which class a model_type forces
@@ -195,14 +205,27 @@ def tokenizer_files(name: Any, revision: Optional[str] = None) -> Optional[str]:
     from poros.core.arch_registry import hub_token
 
     name, digest, found = str(name), hashlib.sha256(), False
-    for file in (*_FILES, _TABLE, *_PAPERS):
+
+    def _read_local(file: str, subfolder: str = "") -> Optional[bytes]:
         try:
-            path = cached_file(name, file, revision=revision, token=hub_token(),
-                               local_files_only=True, **_QUIET)
-            raw = read_once(path) if path else None
+            path = cached_file(name, file, subfolder=subfolder, revision=revision,
+                               token=hub_token(), local_files_only=True, **_QUIET)
+            return read_once(path) if path else None
         except Exception:  # noqa: BLE001 -- not here: not part of the digest
-            raw = None
-        if raw is not None:
+            return None
+
+    def vocab(sub: str) -> bool:
+        held = False
+        for file in (*_FILES, _TABLE):
+            if (raw := _read_local(file, sub)) is not None:
+                held = True
+                digest.update(file.encode() + b"\0" + hashlib.sha256(raw).digest())
+        return held
+
+    sub = "" if vocab("") else _COMPAT if vocab(_COMPAT) else None
+    found = sub is not None
+    for file in _PAPERS:
+        if (raw := _read_local(file, sub or "")) is not None:
             found = True
             digest.update(file.encode() + b"\0" + hashlib.sha256(raw).digest())
     return digest.hexdigest() if found else None

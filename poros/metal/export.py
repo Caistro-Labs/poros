@@ -53,6 +53,29 @@ def merged(config: Any, adapter_dir: Path, output_dir: Path) -> None:
     from poros.train.streamed_load import _key_remapper, _shard_map
 
     raw = read_model_config(config.model_name_or_path, config.model_revision) or {}
+    from poros.metal import qwen4 as metal_qwen4
+
+    if metal_qwen4.is_qwen4_model(raw):
+        from poros.moe.qwen4.export import export_merged as qwen4_export_merged
+
+        settle(config)
+        source, _, revision = fetch(config, weights=True)
+        same_base(config.model_revision, revision, adapter_dir, config.model_name_or_path)
+        scaling = config.lora_alpha / config.lora_rank
+        adapter = (
+            experts.read_adapter(adapter_dir)
+            if (adapter_dir / "adapter_config.json").is_file()
+            else torch.load(adapter_dir / "adapter_weights.pt", weights_only=True)
+        )
+        qwen4_export_merged(
+            str(source),
+            adapter,
+            str(output_dir),
+            scaling=scaling,
+            dtype=getattr(torch, config.torch_dtype),
+            expert_codec=getattr(config, "moe_expert_format", None) or "nf4",
+        )
+        return
     if runs_visits(raw):  # a looped decoder's run: its family's own merge
         from poros.core.arch_registry import asserted_inside, registry_type
 
