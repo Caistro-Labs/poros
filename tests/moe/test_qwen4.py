@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -197,3 +198,118 @@ def test_qwen4_fp8_codec_and_slice_and_export(tmp_path: Path) -> None:
     q, s = codec.quantize_fp8_block128(w)
     dec = codec.decode_fp8_block128(q, s, dtype=torch.bfloat16)
     assert dec.shape == (128, 256) and dec.dtype == torch.bfloat16
+
+
+def test_qwen4_export_refuses_what_would_harm_the_base_or_mix_models(tmp_path: Path) -> None:
+    """The merge refuses an output folder that is the base itself and an adapter that does not
+    match the checkpoint's expert layers, and an overwrite replaces the earlier export's files."""
+    ckpt, _cfg, _ref = write_tiny_checkpoint(tmp_path / "src", quantized_fp8=True)
+    m = load_moe_streamed(str(ckpt), dtype=torch.bfloat16, expert_format=formats.RELEASED)
+    prepare_moe(
+        m, MoeConfig(lora_rank=4, lora_alpha=8.0, streamed=False, expert_compute="reference")
+    )
+    adapter = {n: p.detach().clone() for n, p in m.named_parameters() if p.requires_grad}
+    m.model.layers[1].ple.ple_embedding.ple_store.close()
+    kw = dict(scaling=2.0, dtype=torch.bfloat16, expert_codec=formats.RELEASED)
+    (Path(ckpt) / "tokenizer-compat").mkdir(exist_ok=True)  # a folder, as the release ships
+    (Path(ckpt) / "tokenizer-compat" / "vocab.json").write_text("{}")
+    before = (Path(ckpt) / "config.json").read_bytes()
+    with pytest.raises(ValueError, match="is the base checkpoint itself"):
+        q4_export.export_merged(str(ckpt), adapter, str(ckpt), **kw)
+    assert (Path(ckpt) / "config.json").read_bytes() == before  # the base untouched
+    short = dict(adapter)
+    short.pop(sorted(short)[0])
+    with pytest.raises(ValueError, match="does not match"):
+        q4_export.export_merged(str(ckpt), short, str(tmp_path / "out"), **kw)
+    extra = {**adapter, "model.layers.0.self_attn.q_proj.lora_A": torch.zeros(1)}
+    with pytest.raises(ValueError, match="does not match"):
+        q4_export.export_merged(str(ckpt), extra, str(tmp_path / "out"), **kw)
+    out = tmp_path / "out"
+    q4_export.export_merged(str(ckpt), adapter, str(out), **kw)
+    first = {p.name: p.read_bytes() for p in out.glob("*.safetensors")}
+    moved = {k: v + 0.01 for k, v in adapter.items()}  # a fresh adapter's B is zero: shift it
+    q4_export.export_merged(str(ckpt), moved, str(out), **kw)
+    second = {p.name: p.read_bytes() for p in out.glob("*.safetensors")}
+    assert set(first) == set(second) and first != second  # replaced, not kept from the first
+    assert (out / "tokenizer-compat" / "vocab.json").is_file()  # the folder replaced whole
+    # a shard only the earlier export's index named goes; a file of the user's stays
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    index["weight_map"]["old.tensor"] = "model-merged-experts-9999.safetensors"
+    (out / "model.safetensors.index.json").write_text(json.dumps(index))
+    (out / "model-merged-experts-9999.safetensors").write_bytes(b"stale")
+    (out / "notes.txt").write_text("mine")
+    q4_export.export_merged(str(ckpt), moved, str(out), **kw)
+    assert not (out / "model-merged-experts-9999.safetensors").exists()
+    assert (out / "notes.txt").read_text() == "mine"
+    assert not (tmp_path / "out.partial").exists()
+
+
+def test_qwen4_fp8_export_holds_no_fp8_and_decodes_the_embedding_table(tmp_path: Path) -> None:
+    """A merged export drops the base's quantization_config, so nothing in it may stay FP8: the
+    per-layer embedding table (FP8 with one scalar scale) is written decoded, and no scale tensor
+    is left; a loader reads the export's values as they are."""
+    from safetensors import safe_open
+
+    ckpt, _cfg, _ref = write_tiny_checkpoint(tmp_path / "src", quantized_fp8=True)
+    m = load_moe_streamed(str(ckpt), dtype=torch.bfloat16, expert_format=formats.RELEASED)
+    prepare_moe(
+        m, MoeConfig(lora_rank=4, lora_alpha=8.0, streamed=False, expert_compute="reference")
+    )
+    adapter = {n: p.detach().clone() for n, p in m.named_parameters() if p.requires_grad}
+    m.model.layers[1].ple.ple_embedding.ple_store.close()
+    out = tmp_path / "out"
+    q4_export.export_merged(str(ckpt), adapter, str(out), scaling=2.0, dtype=torch.bfloat16,
+                            expert_codec=formats.RELEASED)
+    assert "quantization_config" not in json.loads((out / "config.json").read_text())
+    exported, base = {}, {}
+    for folder, into in ((out, exported), (Path(ckpt), base)):
+        for shard in folder.glob("*.safetensors"):
+            with safe_open(str(shard), framework="pt") as f:
+                for name in f.keys():
+                    into[name] = f.get_tensor(name)
+    assert not [n for n, t in exported.items() if t.dtype in (torch.float8_e4m3fn,
+                                                              torch.float8_e5m2)]
+    assert not [n for n in exported if n.endswith(("weight_scale", "weight_scale_inv"))]
+    ple = [n for n in base if codec.parse_ple_shard(n) is not None]
+    assert ple
+    for name in ple:
+        scale = base[name.rsplit(".shard_", 1)[0] + ".weight_scale"].float().reshape(())
+        want = (base[name].float() * scale).to(torch.bfloat16)
+        assert torch.equal(exported[name], want), name
+
+
+def test_qwen4_indexer_groups_keep_a_real_token_beside_padding() -> None:
+    """A padding position shares the last real token's slot; it must not zero that token's key."""
+    from poros.moe.qwen4.modeling import _prepare_compression_groups
+
+    torch.manual_seed(0)
+    states = torch.randn(1, 5, 3)
+    counts = torch.tensor([[0, 1, 2, 3, 4, 4]])  # four real tokens, then one padding position
+    groups, _ = _prepare_compression_groups(states, counts, group_size=4)
+    assert torch.equal(groups[0, 0], states[0, :4])
+
+
+def test_qwen4_bf16_export_leaves_the_draft_head_experts_alone(tmp_path: Path) -> None:
+    """``mtp.layers.0`` experts are the draft head's, not layer 0's: the merge leaves them as is."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    ckpt, _cfg, _ref = write_tiny_checkpoint(tmp_path / "src")
+    mtp = {"mtp.layers.0.mlp.experts.gate_up_proj": torch.randn(2, 8, 4).to(torch.bfloat16)}
+    save_file(mtp, str(Path(ckpt) / "mtp.safetensors"))
+    index = json.loads((Path(ckpt) / "model.safetensors.index.json").read_text())
+    index["weight_map"].update(dict.fromkeys(mtp, "mtp.safetensors"))
+    (Path(ckpt) / "model.safetensors.index.json").write_text(json.dumps(index))
+    m = load_moe_streamed(str(ckpt), dtype=torch.bfloat16)
+    prepare_moe(
+        m, MoeConfig(lora_rank=4, lora_alpha=8.0, streamed=False, expert_compute="reference")
+    )
+    moved = {n: p.detach().clone() + 0.01 for n, p in m.named_parameters() if p.requires_grad}
+    m.model.layers[1].ple.ple_embedding.ple_store.close()
+    out = tmp_path / "out"
+    q4_export.export_merged(str(ckpt), moved, str(out), scaling=2.0, dtype=torch.bfloat16,
+                            expert_codec=formats.NF4)
+    where = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+    name = "mtp.layers.0.mlp.experts.gate_up_proj"
+    with safe_open(str(out / where[name]), framework="pt") as f:
+        assert torch.equal(f.get_tensor(name), mtp[name])

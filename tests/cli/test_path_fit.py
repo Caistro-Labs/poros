@@ -299,3 +299,56 @@ def test_machine_json_says_no_fit(home):
     assert out["schema"] == "poros.machine.v1" and "can_train" not in out
     schema = _agent("schema", "machine")
     assert "can_train" not in schema["properties"]
+
+
+def test_a_path_with_no_memory_figure_is_never_where_the_check_moves_a_run():
+    """A run whose path is past the card is moved only to a path a measured run or an estimate
+    keeps within it: one the planner has no figure for (Qwen4's fast path on a 16 GB card, which
+    then stopped at its first step) is not "within the card"."""
+    from types import SimpleNamespace as NS
+
+    from poros.core.config import PorosConfig
+    from poros.preflight import fit
+
+    gpu = NS(name="RTX 4090", total_gib=23.5, free_gib=15.5, unified=False, source="detected")
+
+    def fig(v):
+        return NS(value=v, source="estimated" if v is not None else "unknown")
+
+    def plan_for(path, alloc, reserved, fits=None):
+        return NS(path=path, path_reason=None, fits=fits, host_fits=None, gpu=gpu,
+                  peak_vram_allocated=fig(alloc), peak_vram_reserved=fig(reserved),
+                  peak_host_ram=fig(None))
+
+    plans = {"efficient": plan_for("efficient", 16.04, 17.3, fits=False),
+             "sequential": plan_for("sequential", 21.3, 24.1),
+             "fast": plan_for("fast", None, None)}
+    cfg = PorosConfig(model_name_or_path="Qwen/Qwen4-35B-A3B-FP8", dataset="notes.jsonl")
+    plan = lambda c: plans[c.path or "efficient"]  # noqa: E731
+    assert fit._path_that_fits(cfg, plan, plans["efficient"], with_inputs=False) is None
+    plans["fast"] = plan_for("fast", 12.0, 14.0)  # an estimate within the card: taken
+    assert fit._path_that_fits(cfg, plan, plans["efficient"], with_inputs=False)[0] == "fast"
+    # nor where host RAM turns a path down (an RTX 3090 with 31 GB RAM at 4,096 tokens)
+    plans["efficient"] = plan_for("efficient", 17.0, 19.0)
+    plans["efficient"].host_fits = False
+    plans["fast"] = plan_for("fast", None, None)
+    plans["sequential"].fits = False
+    assert fit.path_that_fits_host(cfg, plan) is None
+
+
+def test_the_shorter_length_offered_is_one_no_estimate_puts_past_the_card():
+    """An estimate past the card is asked about before the run (runs started past it stopped at
+    their first step on 16 and 12 GB cards), so the shorter length offered is one whose estimate
+    is within the card, not merely one that is not refused."""
+    from types import SimpleNamespace as NS
+
+    from poros.preflight.command import shorter_that_fits
+
+    gpu = NS(name="RTX 3060", total_gib=12.0, free_gib=11.6, unified=False, source="detected")
+
+    def at(seq):
+        gib = {512: 14.0, 256: 12.4, 128: 10.9}[seq]  # estimates; 512 and 256 past the card
+        return NS(fits=None, gpu=gpu, peak_vram_allocated=NS(value=gib),
+                  peak_vram_reserved=NS(value=gib + 0.5))
+
+    assert shorter_that_fits(1024, 128, at)[0] == 128

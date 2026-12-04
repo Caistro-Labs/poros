@@ -20,6 +20,7 @@ from safetensors.torch import save_file
 from poros.moe.inkling2.export import _EXPERT_FACTORS
 from poros.moe.inkling2.export import _seen as _seen_expert
 from poros.moe.qwen4 import codec
+from poros.moe.qwen4.formats import _FUSED_EXPERT  # the main layers' experts, never mtp.*
 
 __all__ = ["export_merged"]
 
@@ -34,8 +35,12 @@ def export_merged(
     revision: Optional[str] = None,
     expert_codec: Optional[str] = None,
 ) -> None:
-    """Merge ``adapter`` into Qwen4 base at ``model_name_or_path`` and write to ``output_dir``."""
-    from poros.train.export import merge_weight
+    """Merge ``adapter`` (the run's ``model.layers.N.mlp.adapter.lora_*``) into the Qwen4 base at
+    ``model_name_or_path`` and write it to ``output_dir``, through a staging folder: a model there
+    before is never left half old and half new. Refused before anything is written: the output
+    folder being the base itself, an adapter that does not match the checkpoint's expert layers,
+    and (after the merge) an expert set the checkpoint did not hold whole."""
+    from poros.train.export import merge_weight, staged_output
     from poros.train.streamed_load import _shard_map
 
     src = Path(model_name_or_path)
@@ -44,9 +49,52 @@ def export_merged(
 
         src = Path(snapshot_download(model_name_or_path, revision=revision))
 
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    if os.path.realpath(output_dir) == os.path.realpath(src):
+        raise ValueError(f"the output directory {output_dir} is the base checkpoint itself")
+    by_shard = _shard_map(str(src))
+    layers = sorted({codec.parse_fp8_expert(n)[0] for ns in by_shard.values() for n in ns
+                     if codec.parse_fp8_expert(n) is not None}
+                    | {int(m[1]) for ns in by_shard.values() for n in ns
+                       if (m := _FUSED_EXPERT.match(n))})
+    expected = {f"model.layers.{layer}.mlp.adapter.{factor}" for layer in layers
+                for factors in _EXPERT_FACTORS.values() for factor in factors}
+    if not expected <= adapter.keys() or adapter.keys() - expected:
+        raise ValueError(
+            f"the adapter does not match {model_name_or_path}'s expert LoRA: missing "
+            f"{sorted(expected - adapter.keys())[:3]}, unexpected "
+            f"{sorted(adapter.keys() - expected)[:3]}")
+    # an earlier export in the folder: its own shards (what its index lists), so none of them
+    # outlives this one; a file the index does not name is the user's and stays
+    old_index = Path(output_dir, "model.safetensors.index.json")
+    try:
+        old = set(json.loads(old_index.read_text(encoding="utf-8"))["weight_map"].values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        old = set()
+    with staged_output(output_dir) as out:
+        _write(src, by_shard, adapter, out, scaling=scaling, dtype=dtype,
+               expert_codec=expert_codec, merge_weight=merge_weight)
+    new = set(json.loads(old_index.read_text(encoding="utf-8"))["weight_map"].values())
+    for shard in sorted(old - new):
+        stale = Path(output_dir, shard)
+        if stale.parent.resolve() == Path(output_dir).resolve() and stale.is_file():
+            stale.unlink()
 
+
+def _scale_of(name: str, where: Dict[str, str]) -> Optional[str]:
+    """The scale tensor an FP8 ``name`` is read with, by the checkpoint's names: a block-128
+    ``<x>.weight_scale_inv`` beside it, or the per-layer embedding table's one scalar
+    ``...ngram_embedding.weight_scale`` (held once for all its 128 shards); None where neither."""
+    if name.endswith(".weight") and f"{name}_scale_inv" in where:
+        return f"{name}_scale_inv"
+    ple = codec.parse_ple_shard(name)
+    if ple is not None:
+        scale = name.rsplit(".shard_", 1)[0] + ".weight_scale"
+        return scale if scale in where else None
+    return None
+
+
+def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: torch.dtype,
+           expert_codec: Optional[str], merge_weight) -> None:
     # Copy tokenizer/config (drop FP8 quantization_config if merging to BF16)
     cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
     cfg.pop("quantization_config", None)
@@ -56,6 +104,9 @@ def export_merged(
         "tokenizer_config.json",
         "generation_config.json",
         "chat_template.jinja",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "LICENSE",
     ):
         if (src / fname).is_file():
             shutil.copy2(src / fname, out / fname)
@@ -64,8 +115,6 @@ def export_merged(
 
     text_cfg = cfg.get("text_config", cfg)
     num_experts = int(text_cfg.get("num_experts", 0))
-
-    by_shard = _shard_map(str(src))
 
     def _adapter_for(layer: int, tname: str):
         prefix = f"model.layers.{layer}.mlp.adapter."
@@ -77,6 +126,20 @@ def export_merged(
     # so merged checkpoints load identically in HF / vLLM / SGLang / Poros.
     pending_3d: Dict[tuple[int, str], Dict[int, torch.Tensor]] = {}
     out_shard_idx = 0
+    where = {n: sh for sh, names in by_shard.items() for n in names}
+    # FP8 tensors outside the experts: decoded with their scale, never copied
+    fp8_names: set = set()
+    for sh, names in by_shard.items():
+        with safe_open(src / sh, framework="pt", device="cpu") as f:
+            for n in names:
+                if codec.parse_fp8_expert(n) is None and f.get_slice(n).get_dtype() in (
+                        "F8_E4M3", "F8_E5M2"):
+                    fp8_names.add(n)
+    scales = {_scale_of(n, where) for n in fp8_names} - {None}
+    unscaled = sorted(n for n in fp8_names if _scale_of(n, where) is None)
+    if unscaled:
+        raise ValueError(f"FP8 tensors with no scale in the checkpoint, so no merge: "
+                         f"{unscaled[:3]}")
 
     def _flush_3d(layer: int, tname: str, by_exp: Dict[int, torch.Tensor]) -> None:
         nonlocal out_shard_idx
@@ -91,16 +154,17 @@ def export_merged(
         # Fast path: if a shard holds ONLY PLE shards (no experts or modified tensors), hardlink it
         has_expert = any(
             codec.parse_fp8_expert(n) is not None
-            or n.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))
+            or _FUSED_EXPERT.match(n)
             for n in names
         )
-        if not has_expert:
+        if not has_expert and not (set(names) & (fp8_names | scales)):  # nothing to merge or decode
             dst_sh = out / sh
             if not dst_sh.exists():
+                real = os.path.realpath(src / sh)  # a Hub cache file is a relative symlink
                 try:
-                    os.link(src / sh, dst_sh)
+                    os.link(real, dst_sh)
                 except OSError:
-                    shutil.copy2(src / sh, dst_sh)
+                    shutil.copy2(real, dst_sh)
             for n in names:
                 new_wm[n] = sh
             continue
@@ -134,9 +198,9 @@ def export_merged(
                         _flush_3d(layer, key[2], layer_bucket)
                     continue
 
-                if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")):
-                    tname = "gate_up_proj" if name.endswith(".gate_up_proj") else "down_proj"
-                    layer = int(name.split(".layers.")[1].split(".")[0])
+                fused = _FUSED_EXPERT.match(name)
+                if fused:
+                    layer, tname = int(fused[1]), fused[2]
                     w3d = f.get_tensor(name).to(dtype)
                     a, b = _adapter_for(layer, tname)
                     out_w = torch.empty_like(w3d)
@@ -148,6 +212,18 @@ def export_merged(
                     out_sh_tensors[name] = out_w
                     continue
 
+                if name in scales:  # read with its weight below; the export holds no FP8
+                    continue
+                if name in fp8_names:
+                    scale_name = _scale_of(name, where)
+                    with safe_open(src / where[scale_name], framework="pt", device="cpu") as g:
+                        scale = g.get_tensor(scale_name)
+                    w = f.get_tensor(name)
+                    out_sh_tensors[name] = (
+                        codec.decode_fp8_block128(w, scale, dtype=dtype)
+                        if scale_name.endswith("_scale_inv")
+                        else (w.float() * scale.float().reshape(())).to(dtype))
+                    continue
                 out_sh_tensors[name] = f.get_tensor(name).clone()
 
         if out_sh_tensors:
@@ -155,9 +231,10 @@ def export_merged(
             for k in out_sh_tensors:
                 new_wm[k] = sh
 
-    for (layer, tname), by_exp in sorted(pending_3d.items()):
-        _flush_3d(layer, tname, by_exp)
-    pending_3d.clear()
+    if pending_fp8 or pending_3d:  # an expert or a layer the checkpoint did not hold whole
+        raise ValueError(
+            f"the checkpoint holds an incomplete expert set: {len(pending_fp8)} experts missing "
+            f"parts, {len(pending_3d)} layers short of {num_experts} experts; nothing is written")
 
     (out / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {}, "weight_map": new_wm}, indent=2),

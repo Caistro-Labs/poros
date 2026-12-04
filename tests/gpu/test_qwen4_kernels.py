@@ -199,6 +199,8 @@ def test_qsa_dual_regime_a_and_b_fwd_bwd():
 
 @pytest.mark.parametrize("codec_kind", ["fp8", "nf4"])
 def test_qwen4_fused_dq_fwd_bwd_and_segmented_bitwise(codec_kind: str):
+    if codec_kind == "fp8" and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("the FP8 GEMM kernel needs sm_89+; Ampere decodes the slabs instead")
     from poros.moe.adapters import ExpertLoraAdapter
     from poros.moe.contracts import ExpertLayout
     from poros.moe.modules import _experts_compute

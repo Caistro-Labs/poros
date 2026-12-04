@@ -100,7 +100,7 @@ def cut(src: str | os.PathLike, dst: str | os.PathLike, layers: int = 4, experts
         target = dst_p / sh
         if not target.exists():
             try:
-                os.link(src_p / sh, target)
+                os.link(os.path.realpath(src_p / sh), target)  # a Hub cache file is a symlink
             except OSError:
                 os.symlink((src_p / sh).resolve(), target)
 

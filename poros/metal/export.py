@@ -61,6 +61,8 @@ def merged(config: Any, adapter_dir: Path, output_dir: Path) -> None:
         settle(config)
         source, _, revision = fetch(config, weights=True)
         same_base(config.model_revision, revision, adapter_dir, config.model_name_or_path)
+        if Path(output_dir).resolve() == Path(source).resolve():
+            raise ValueError(f"the output directory {output_dir} is the base checkpoint itself")
         scaling = config.lora_alpha / config.lora_rank
         adapter = (
             experts.read_adapter(adapter_dir)

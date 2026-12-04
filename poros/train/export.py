@@ -253,7 +253,7 @@ def staged_output(output_dir: "str | os.PathLike") -> Iterator[Path]:
             if item.name == STAGING_MARKER:
                 continue
             target = out / item.name
-            if target.is_dir() and not target.is_symlink() and not item.is_dir():
+            if target.is_dir() and not target.is_symlink():  # a folder: replaced whole
                 shutil.rmtree(target)
             os.replace(item, target)
     finally:

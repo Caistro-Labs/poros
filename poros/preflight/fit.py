@@ -55,6 +55,14 @@ Planner = Callable[["PorosConfig"], PlanOutput]
 
 logger = logging.getLogger(__name__)
 
+
+def _within_card(q: PlanOutput) -> bool:
+    """Evidence a path fits the card: a measured verdict, or an estimate within it. A path with no
+    figure at all is not (a run moved there could stop at its first step)."""
+    return q.fits is True or (q.fits is None and q.peak_vram_allocated.value is not None
+                              and not over_card(q))
+
+
 def path_that_fits_host(cfg: "PorosConfig", plan: Callable[["PorosConfig"], PlanOutput]
                         ) -> Optional[tuple[str, str]]:
     """Where a run leaves ``path`` to be decided and the path it would take does not fit host RAM,
@@ -69,7 +77,7 @@ def path_that_fits_host(cfg: "PorosConfig", plan: Callable[["PorosConfig"], Plan
         return None
     for alt in ("fast", "sequential"):
         p = plan(cfg.model_copy(update={"path": alt}))
-        if p.host_fits is not False and p.fits is not False:
+        if p.host_fits is not False and _within_card(p):
             return alt, (f"the check turned down {first.path}: its block inputs are past the "
                          "host RAM available")
     return None
@@ -202,8 +210,8 @@ def _path_that_fits(cfg: "PorosConfig", plan: Callable[["PorosConfig"], PlanOutp
         held_plan = plan(held)
         if not _host_short(held_plan):  # the inputs past the host RAM: never placed there
             plans.append(("sequential", held_plan))
-    # another path's evidence that it fits first, then one the plan does not put past the card
-    wants = [lambda q: q.fits is True, lambda q: q.fits is None and not over_card(q)]
+    # another path's evidence that it fits first, then one an estimate keeps within the card
+    wants = [lambda q: q.fits is True, _within_card]
     for want in wants:
         for alt, p in plans:
             if want(p) and p.host_fits is not False:

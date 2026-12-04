@@ -747,16 +747,19 @@ def _prepare_compression_groups(
     counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
     past_groups = counts[:, :1] // group_size
     new_groups = counts[:, -1:] // group_size - past_groups
-    window = states.new_zeros(batch_size, (num_candidates + 1) * group_size, dim)
+    spare = (num_candidates + 1) * group_size
+    window = states.new_zeros(batch_size, spare + 1, dim)
     slots = (counts[:, 1:] - 1 - past_groups * group_size).clamp_min(0)
     valid = counts.diff(dim=1) > 0
-    # Deterministic scatter (avoid non-deterministic scatter_add_ on MPS/CUDA when slots unique)
+    # A deterministic scatter (scatter_add_ is not on MPS/CUDA): each real token's slot is its own;
+    # a padding position goes to a spare slot past the window, dropped below, never onto a real
+    # token's slot (which would zero its key)
     window.scatter_(
         1,
-        slots[..., None].expand_as(states),
-        torch.where(valid[..., None], states, torch.zeros_like(states)),
+        torch.where(valid, slots, torch.full_like(slots, spare))[..., None].expand_as(states),
+        states,
     )
-    groups = window.unflatten(1, (-1, group_size))
+    groups = window[:, :spare].unflatten(1, (-1, group_size))
     batch_indices = torch.arange(batch_size, device=device)
     tail = groups[batch_indices, new_groups.squeeze(1)]
     return groups[:, :-1], tail

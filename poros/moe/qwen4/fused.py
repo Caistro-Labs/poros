@@ -76,7 +76,9 @@ def _codec_info(block):
     two_i, h = (int(d) for d in store.tensor_shapes["gate_up_proj"])
     ni = two_i // 2
     if isinstance(store, ReleasedExpertStore):
-        if store.formats[block.layer_idx] != "fp8_block128":
+        # Triton's FP8 (e4m3) GEMM needs sm_89+: on Ampere the generic path decodes the slabs
+        if (store.formats[block.layer_idx] != "fp8_block128" or not torch.cuda.is_available()
+                or torch.cuda.get_device_capability() < (8, 9)):
             return None
         if h % 128 != 0 or ni % 128 != 0:
             return None
@@ -491,6 +493,7 @@ def _qwen4_batch_block(layer: torch.nn.Module):
         or not is_qwen4_block(block)
         or block.expert_compute != "fused"
         or not block.reuse_remat_output
+        or block_reason(block) is not None
     ):
         return None
     return block

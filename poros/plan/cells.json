@@ -4351,6 +4351,50 @@
   }
  },
  {
+  "id": "qwen4-35b-a3b-fp8-rtx4090-nf4-512",
+  "key": {
+   "model": "Qwen/Qwen4-35B-A3B-FP8",
+   "quantization": "nf4",
+   "seq_len": 512,
+   "block_size": null,
+   "batch": 1,
+   "grad_accum": 8,
+   "lora_rank": 16,
+   "lora_dropout": 0.05,
+   "load_strategy": null,
+   "selfcheck": false,
+   "entry": "moe",
+   "gpu": "RTX 4090",
+   "path": "efficient",
+   "offload": false,
+   "moe_compute": "fused",
+   "expert_cache": null
+  },
+  "host": {
+   "os": "Linux",
+   "harness": "poros train",
+   "dataset": "32 oasst1 rows of about 14K tokens each, every row past the length",
+   "note": "--seq-len 512; NF4 experts in RAM (the default); 15.5 GiB of the card free (another process held the rest)"
+  },
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 14.422,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/def512/receipt.json#/peak_vram_allocated_gb"
+   },
+   "peak_vram_reserved": {
+    "value": 14.948,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/def512/receipt.json#/peak_vram_reserved_gb"
+   },
+   "peak_host_ram": {
+    "value": 33.022,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/def512/receipt.json#/peak_host_ram_gb"
+   }
+  }
+ },
+ {
   "id": "mac-qwen1.5-moe-a2.7b-s128",
   "key": {
    "model": "Qwen/Qwen1.5-MoE-A2.7B",

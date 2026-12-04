@@ -929,10 +929,10 @@ def _confirm(id: str, prompt: str, flag: str, label: str, note: str = "") -> Que
 
 
 def _what_fits(a: TrainAction, ctx: Context) -> str:
-    """"; --seq-len 1024 fits" for a run its plan says will not fit: the longest shorter length
-    that does (poros.preflight.command.shorter_that_fits), at the run's other settings; "" where
-    none does."""
-    if a.plan is None or a.plan.fits is not False:
+    """"; --seq-len 1024 fits" for a run its plan puts past the card (measured or estimated): the
+    longest shorter length that does (poros.preflight.command.shorter_that_fits), at the run's
+    other settings; "" where none does."""
+    if a.plan is None:
         return ""
 
     def plan(seq: int):
@@ -968,14 +968,20 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
                 p.support if p else "",
             )
         )
-    if p is not None and (p.fits is False or p.host_fits is False) and not a.force:
+    # past the GPU by a measured run, or by an estimate on a card (an upper bound, but a run
+    # started past it can stop at its first step): asked before the run, never only warned
+    from poros.plan.make import over_card
+
+    past = p is not None and (p.fits is False or (p.fits is None and not ctx.unified
+                                                  and over_card(p)))
+    if p is not None and (past or p.host_fits is False) and not a.force:
         from poros.cli.sheets.fit import host_said
 
         if p.fits is False and p.fit_basis.startswith("refused on this card: "):  # no bf16
             said = "Not a supported GPU: " + p.fit_basis.removeprefix("refused on this card: ")
         elif p.host_fits is False:  # host RAM first, in words; the GPU too where it is short
             said = (f"Not enough host RAM: {host_said(p, _ssd_room(a, ctx, p), _open(a, ctx, p))}"
-                    + (". The GPU may not fit it either" if p.fits is False else "")
+                    + (". The GPU may not fit it either" if past else "")
                     + ". Start anyway only if you can free that memory first")
         else:
             held = ("; drop store=ram to read the frozen layers from the disk"
