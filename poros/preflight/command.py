@@ -403,14 +403,21 @@ def fit_refusal(fit: Any) -> Optional[Refusal]:
 
 def shorter_that_fits(seq_len: int, floor: int, plan: Callable[[int], Any]) -> Optional[tuple]:
     """What would fit a run its plan says will not: the longest length, halved from
-    ``seq_len`` down to ``floor``, whose ``plan(length)`` does not refuse it (``fits`` not
-    False): (length, that plan), or None. The device-independent half of every "what fits"
+    ``seq_len`` down to ``floor``, whose ``plan(length)`` neither refuses it (``fits`` False) nor,
+    on a card, puts it past the card by an estimate (poros train asks before that one):
+    (length, that plan), or None. The device-independent half of every "what fits"
     (``poros train``'s question on CUDA and on a Mac); ``plan`` holds the rest of the run's
     settings."""
+    from poros.plan.make import over_card
+
+    def runs_unasked(q: Any) -> bool:  # poros train asks before an estimate past a card too
+        unified = q.gpu is not None and getattr(q.gpu, "unified", False)
+        return q.fits is not False and not (q.fits is None and not unified and over_card(q))
+
     seq = seq_len // 2
     while seq >= floor:
         q = plan(seq)
-        if q is not None and q.fits is not False:
+        if q is not None and runs_unasked(q):
             return seq, q
         seq //= 2
     return None

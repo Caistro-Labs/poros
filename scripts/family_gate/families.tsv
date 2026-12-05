@@ -21,3 +21,4 @@ qwen3_5_moe	moe	Qwen/Qwen3.6-35B-A3B	345d467b117d1fd5eda9b879a5988de9ae5f47a7	tr
 qwen3_5_moe_text	moe	Qwen/Qwen3.6-35B-A3B	345d467b117d1fd5eda9b879a5988de9ae5f47a7	text	4	bitwise	moe=fused reason=none	text backbone of the row above
 gemma4_moe	moe	google/gemma-4-26B-A4B-it	4d7ae4984b7db7de8f8457170b3f1a419ee76d52	trunc	6	full	moe=reference reason~SiLU	wrapper, 6 of 30 layers; GELU-tanh experts: the reference compute, said
 inkling2_loop	moe	thinkingmachines/Inkling-2-Mini	7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6	snapshot	0	full	moe=fused reason=none	whole model; a looped decoder (layers 6-17 run three times): sequential only, its block-major paths refused; softcapped SwiGLU experts on the fused kernels
+qwen4_moe	moe	Qwen/Qwen4-35B-A3B-FP8	4d35041fcd017a5608bd83bb65388757919d029c	trunc	4	full	moe=fused reason=none	carried Qwen4 MoE text decoder (3 GDN + 1 QSA, 4-stream HC, zero-VRAM streamed PLE, 256 routed + 1 shared expert)

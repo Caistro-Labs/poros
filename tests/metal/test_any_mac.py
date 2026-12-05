@@ -60,7 +60,11 @@ REMOVED_FIELDS = {"block_major_accumulation": False}
 LATER_PLAN_FIELDS = ("path",)
 # Catalog models added after the digest was recorded, each with no Mac row (the measured class
 # trains none of them: test_the_measured_class_is_byte_for_byte_as_before checks it).
-LATER_MODELS = ("thinkingmachines/Inkling-2-Mini",)
+LATER_MODELS = (
+    "thinkingmachines/Inkling-2-Mini",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "Qwen/Qwen4-35B-A3B",
+)
 
 
 def reference_digest() -> str:

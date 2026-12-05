@@ -67,6 +67,9 @@ MOE_FAMILIES: dict[str, str] = {
     # (config.json names it intermediate_size; Poros's config class maps that name too)
     "inkling2_loop": "intermediate_size",
     "inkling2_loop_text": "intermediate_size",
+    # Qwen4 MoE (poros.moe.qwen4): hybrid Gated DeltaNet + QSA + 4-stream HC + PLE engram.
+    "qwen4_moe": "moe_intermediate_size",
+    "qwen4_moe_text": "moe_intermediate_size",
 }
 
 #: Families whose MoE config is ``config.text_config`` and whose decoder sits
@@ -75,6 +78,7 @@ WRAPPED_FAMILIES: dict[str, str] = {
     "gemma4_moe": "model.language_model.layers",
     "qwen3_5_moe": "model.layers",  # ``AutoModelForCausalLM`` leaves its wrapper and vision behind
     "inkling2_loop": "model.layers",  # Poros's decoder leaves the vision tower and MTP head behind
+    "qwen4_moe": "model.layers",  # Poros's decoder leaves the vision tower and MTP head behind
 }
 
 #: Families with no sparse block: the decoder layer itself holds router and experts, and calls them

@@ -516,16 +516,22 @@ _RELEASED_STORE = {"inkling2_loop": _inkling2_released_bytes,
 
 def _expert_bytes(model_config: dict, expert_format: Optional[str]) -> float:
     """Bytes a routed expert weight takes as the run holds it: the format the run records
-    (poros.moe.inkling2.formats: ``expert_format``, the run's ``moe_expert_format``, else
-    POROS_INKLING_EXPERTS, then what config.json says the checkpoint stores; the plan passes
-    ``formats.expected``, which reads all that is in hand without the weights), the released bytes
-    or NF4's 33/64; NF4's for every other family."""
+    (poros.moe.inkling2.formats or poros.moe.qwen4.formats: ``expert_format``, the run's
+    ``moe_expert_format``, else env override, then what config.json says the checkpoint stores),
+    the released bytes or NF4's 33/64; NF4's for every other family."""
     import os
 
     from poros.moe.inkling2.formats import RELEASED, from_config
+    from poros.moe.qwen4 import formats as q4_formats
 
     t = _text(model_config)
-    store = _RELEASED_STORE.get(registry_type(t))
+    mt = registry_type(t)
+    if mt in q4_formats.FAMILIES:
+        asked = expert_format or os.environ.get("POROS_QWEN4_EXPERTS")
+        if q4_formats.from_config(model_config, asked) == q4_formats.RELEASED:
+            return 1.0 + 4.0 / (128 * 128)  # Block-128x128 FP8: 1 B + fp32 scale / 16384 elems
+        return 33 / 64
+    store = _RELEASED_STORE.get(mt)
     if store is None:
         return 33 / 64
     asked = expert_format or os.environ.get("POROS_INKLING_EXPERTS")

@@ -24,6 +24,7 @@ poros models                    # the models Poros names, with recipes certified
 | Qwen2-MoE (Qwen1.5-MoE-A2.7B) | `qwen2_moe` | MoE |
 | DeepSeek-V2 (DeepSeek-V2-Lite) | `deepseek_v2` | MoE |
 | Inkling 2 (Inkling-2-Mini; validated on Linux with an NVIDIA GPU, where a machine with 32 GB of RAM trains it at default settings on a 24 GB card; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 128-token rows) | `inkling2_loop`, `inkling2_loop_text` | MoE |
+| Qwen4 MoE (Qwen4-35B-A3B-FP8 and Qwen4-35B-A3B, validated on Linux with an NVIDIA GPU on a 24 GB card with its per-layer embedding table kept on disk and no remote code, and on a Mac without `--unvalidated`, `checked` on a 16 GB M4 at 128-token rows) | `qwen4_moe`, `qwen4_moe_text` | MoE |
 
 [MoE models](moe.md) says what differs for MoE. A Gemma 4 MoE's `config.json` says `gemma4`;
 `enable_moe_block` tells it apart. Gemma 4 E2B and E4B are refused before the download: their

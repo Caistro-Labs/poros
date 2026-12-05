@@ -66,6 +66,8 @@ class BatchState:
         """A forward visit of these streamed-block layers with their MoE layer batched (or, at
         one micro-batch, computed as before but keeping no expert output for the backward), or
         None: run as before."""
+        if (own := _batches_itself(modules)) is not None:
+            return own.batch_forward(self, modules[0], micro_batches)
         block = _block_of(modules)
         if block is None or micro_batches < 1 or block.remat_slots != micro_batches:
             return None
@@ -79,6 +81,8 @@ class BatchState:
         """Before a block visit's per-micro-batch backward: every micro-batch's expert backward
         in one call, assuming expert output grad == layer output grad (``grads``, micro-batch
         order); each micro-batch's ``FusedExpertFunction.backward`` checks and takes its own."""
+        if (own := _batches_itself(modules)) is not None:
+            return own.batch_backward(self, modules[0], grads)
         block = _block_of(modules)
         if block is None or len(grads) < 2 or not self.checked.get(type(modules[0])):
             return
@@ -108,6 +112,8 @@ class BatchState:
     @staticmethod
     def end_backward(modules: Sequence[torch.nn.Module]) -> None:
         """After a block visit's backward: drop what no micro-batch took."""
+        if (own := _batches_itself(modules)) is not None:
+            return own.batch_end_backward(modules[0])
         block = _block_of(modules)
         if block is not None:
             block._pending = None
@@ -133,6 +139,16 @@ class BatchState:
                 "output grad differed from the ones its batched backward used; the update is "
                 "not applied. Set POROS_MOE_BATCH=0 to compute each micro-batch's experts on "
                 "their own.")
+
+
+def _batches_itself(modules: Sequence[torch.nn.Module]):
+    """The module of a carried family whose decoder layer batches its own experts (Qwen4:
+    poros.moe.qwen4.fused), when a visit is that one layer; else None."""
+    if len(modules) == 1 and type(modules[0]).__name__ == "Qwen4MoeTextDecoderLayer":
+        from poros.moe.qwen4 import fused
+
+        return fused
+    return None
 
 
 def _block_of(modules: Sequence[torch.nn.Module]):

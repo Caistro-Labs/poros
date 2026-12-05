@@ -8,7 +8,11 @@ each family check's call and result in order. tests/data/family_checks_a8d784071
 same probe run against a detached copy of a8d784071 (`PYTHONPATH=<that tree> python
 tests/cli/family_checks_probe.py OUT.json`). Inkling 2 Mini reads as it did there (the
 inkling_carried stand-in: target): the flip is this release's one intended difference, and the
-check it adds (a validated carried family's own checks) is not reached."""
+check it adds (a validated carried family's own checks) is not reached.
+
+Qwen4 (qwen4_moe, qwen4_moe_text) came after a8d784071: its rows are tests/data/
+family_checks_qwen4.json, the same probe on this tree, where each reads as inkling2_loop does
+(a validated carried family: the same calls in the same order, the family's name in its place)."""
 
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ pytest.importorskip("torch")
 pytest.importorskip("transformers")
 
 REFERENCE = Path(__file__).parents[1] / "data" / "family_checks_a8d784071.json"
+SINCE = Path(__file__).parents[1] / "data" / "family_checks_qwen4.json"  # families added after
 
 
 def _words_masked(value):
@@ -42,6 +47,8 @@ def test_every_pinned_family_check_reads_and_answers_as_on_a8d784071():
 
     got = _words_masked(family_checks_probe.scrubbed())
     want = _words_masked(json.loads(REFERENCE.read_text()))
-    assert sorted(got) == sorted(want)
+    since = _words_masked(json.loads(SINCE.read_text()))
+    assert not set(since) & set(want) and sorted(got) == sorted([*want, *since])
+    assert {k: got[k] for k in since} == since
     differ = {k: {"a8d784071": want[k], "here": got[k]} for k in want if got[k] != want[k]}
     assert not differ, json.dumps(differ, indent=1)[:4000]

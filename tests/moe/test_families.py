@@ -87,10 +87,13 @@ FUSED = ("qwen3_5_moe", "gemma4_moe")
 
 
 def test_every_family_is_covered():
-    # test_load.py covers qwen3_moe; test_inkling2.py Inkling 2 Mini, whose decoder Poros carries
-    # (no transformers class to build it from at this pin).
-    assert CONFIGS.keys() == MOE_FAMILIES.keys() - {"qwen3_moe", "qwen3_5_moe_text",
-                                                     "inkling2_loop", "inkling2_loop_text"}
+    # test_load.py covers qwen3_moe; test_inkling2.py Inkling 2 Mini and test_qwen4.py Qwen4 MoE,
+    # whose decoders Poros carries (no transformers class to build them from at this pin).
+    assert CONFIGS.keys() == MOE_FAMILIES.keys() - {
+        "qwen3_moe", "qwen3_5_moe_text",
+        "inkling2_loop", "inkling2_loop_text",
+        "qwen4_moe", "qwen4_moe_text",
+    }
 
 
 def _model(family):

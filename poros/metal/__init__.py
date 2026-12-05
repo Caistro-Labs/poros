@@ -257,7 +257,7 @@ def validate(config: Any) -> None:
         value = getattr(config, name)
         accepted = _ACCEPTED.get(name, (fields[name].get_default(call_default_factory=True),))
         if value not in accepted and not (value in _LOOPED_ACCEPTED.get(name, ())
-                                          and _looped_config(config)):
+                                          and (_looped_config(config) or _qwen4_config(config))):
             refused.append(f"{name}={value!r}")
     if refused:
         names = [r.split("=", 1)[0] for r in refused]
@@ -334,26 +334,31 @@ def runs_visits(source: Any) -> bool:
 # and, with no quantization config, a save of the decoder in bf16.
 RELEASE_MARK = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
 RELEASE_DTYPES = frozenset({"U8", "F8_E4M3"})
+# Qwen4-35B-A3B's release: block-128 FP8 (its BF16 tensors beside them are kept as they are)
+QWEN4_RELEASE_MARK = {"quant_method": "fp8"}
+QWEN4_RELEASE_DTYPES = frozenset({"F8_E4M3", "BF16"})
 
 
 def reads_release(raw: Optional[dict], weights_format: Optional[str]) -> bool:
     """Whether the Mac's pack reads a checkpoint of ``raw`` (its config.json) whose weights are
     mostly ``weights_format`` (a safetensors dtype as ``poros arch`` reads it): a looped family
-    this path runs (``runs_visits``) that is either the release (its own quantization marker,
-    and bytes or float8 e4m3) or an unquantized bf16 save. Nothing else is: not an unmarked
+    this path runs (``runs_visits``), or Qwen4, that is either the release (its own quantization
+    marker, and its dtypes) or an unquantized bf16 save. Nothing else is: not an unmarked
     bytes or float8 conversion, an F16 or F32 one, another quantizer's (AWQ, GPTQ), nor weights
     whose format could not be read (None, "unknown": their own reason stands)."""
-    if not raw or not runs_visits(raw):
+    qwen4 = bool(raw) and _type_of(raw) in ("qwen4_moe", "qwen4_moe_text")
+    if not raw or not (qwen4 or runs_visits(raw)):
         return False
     text = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
     marks = [q for q in (raw.get("quantization_config"), text.get("quantization_config"))
              if q is not None]
     if not marks:
         return weights_format == "BF16"
-    if any(not isinstance(q, dict) or any(q.get(k) != v for k, v in RELEASE_MARK.items())
+    mark = QWEN4_RELEASE_MARK if qwen4 else RELEASE_MARK
+    if any(not isinstance(q, dict) or any(q.get(k) != v for k, v in mark.items())
            for q in marks):
         return False
-    return weights_format in RELEASE_DTYPES
+    return weights_format in (QWEN4_RELEASE_DTYPES if qwen4 else RELEASE_DTYPES)
 
 
 def declares_visits_of(source: Any) -> bool:
@@ -381,6 +386,17 @@ def _looped_config(config: Any) -> bool:
     except Exception:  # unreadable: as a model that is not one
         return False
     return bool(raw) and runs_visits(raw)
+
+
+def _qwen4_config(config: Any) -> bool:
+    """Whether ``config`` trains Qwen4 MoE (whose Mac pack holds NF4 experts)."""
+    from poros.plan.configs import read_model_config
+
+    try:
+        raw = read_model_config(config.model_name_or_path, getattr(config, "model_revision", None))
+    except Exception:
+        return False
+    return bool(raw) and _type_of(raw) in ("qwen4_moe", "qwen4_moe_text")
 
 
 def names_experts(raw: dict) -> bool:

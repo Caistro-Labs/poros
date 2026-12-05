@@ -1472,6 +1472,26 @@ GRID_FACTS = {
          'vocab_size': 248320,
          'attention_dropout': 0.0,
          'num_experts': 256},
+    'Qwen/Qwen4-35B-A3B-FP8':
+        {'model_type': 'qwen4_moe',
+         'num_attention_heads': 16,
+         'num_key_value_heads': 2,
+         'head_dim': 256,
+         'hidden_size': 2048,
+         'num_hidden_layers': 40,
+         'vocab_size': 248320,
+         'attention_dropout': 0.0,
+         'num_experts': 256},
+    'Qwen/Qwen4-35B-A3B':
+        {'model_type': 'qwen4_moe',
+         'num_attention_heads': 16,
+         'num_key_value_heads': 2,
+         'head_dim': 256,
+         'hidden_size': 2048,
+         'num_hidden_layers': 40,
+         'vocab_size': 248320,
+         'attention_dropout': 0.0,
+         'num_experts': 256},
     'google/gemma-4-26B-A4B-it':
         {'model_type': 'gemma4_text',
          'num_attention_heads': 16,
@@ -1539,7 +1559,11 @@ RELEASE_FIRST_REFUSED = {
 }
 # A model with Mac rows the parent release did not have, its first refused length as this check
 # first gave it once its row shipped (1.0.1), fixed here so that it cannot move unseen.
-ADDED_FIRST_REFUSED = {"thinkingmachines/Inkling-2-Mini": 3072}
+ADDED_FIRST_REFUSED = {
+    "thinkingmachines/Inkling-2-Mini": 3072,
+    "Qwen/Qwen4-35B-A3B-FP8": 2304,
+    "Qwen/Qwen4-35B-A3B": 2304,
+}
 
 
 def test_no_catalog_cell_is_refused_that_the_parent_release_allowed(monkeypatch):

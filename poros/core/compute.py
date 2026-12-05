@@ -97,11 +97,14 @@ def allocator_env_expandable() -> Optional[bool]:
     PYTORCH_CUDA_ALLOC_CONF, its older name, not empty), whose choice then wins; else whether
     expandable segments are on in what torch reads: the first of its variables that is set.
     The one reading the trainer (poros.train.trainer.apply_expandable_segments) and the plan's
-    coverage take."""
+    coverage take. Under WSL2, unset reads as off: its driver mapped the first segment, then
+    refused one mid-run (an RTX 3090)."""
     import os
 
     if not any(os.environ.get(name) for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")):
-        return None
+        from poros.sss.pinning import _wsl
+
+        return False if _wsl() else None
     for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
         if name in os.environ:
             said = dict(part.split(":", 1) for part in os.environ[name].replace(" ", "").split(",")

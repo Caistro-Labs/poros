@@ -89,6 +89,8 @@ DT = {
     "U8": torch.uint8,
     "BOOL": torch.bool,
     "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,  # an FP8 release (Qwen4-35B-A3B-FP8), kept as stored
+    "F8_E5M2": torch.float8_e5m2,
 }
 
 
@@ -287,6 +289,14 @@ for f in TOK:
     if f in listing:
         data = open(os.path.join(LOCAL, f), "rb").read() if LOCAL else get(f)
         open(os.path.join(out, f), "wb").write(data)
+# A release whose root tokenizer is custom code ships the standard files in tokenizer-compat/
+# (Qwen4-35B-A3B): copied too, at the same path, so the cut model loads as the release does.
+for f in TOK:
+    sub = "tokenizer-compat/" + f
+    if sub in listing:
+        data = open(os.path.join(LOCAL, sub), "rb").read() if LOCAL else get(sub)
+        os.makedirs(os.path.join(out, "tokenizer-compat"), exist_ok=True)
+        open(os.path.join(out, sub), "wb").write(data)
 h = hashlib.sha256()
 with open(fp, "rb") as f:
     for chunk in iter(lambda: f.read(1 << 24), b""):

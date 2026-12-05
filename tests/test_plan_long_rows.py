@@ -4664,3 +4664,17 @@ def test_a_classic_length_without_a_run_decides_as_without_the_1024_runs(monkeyp
     with_rows = case()
     _without_the_1024_runs(monkeypatch)
     assert case() == with_rows
+
+
+def test_wsl2_reads_expandable_segments_as_off(monkeypatch):
+    """Under WSL2 an unset allocator reads as expandable segments off (its driver refused a growing
+    segment mid-run on an RTX 3090); a setting in the environment still wins."""
+    from poros.core import compute
+    from poros.sss import pinning
+
+    for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(pinning, "_wsl", lambda: True)
+    assert compute.allocator_env_expandable() is False
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    assert compute.allocator_env_expandable() is True

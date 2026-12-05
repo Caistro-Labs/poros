@@ -554,8 +554,10 @@ def test_block_major_without_config_json_shows_no_memory_figure_and_decides_noth
 
 def test_a_decided_path_short_of_host_ram_gives_way_to_one_that_fits():
     """The efficient path a MoE run would take keeps its block inputs in host RAM; where that
-    alone tips it over, the run takes fast (inputs on the GPU) instead and says why. A path you
-    set is yours: refused, not changed."""
+    alone tips it over, the run takes a path a figure keeps within the card instead and says why:
+    here sequential, as fast has no memory figure for this model on this card (an RTX 3090 run
+    moved to such a fast path stopped at its first step). A path you set is yours: refused, not
+    changed."""
     from poros.preflight.fit import host_ram_error, path_that_fits_host
 
     def plan(c, free):
@@ -569,10 +571,10 @@ def test_a_decided_path_short_of_host_ram_gives_way_to_one_that_fits():
     cfg = _cfg(max_seq_length=1024)
     assert host_ram_error(plan(cfg, free)) is not None  # efficient: short
     path, why = path_that_fits_host(cfg, lambda c: plan(c, free))
-    assert path == "fast" and why == ("the check turned down efficient: its block inputs are "
+    assert path == "sequential" and why == ("the check turned down efficient: its block inputs are "
                                       "past the host RAM available")
     cfg.decide_path(path, why)
-    assert (cfg.path, cfg.path_reason) == ("fast", why)
+    assert (cfg.path, cfg.path_reason) == ("sequential", why)
     assert host_ram_error(plan(cfg, free)) is None
     assert path_that_fits_host(_cfg(max_seq_length=1024, path="efficient"),
                                lambda c: plan(c, free)) is None  # yours

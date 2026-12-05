@@ -337,7 +337,7 @@ def run_gate(
     import resource
 
     import torch
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoConfig
 
     from poros.core.arch_registry import registry_type
     from poros.core.determinism import enforce_determinism
@@ -353,13 +353,16 @@ def run_gate(
     torch.cuda.manual_seed_all(seed)
 
     _log(f"config {model_id}")
-    from poros.moe.inkling2.config import register
+    from poros.moe import carried
 
-    register()  # Inkling 2 Mini: Poros's own config and decoder classes (no-op for the rest)
+    for _kind in carried.CARRIED:
+        carried.ensure_registered(_kind)  # Carried decoders (Inkling 2 Mini, Qwen4 MoE)
     config = AutoConfig.from_pretrained(model_id)
     model_type = registry_type(config)
     _check_model_type(model_id, model_type)
-    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    from poros.core.tokenizer import load_tokenizer
+
+    tokenizer = load_tokenizer(model_id)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     capacity = streaming_config(config).capacity_bytes

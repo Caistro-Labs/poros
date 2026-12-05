@@ -53,6 +53,10 @@ class _DecoderInputs:
     # dict per block keeps the write target alive across the block's layers,
     # matching HF's single model-level ``shared_kv_states``.
     shared_kv_states: Optional[Any] = None
+    # Qwen4 MoE: per-layer 2-D conv_mask and pre-gathered Layer-1 PLE embeddings (reused on bwd).
+    conv_mask: Optional[Any] = None
+    ple_input_ids: Optional[Any] = None
+    ple_embeddings: Optional[Any] = None
 
 
 def _rotary_takes_layer_type(rotary: nn.Module) -> bool:
@@ -387,6 +391,14 @@ class _Forward(_TrainerState):
             if dec.shared_kv_states is None:
                 dec.shared_kv_states = {}
             kwargs["shared_kv_states"] = dec.shared_kv_states
+        if "conv_mask" in params and dec.conv_mask is not None:
+            kwargs["conv_mask"] = dec.conv_mask
+        if "ple_input_ids" in params and dec.ple_input_ids is not None:
+            kwargs["ple_input_ids"] = dec.ple_input_ids
+        if "ple_embeddings" in params and dec.ple_embeddings is not None:
+            kwargs["ple_embeddings"] = (
+                dec.ple_embeddings if getattr(layer, "ple", None) is not None else None
+            )
 
         output = layer(hidden_states, **kwargs)
         if isinstance(output, tuple):
@@ -487,6 +499,13 @@ class _Forward(_TrainerState):
                 non_blocking=hidden_states.device.type == "cuda",
             )
 
+        backbone = self._get_decoder_backbone()
+        if backbone is not None and hasattr(backbone, "poros_expand_hidden"):
+            hidden_states = backbone.poros_expand_hidden(hidden_states)
+        if backbone is not None and hasattr(backbone, "poros_pre_gather_ple"):
+            self._qwen4_active_ids = input_ids
+            self._qwen4_active_ple = None
+
         return hidden_states, attention_mask, position_ids, labels
 
     def _prepare_decoder_attention(
@@ -494,6 +513,7 @@ class _Forward(_TrainerState):
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor],
+        input_ids: Optional[torch.Tensor] = None,
     ) -> _DecoderInputs:
         """Rebuild the per-layer masks + rotary HF computes at the model level.
 
@@ -555,6 +575,32 @@ class _Forward(_TrainerState):
             position_embeddings_by_type=pe_by_type,
             cache_position=cache_position,
         )
+
+        # Qwen4 MoE carried decoder: compression mask for QSA + 2-D conv_mask + pre-gathered PLE.
+        if backbone is not None and hasattr(backbone, "poros_pre_gather_ple"):
+            from poros.moe.qwen4.modeling import (
+                create_compression_mask,
+                create_recurrent_attention_mask,
+            )
+
+            eff_ids = (
+                input_ids if input_ids is not None else getattr(self, "_qwen4_active_ids", None)
+            )
+            conv_mask = create_recurrent_attention_mask(hidden_states, attention_mask)
+            dec.mask = create_compression_mask(hidden_states, attention_mask)
+            dec.conv_mask = conv_mask
+            dec.ple_input_ids = eff_ids
+            cache_key = (id(eff_ids), hidden_states.dtype, hidden_states.device)
+            cached_ple = getattr(self, "_qwen4_active_ple", None)
+            if cached_ple is not None and cached_ple[0] == cache_key:
+                dec.ple_embeddings = cached_ple[1]
+            else:
+                ple_emb = backbone.poros_pre_gather_ple(
+                    eff_ids, conv_mask, hidden_states.dtype, hidden_states.device
+                )
+                self._qwen4_active_ple = (cache_key, ple_emb)
+                dec.ple_embeddings = ple_emb
+            return dec
 
         # Per-attention-type masks are only needed for sliding-window archs.
         # Skip entirely for qwen-style single-mask models (behavior unchanged).

@@ -268,7 +268,7 @@ class TestMoeValidatedForItsOwnPath:
     the dense gate must keep refusing them, and say where to go instead."""
 
     MOE = {"qwen3_moe", "olmoe", "qwen2_moe", "deepseek_v2", "qwen3_5_moe", "qwen3_5_moe_text",
-           "gemma4_moe", "inkling2_loop", "inkling2_loop_text"}
+           "gemma4_moe", "inkling2_loop", "inkling2_loop_text", "qwen4_moe", "qwen4_moe_text"}
 
     def test_validated_for_moe_not_dense(self, monkeypatch):
         from poros.core import arch_registry as reg

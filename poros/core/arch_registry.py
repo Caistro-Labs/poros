@@ -86,6 +86,9 @@ WHOLE_MODELS = "docs/validation/int/4090/logs/fg_whole_*"
 INKLING_EVIDENCE = "docs/validation/int/4090/inkling2/README.md"
 # On a Mac: whole-model runs on the 16 GB M4.
 INKLING_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/inkling2/README.md"
+# Qwen4 MoE (Qwen4-35B-A3B): whole-model family gate on RTX 4090 and Mac M4 16 GB.
+QWEN4_EVIDENCE = "docs/validation/int/4090/qwen4/README.md"
+QWEN4_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/qwen4/README.md"
 
 _ARCHITECTURES: Dict[str, ArchSpec] = {
     "qwen2": ArchSpec("qwen2", "validated", "0.00e+00",
@@ -194,6 +197,19 @@ _ARCHITECTURES: Dict[str, ArchSpec] = {
         "inkling2_loop_text", "validated", "0.00e+00",
         "Text decoder of the inkling2_loop wrapper: what model.config says once loaded. "
         f"Inkling-2-Mini (whole): {INKLING_EVIDENCE}",
+        entry="moe",
+    ),
+    "qwen4_moe": ArchSpec(
+        "qwen4_moe", "validated", "0.00e+00",
+        "Qwen4 MoE (30 Gated DeltaNet + 10 QSA layers, 4-stream hyper-connections, zero-VRAM "
+        "PLE engram, 256 routed experts + shared expert), text only through poros.moe.qwen4: "
+        f"Qwen4-35B-A3B: {QWEN4_EVIDENCE}",
+        entry="moe",
+    ),
+    "qwen4_moe_text": ArchSpec(
+        "qwen4_moe_text", "validated", "0.00e+00",
+        "Text decoder of the qwen4_moe wrapper: what model.config says once loaded. "
+        f"Qwen4-35B-A3B: {QWEN4_EVIDENCE}",
         entry="moe",
     ),
 }

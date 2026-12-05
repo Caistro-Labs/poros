@@ -99,6 +99,10 @@ def build(pack_path: Path, cfg: Any, *, file_rows: bool = False,
     if parts.moe:  # it computes in bf16, as on CUDA
         model.get_input_embeddings().to(torch.bfloat16)
         model.get_output_embeddings().to(torch.bfloat16)
+    from poros.metal import qwen4 as metal_qwen4
+
+    if metal_qwen4.is_qwen4_model(model):
+        metal_qwen4.attach_packed_ple(pack_path, model)
     if _drop_what_is_empty(model):
         # A vision tower has a q_proj of its own, and Gemma 4's is a class PEFT refuses, so what an
         # adapter says it targets has to name the text layers for a load on the whole wrapper.
