@@ -35,7 +35,6 @@ const MAC = [
   { n: 'Qwen3-30B-A3B', v: 9.1, s: '18.5 s' },
   { n: 'Qwen2.5-72B', v: 11.4, s: '41.0 s', hot: true },
 ];
-const VERSION = '1.0.1';
 
 // ── the two themes: light from the posted cards, dark from the site's night tokens ──
 const THEMES = {
@@ -82,9 +81,8 @@ ${body}
 }
 
 const L = 92, R = 1508;
-// the top row: the lockup left, "Poros 1.0.1" right
-const head = ({ T, line, lockup }) => `<g transform="translate(${L} 72) scale(0.19)">${lockup}</g>`
-  + line(R, 104, [['Poros ', { size: 40, fill: T.label }], [VERSION, { size: 40, fill: T.sig }]], 'end');
+// the top row: the lockup, and no version (a chart outlives a release)
+const head = ({ T, lockup }) => `<g transform="translate(${L} 72) scale(0.19)">${lockup}</g>`;
 const bar = (T, x0, x1, y, fill) => `<line x1="${x0 + 9}" y1="${y}" x2="${Math.max(x1 - 9, x0 + 9)}" y2="${y}" stroke="${fill}" stroke-width="18" stroke-linecap="round"/>`;
 
 // 1. Qwen2.5-72B on one RTX 4090: its 4-bit weights against the GPU memory Poros reserves
