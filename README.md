@@ -73,6 +73,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an RTX 4090: 9.1 GiB VRAM reserved, 4.6 s a step.
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
+- **Qwen4-35B-A3B** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
 
@@ -117,8 +118,7 @@ See [Training](https://github.com/Caistro-Labs/poros/blob/main/docs/training.md)
 ## Supported models and limits
 
 - **Dense:** Qwen2.5, Qwen3, Qwen3.5 / 3.6 / 3.8, Gemma 3, Gemma 4 (not E2B or E4B).
-- **MoE:** Qwen3 MoE, Qwen3.5 / 3.6 MoE, Gemma 4 MoE, OLMoE, Qwen2 MoE, DeepSeek-V2, Inkling 2 (validated on Linux with an NVIDIA GPU; on a Mac, checked at 128-token rows).
-- **Nightly (1.0.2):** Qwen4-35B-A3B, not yet in the PyPI release.
+- **MoE:** Qwen3 MoE, Qwen3.5 / 3.6 MoE, Gemma 4 MoE, OLMoE, Qwen2 MoE, DeepSeek-V2, Inkling 2, Qwen4 MoE (validated on Linux with an NVIDIA GPU; on a Mac, checked at 128-token rows).
 
 Any model of a listed architecture trains at any size; `poros check <model>` reads its `config.json` before you download. See [Architectures](https://github.com/Caistro-Labs/poros/blob/main/docs/architectures.md) and [Models](https://github.com/Caistro-Labs/poros/blob/main/docs/models.md).
 
