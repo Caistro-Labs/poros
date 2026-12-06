@@ -128,12 +128,14 @@ def _environment_checks(quietly: bool = False) -> tuple[list[tuple[str, str, str
         cuda_available = bool(cards) and not old
         if cuda_available:
             checks.append(("CUDA", cuda_ver, "ok"))
-            for i, (name, vram_gb) in enumerate(cards):
-                checks.append((
-                    f"  GPU {i}",
-                    f"{name} ({vram_gb:.1f} GiB)",
-                    "ok",
-                ))
+            from poros.core.card import bf16_reason, capability_of_name
+
+            whys = [bf16_reason(cap) if (cap := capability_of_name(name)) else None
+                    for name, _ in cards]  # a T4 lists, and trains nothing
+            bad = "warn" if None in whys else "error"  # beside a card that trains: a warning
+            for i, ((name, vram_gb), why) in enumerate(zip(cards, whys)):
+                said = f"{name} ({vram_gb:.1f} GiB)" + (f": {why}" if why else "")
+                checks.append((f"  GPU {i}", said, bad if why else "ok"))
         else:
             checks.append(("CUDA", old or "not available", "error" if old else "warn"))
 

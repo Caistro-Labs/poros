@@ -46,7 +46,8 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - Piped `poros recipes` prints one line per recipe with its id.
 - The settings screen displays the warmup steps a run will actually use (e.g. `4 (of 100)`).
 - T4 and other pre-Ampere GPUs are refused immediately with the fix (an L4 or A100 runtime on Colab,
-  or an Ampere or newer GPU), removing "start anyway".
+  or an Ampere or newer GPU), removing "start anyway"; `poros machine` names such a card as the
+  reason it is not ready.
 - Qwen4 copy and errors: docs clarify that the FP8 checkpoint is validated and the BF16 checkpoint
   is planned with the same shapes; plain `poros arch` description; merged-export errors match other
   Poros error wording.

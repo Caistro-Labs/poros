@@ -312,3 +312,19 @@ def test_a_driver_older_than_torchs_cuda_is_said_not_no_gpu(two_cards, monkeypat
 
     driver.version = 12040  # a CUDA 12.4 driver runs every 12.x build of torch
     assert old_driver("2.14.1+cu126", "12.6") is None
+
+
+def test_machine_marks_a_card_without_bf16_as_the_reason(monkeypatch):
+    """A T4 lists in `poros machine` and trains nothing: its row is the error, so the verdict is
+    not ready, never "Ready to train" on a card every run refuses."""
+    monkeypatch.setattr("importlib.metadata.version", lambda dist: "1")
+    monkeypatch.setattr(cli_commands_check, "_torch_facts",
+                        lambda quietly: ("2.14.1+cu130", "13.0", [("Tesla T4", 14.7)], 2))
+    rows = {r[0].strip(): r[1:] for r in cli_commands_check._environment_checks(quietly=True)[0]}
+    said, status = rows["GPU 0"]
+    assert status == "error" and said.startswith("Tesla T4 (14.7 GiB): sm_75")
+    two = [("NVIDIA GeForce RTX 4090", 23.5), ("Tesla T4", 14.7)]  # beside one that trains
+    monkeypatch.setattr(cli_commands_check, "_torch_facts",
+                        lambda quietly: ("2.14.1+cu130", "13.0", two, 2))
+    rows = {r[0].strip(): r[1:] for r in cli_commands_check._environment_checks(quietly=True)[0]}
+    assert rows["GPU 0"][1] == "ok" and rows["GPU 1"][1] == "warn"

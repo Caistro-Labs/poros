@@ -174,7 +174,7 @@ def test_train_refuses_its_own_fields_as_settings(home, capsys):
     code, obj = say(
         ["train", "Qwen2.5-7B-Instruct", "--data", "synthetic", "max_steps=5"], home, capsys
     )
-    assert obj["error"]["code"] == "E_USAGE" and "--steps N" in obj["error"]["message"]
+    assert obj["error"]["code"] == "E_USAGE" and "use --steps 5" in obj["error"]["message"]
     code, obj = say(
         [
             "train",

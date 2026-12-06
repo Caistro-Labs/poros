@@ -474,6 +474,11 @@ def export(
                     revision=cfg.model_revision,
                     expert_codec=cfg.moe_expert_format,  # the run's record, never the environment
                 )
+                kept = adapter_dir / "tokenizer.json"  # a base fetched without one: the run's
+                if kept.exists() and not (out_path / kept.name).exists():
+                    import shutil
+
+                    shutil.copyfile(kept, out_path / kept.name)
                 act.done([])
         except Exception as exc:
             _friendly_error(exc)

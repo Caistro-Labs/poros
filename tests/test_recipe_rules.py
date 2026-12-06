@@ -404,4 +404,4 @@ def test_plain_recipes_is_one_line_a_recipe_with_its_id(home, monkeypatch):
     assert len(rows) == len(out.setups) == len(sheets.recipes_listing(Context()).items)
     assert len(text) < len(rows) + 8 and "certified on this machine" not in "\n".join(text)
     first = next(s for s in out.setups if s.key == "first-run")  # the whole model id, uncut
-    assert any(first.model in t and "needs" in t for t in rows)
+    assert any(first.model in t and "takes" in t for t in rows)
