@@ -152,6 +152,7 @@ jobs:
     # CUDA cases.
     name: canary
     if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true # a warning about the next upstream release: never a red candidate
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 75 # the whole of tests/, then tests/moe again
     steps:
