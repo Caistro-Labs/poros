@@ -34,8 +34,12 @@ def pytest_configure(config):
     The help reads as a pipe gets it, wherever pytest runs: typer forces a terminal, and so
     colour, whenever GITHUB_ACTIONS, FORCE_COLOR or PY_COLORS is set (typer.rich_utils,
     FORCE_TERMINAL, read once at import), and GitHub's runners set GITHUB_ACTIONS. Dropped here,
-    before any test imports typer, for this process and every subprocess."""
-    for variable in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
+    before any test imports typer, for this process and every subprocess.
+
+    And OMARCHY_PATH, so that on an Omarchy machine the CLI keeps its own colors and no run a
+    test ends sends a desktop notification (poros.omarchy)."""
+    for variable in ("GITHUB_ACTIONS", "FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE",
+                     "OMARCHY_PATH"):
         os.environ.pop(variable, None)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     if "POROS_HOME" not in os.environ:

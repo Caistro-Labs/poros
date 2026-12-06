@@ -272,3 +272,43 @@ def test_machine_on_one_pool_of_memory_answers_beside_an_nvidia_smi(two_cards, m
     assert code == (EXIT_CODES["E_MACHINE_NOT_READY"] if out["verdict"] == "not ready" else 0)
     assert out["gpu"]["name"] == one.name and out["now"] is None
     assert out["verdict"] == "ready" or out["reason"], out  # a verdict short of ready says why
+
+
+@needs_ml
+def test_a_driver_older_than_torchs_cuda_is_said_not_no_gpu(two_cards, monkeypatch):
+    """PyPI's torch is CUDA 13's, and on driver 570 (CUDA 12.8) it sees no GPU: `poros machine`
+    is not ready and says why and the fix, and train refuses with the same words, not "No GPU"."""
+    import importlib.machinery
+    import runpy
+
+    from poros.preflight import command
+
+    driver = types.SimpleNamespace(version=12080)
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: types.SimpleNamespace(
+        cuDriverGetVersion=lambda out: setattr(out._obj, "value", driver.version) or 0))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(runpy, "run_path",
+                        lambda p: {"__version__": "2.14.1+cu130", "cuda": "13.0"})
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+    monkeypatch.setattr("importlib.metadata.version", lambda dist: "1")
+    _order(monkeypatch, ["GPU-aaaa"])
+    rows = {r[0].strip(): r[1:] for r in cli_commands_check._environment_checks(quietly=True)[0]}
+    said, status = rows["CUDA"]
+    assert status == "error" and "GPU 0" not in rows
+    assert said.startswith("NVIDIA driver supports CUDA 12.8, but torch 2.14.1+cu130 needs "
+                           "CUDA 13.0")
+    assert "580" in said and "torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126" \
+        in said
+    torch = types.ModuleType("torch")
+    torch.__spec__ = importlib.machinery.ModuleSpec("torch", None)
+    torch.__version__, torch.version = "2.14.1+cu130", types.SimpleNamespace(cuda="13.0")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    refused = command.device_refusal()
+    assert (refused.title, refused.reason) == ("Driver too old", said)
+    driver.version = 13000  # driver 580: no GPU is for another reason
+    assert command.device_refusal() is command.NO_CUDA
+    from poros.core.card import old_driver
+
+    driver.version = 12040  # a CUDA 12.4 driver runs every 12.x build of torch
+    assert old_driver("2.14.1+cu126", "12.6") is None

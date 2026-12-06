@@ -21,6 +21,8 @@ from poros.core.errors import EXIT_CODES
 from poros.core.refusal import Refusal
 from tests.conftest import checkout_env, machine_exit_here, needs_ml
 
+REFERENCE = (Path(agents.__file__).parents[2] / "agent_docs" / "reference.md").read_text()
+
 
 def _poros(*args, env=None, cwd=None):
     return subprocess.run(
@@ -117,7 +119,7 @@ def test_alone_it_prints_the_guide_and_help_is_a_document(home):
     pages = _poros("agents", "--help").stdout
     assert "checkpoint download" in pages and "--format [table|json]" in pages
     train = _poros("agents", "train", "-h").stdout
-    assert "poros agents train <MODEL> --data <DATA> [--wait]" in train
+    assert "poros agents train <MODEL> --data <DATA> [--wait|--check]" in train
     assert "poros train" not in train
     assert "poros agents arch [try] <MODEL>" in _poros("agents", "arch", "some-model",
                                                        "--help").stdout
@@ -874,7 +876,7 @@ def test_a_checkpoint_list_and_info_take_a_runs_forms_and_delete_the_whole_id(ho
         assert miss["code"] == "E_NOT_FOUND"
     assert _agent("checkpoint", "list", "--run-id", "nope", code=2)["error"]["hint"] == (
         "poros agents run list")
-    assert "alone takes only the whole run id" in _poros("agents").stdout
+    assert "alone takes only the whole run id" in REFERENCE
 
 
 def test_two_runs_a_prefix_could_mean_are_a_miss_that_names_them(home):
@@ -982,7 +984,7 @@ def test_the_card_and_loss_smooth_say_where_the_line_ends_and_the_frame_like_for
     # 120 steps, 12 a tenth: steps 1 to 12 fall from 3.0 by a tenth, the last 12 alternate
     assert "   train loss 2.4500 to 0.6000" in live.frame
     assert "   means of its first and last tenth: 12 steps each" in live.frame
-    assert "where the curve's line" in _poros("agents").stdout
+    assert "where the curve's line" in REFERENCE
 
 
 def test_train_help_is_true_and_holds_nothing_that_means_nothing_here(home):
@@ -1173,7 +1175,8 @@ def test_a_run_sets_cublas_itself_by_default():
 
 
 def test_the_guide_points_at_nothing_a_person_who_installed_cannot_find(home):
-    guide = _poros("agents").stdout
+    assert "docs/" not in _poros("agents").stdout
+    guide = REFERENCE
     assert "docs/" not in guide and "poros agents schema <name>" in guide
     assert "`bench`" not in guide
     assert "poros agents eval <id>" in guide

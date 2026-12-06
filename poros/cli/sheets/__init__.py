@@ -243,6 +243,17 @@ def _now(name: str, f, a, values: Dict[str, Value]) -> str:
     return "" if v is None else str(v)
 
 
+def _warmup_said(warmup: str, a) -> str:
+    """warmup_steps as a run of the card takes it: the schedule ramps over at most about a tenth
+    of the run (``PorosConfig.warmup_for``), so 100 on a 44-step run says "4 (of 100)"."""
+    from poros.core.config import PorosConfig
+
+    if a is None or not a.steps or not warmup.isdigit():
+        return _said(warmup)
+    used = PorosConfig.model_construct(warmup_steps=int(warmup)).warmup_for(a.steps)
+    return warmup if used == int(warmup) else f"{used} (of {warmup})"
+
+
 def _said(value: str) -> str:
     """A value as the list reads it: an unset field is "auto", not a blank."""
     return {"": "auto", "true": "yes", "false": "no"}.get(value, value)
@@ -275,6 +286,8 @@ def _more_options(values: Dict[str, Value], a=None, ctx=None) -> Callable[[], Li
             if n == OFFLOAD and now == "" and a is not None and a.plan is not None and (
                     a.plan.path and OFFLOAD not in a.config):
                 said = _offload_said(a.plan)  # where a run of the card keeps its tables
+            if n == "warmup_steps":
+                said = _warmup_said(now, a)
             out.append(Option(f"{n}=", st.label, st.about, sets=now,
                               group="advanced" if off else st.group,
                               now=said, words=f"{n} {st.words}"))
@@ -314,6 +327,8 @@ def _setting_rows(values: Dict[str, Value], a=None, ctx=None) -> List[Field]:
             said, why, options = _path_row(a, ctx, now)
             if v in (None, ""):
                 shown, source = said, why or source
+        if name == "warmup_steps":
+            shown = _warmup_said(str(v or now), a)
         if (name == OFFLOAD and v in (None, "") and ctx is not None and not ctx.unified
                 and a is not None and a.plan is not None and a.plan.path is not None):
             shown, source = _offload_said(a.plan), a.plan.offload_reason or source

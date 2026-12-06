@@ -198,6 +198,24 @@ def test_live_without_a_tty_prints_plain_lines_and_heartbeats():
     assert "surface" not in out  # the live region is never drawn without a tty
 
 
+def test_without_a_tty_a_long_wait_still_says_it_is_going(monkeypatch):
+    """A pipe or a notebook: a download, a load or a long step, with no update between, still
+    gets a line every heartbeat_s (the Activity's own line, the step line), never escape codes."""
+    import time
+
+    from poros.cli.ui import train_view
+    from poros.cli.ui.live import Live
+
+    buf = io.StringIO()
+    beat = Live(lambda t, w: [], stream=buf, heartbeat=lambda t: "step 3/9", heartbeat_s=0.5)
+    monkeypatch.setattr(train_view, "Live", lambda fn, **kw: Live(fn, **kw, heartbeat_s=0.5))
+    act = train_view.Activity("Loading Qwen3-0.6B", stream=buf)
+    with act, beat:
+        time.sleep(1.6)  # no update at all: the beats alone
+    out = buf.getvalue()
+    assert "step 3/9" in out and "Loading Qwen3-0.6B" in out and "\x1b[" not in out
+
+
 def test_live_clip_keeps_rows_from_wrapping():
     from poros.cli.ui.live import clip
 

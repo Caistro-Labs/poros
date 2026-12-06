@@ -1,0 +1,7 @@
+{
+  "name": "caistro",
+  "owner": {"name": "Caistro Labs"},
+  "plugins": [
+    {"name": "poros", "source": "./", "description": "Fine-tune, evaluate and export LLMs on your own GPU or Mac with Poros"}
+  ]
+}

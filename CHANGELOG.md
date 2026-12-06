@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-08
+
+Poros 1.0.3 shrinks the agent guide, connects exports to serving tools and `poros chat`, polishes
+CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop integration.
+
+### Added
+- `poros agents train --check`: returns fit verdict, download size, and start questions without
+  starting a run (`poros.train_check.v1`).
+- `poros agents skill install`: writes `SKILL.md` to `~/.claude/skills/poros` and
+  `~/.agents/skills/poros` (read by Claude Code, Codex, Cursor, Gemini CLI, and others); the repo
+  also ships the skill for the Claude Code plugin marketplace and `npx skills add`.
+- `poros chat <run>` and `poros agents chat` (`poros.chat.v1`): talk to a trained run, with
+  `--prompt` for one answer and `--compare` to show the base model's answer beside it.
+- Serving commands printed after every export: vLLM (adding `--max-lora-rank` when rank exceeds 16)
+  and GGUF conversion for Ollama and `llama.cpp`, plus the "Serve it" guide (`poros docs serve`).
+- Periodic progress lines every 30 s during downloads, model loads, and long steps in piped and
+  notebook output.
+- Two Colab notebooks: Qwen4-35B-A3B on an L4 and Inkling 2 Mini on an A100.
+- Omarchy (3 and 4) integration: `poros omarchy install` writes a launcher entry and bar widget
+  (Omarchy 4) or prints the Waybar module (Omarchy 3); the bar shows the live run's step, loss, and
+  time left; desktop notifications fire when a run ends; the CLI uses the current Omarchy theme's
+  colors. Inert elsewhere. Added "Poros on Omarchy" docs.
+
+### Changed
+- Trimmed the `poros agents` guide from 22 KB to 3.4 KB and moved the full reference to
+  `poros agents docs reference`. Measured on 12 headless Claude Sonnet agent tasks: 32,842 input
+  tokens per task vs 96,548 on 1.0.2 (-66%), 4.3 turns vs 7.3, 12/12 passed, 0 failed `poros` calls.
+- Compact agent JSON output: `recipes` drops from 34 KB to 4.7 KB, `recipes show <id>` drops from
+  36 KB to 2.3 KB (returning that recipe alone), floats are rounded, `loss_history` is dropped,
+  `poros.job.v1` adds a `run` field (keeping `job_id`), and `data` reports issue counts by kind in
+  place of each issue's `why`. An agent that read `loss_history` or `issues[].why` from 1.0.2 output
+  needs updating.
+- When a run may not fit, confirmation offers a shorter `--seq-len` that fits before `--force`.
+- Setting aliases (`lr=`, `--lr`, `beta=`, and similar) return the corrected command.
+- Download confirmation displays free disk space next to download size.
+- Omitting a model offers five instruct models, starting with the smallest starter model.
+- Unsupported model families (Llama, Mistral, Phi) are named in plain words alongside the families
+  Poros trains.
+- Piped `poros recipes` prints one line per recipe with its id.
+- The settings screen displays the warmup steps a run will actually use (e.g. `4 (of 100)`).
+- T4 and other pre-Ampere GPUs are refused immediately with the fix (an L4 or A100 runtime on Colab,
+  or an Ampere or newer GPU), removing "start anyway".
+- Qwen4 copy and errors: docs clarify that the FP8 checkpoint is validated and the BF16 checkpoint
+  is planned with the same shapes; plain `poros arch` description; merged-export errors match other
+  Poros error wording.
+- Shipping and CI: pushes run in about 16-18 min (down from 42-53 min) while the full matrix runs
+  once per release candidate; `build.sh` finds Python 3.11+ and the agent holding the release key
+  (including Secretive), keeping the signed tag and approval step unchanged; public export reports
+  all gate failures in one pass and checks free disk space upfront.
+
+### Fixed
+- Merged exports keep the base model's `tokenizer_config.json`, fixing `transformers` 4.x loading
+  and `llama.cpp`'s GGUF converter (which failed with
+  `AttributeError: 'list' object has no attribute 'keys'`). Checked on an RTX 4090: merged export to
+  `llama.cpp` GGUF (`q8_0`) to Ollama produced the trained answers.
+- NVIDIA drivers too old for torch's CUDA build (PyPI torch uses CUDA 13, requiring driver 580 or
+  newer) are now reported with the cause and fix in `poros machine` and before training instead of
+  "No GPU".
+
 ## [1.0.2] - 2026-12-04
 
 Poros 1.0.2 adds Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B-FP8` and `Qwen/Qwen4-35B-A3B`) on Linux NVIDIA

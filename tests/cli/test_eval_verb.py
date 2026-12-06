@@ -325,3 +325,31 @@ def test_ends_are_the_last_end_token_of_each_answer():
     assert ends._ends_in([5, 1, 9, 6, 1, 1], [1, 1, 0, 1, 1, 0], 1) == [1, 4]
     assert ends._ends_in([5, 6, 1, 7], [1, 1, 1, 1], 1) == [2]  # one answer, then text
     assert ends._ends_in([5, 6, 7], [1, 1, 1], 1) == []  # cut before its end
+
+
+class Said(Toks):
+    def decode(self, ids, skip_special_tokens=True):
+        return " ".join(map(str, ids))
+
+
+def test_chat_answers_as_the_run_and_with_compare_as_its_base(ml, home, engine, capsys,
+                                                             monkeypatch):
+    """`poros chat`: each prompt read from stdin answered by the run, and with --compare by its
+    base first: the adapter switched off and back for every prompt, never left either way."""
+    import io
+
+    monkeypatch.setattr(evaluate_pass, "tokenizer", lambda cfg: Said())
+    r = _trained(ml, home, _chats(home / "chats.jsonl"), steps=40)
+
+    def chat(*argv, stdin=""):
+        monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+        code, out = _say(["chat", r.id, *argv], home, capsys)
+        assert code == 0, out
+        return [(t["prompt"], t["base"], t["answer"]) for t in out["turns"]]
+
+    both = chat("--compare", stdin="say 3\nsay 5\n\nsay 9\n")
+    assert [p for p, _, _ in both] == ["say 3", "say 5"]  # an empty line ends it
+    assert chat("--prompt", "say 5") == [("say 5", None, both[1][2])]
+    monkeypatch.setattr(evaluate_pass, "trained", lambda trainer, adapter: None)  # stays at zero
+    assert [b for _, b, _ in both] == [a for _, _, a in chat(stdin="say 3\nsay 5\n")]
+    assert all(b != a for _, b, a in both)

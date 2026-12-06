@@ -44,6 +44,7 @@ from poros.cli.views.run_screens import (
     recipes,
     run_page,
     runs,
+    serving,
     train_ready,
 )
 
@@ -123,18 +124,7 @@ def export_done(out_path: str, took: float, w: int, tokenizer: bool = True) -> L
         )
     ]
     out += c.rail_path("written", out_path, ww)
-    out.append(
-        c.rail(
-            S(
-                "loads in transformers, vLLM and TGI · "
-                "for GGUF run llama.cpp convert_hf_to_gguf.py",
-                "dm",
-            )
-        )
-    )
-    out.append([])
-    out += c.continue_with(f"vllm serve {out_path}", ww)
-    return out
+    return out + serving("merged", f"vllm serve {out_path}", out_path, ww)
 
 
 # --------------------------------------------------------------------------

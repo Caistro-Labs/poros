@@ -15,12 +15,12 @@ from poros.cli.ui import run_card as rc
 from poros.cli.ui.curve import Series
 from poros.cli.ui.screens import TrainState
 from poros.cli.ui.text import plain
+from poros.runs import ENDED
 
 MARK = "▛▜"
 SPARK = "▁▂▃▄▅▆▇█"
 CURVE_W = 40
 NAME_MAX = 24
-ENDED = {"succeeded": "trained", "cancelled": "stopped", "failed": "failed"}
 _BEFORE = {"failed": "failed before its first step", "cancelled": "stopped before its first step",
            "queued": "queued", "succeeded": "no step recorded"}
 

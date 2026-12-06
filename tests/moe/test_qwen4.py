@@ -214,12 +214,12 @@ def test_qwen4_export_refuses_what_would_harm_the_base_or_mix_models(tmp_path: P
     (Path(ckpt) / "tokenizer-compat").mkdir(exist_ok=True)  # a folder, as the release ships
     (Path(ckpt) / "tokenizer-compat" / "vocab.json").write_text("{}")
     before = (Path(ckpt) / "config.json").read_bytes()
-    with pytest.raises(ValueError, match="is the base checkpoint itself"):
+    with pytest.raises(ValueError, match="^Output folder .* is the base checkpoint\\."):
         q4_export.export_merged(str(ckpt), adapter, str(ckpt), **kw)
     assert (Path(ckpt) / "config.json").read_bytes() == before  # the base untouched
     short = dict(adapter)
     short.pop(sorted(short)[0])
-    with pytest.raises(ValueError, match="does not match"):
+    with pytest.raises(ValueError, match="^Adapter does not match"):
         q4_export.export_merged(str(ckpt), short, str(tmp_path / "out"), **kw)
     extra = {**adapter, "model.layers.0.self_attn.q_proj.lora_A": torch.zeros(1)}
     with pytest.raises(ValueError, match="does not match"):
@@ -313,3 +313,13 @@ def test_qwen4_bf16_export_leaves_the_draft_head_experts_alone(tmp_path: Path) -
     name = "mtp.layers.0.mlp.experts.gate_up_proj"
     with safe_open(str(out / where[name]), framework="pt") as f:
         assert torch.equal(f.get_tensor(name), mtp[name])
+
+
+def test_poros_arch_describes_qwen4_in_plain_words():
+    """`poros arch` on Qwen4: what trains and what is left behind, naming the checkpoint its
+    evidence ran (the FP8 one), with no internal jargon."""
+    from poros.core.arch_registry import architectures
+
+    for t in ("qwen4_moe", "qwen4_moe_text"):
+        notes = architectures()[t].notes
+        assert "Qwen4-35B-A3B-FP8 (whole)" in notes and "engram" not in notes and "QSA" not in notes

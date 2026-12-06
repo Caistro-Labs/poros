@@ -36,6 +36,8 @@ COMMANDS: dict[str, tuple[str, str, str]] = {
              "verbs"),
     "export": ("<run> [as merged|adapter]", "Turn a run into a model you can serve", "verbs"),
     "prove": ("[<model>|<receipt>]", "Train streamed and fully resident, and compare", "verbs"),
+    "chat": ("[<run>] [--compare] [--prompt TEXT]", "Talk to a run or compare with its base",
+             "verbs"),
     "docs": ("[<topic> [<words>]]", "the docs for people, from this install: no website", "verbs"),
     "init": ("[train.yaml] [-m MODEL]", "Write a ready-to-run starter config", "workflow"),
     "check": ("<model|dir|config.json>", "Is this architecture supported?", "inspect"),

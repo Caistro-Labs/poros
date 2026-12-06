@@ -35,6 +35,7 @@ from dataclasses import dataclass
 
 from poros.palette import (
     ACCENT,
+    THEME,
     console_color_system,
 )
 
@@ -381,9 +382,10 @@ def is_dark() -> bool:
     return detect_background() != "light"  # None (undetected) -> dark
 
 
-def palette() -> dict[str, int]:
-    """The active palette (dark or light) as ``{role: 256-index}``."""
-    return _DARK if is_dark() else _LIGHT
+def palette() -> dict[str, int | str]:
+    """The active palette (dark or light) as ``{role: 256-index}``; on Omarchy, the current
+    theme's colors as ``#rrggbb`` in their place."""
+    return {**(_DARK if is_dark() else _LIGHT), **THEME}
 
 
 def _no_color() -> bool:
@@ -401,8 +403,8 @@ def _no_color() -> bool:
 RESET = "\x1b[0m"
 
 
-def _rich(idx: int) -> str:
-    return f"color({idx})"
+def _rich(c: int | str) -> str:
+    return c if isinstance(c, str) else f"color({c})"
 
 
 def accent() -> str:

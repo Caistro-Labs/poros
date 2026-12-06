@@ -121,9 +121,12 @@ def _environment_checks(quietly: bool = False) -> tuple[list[tuple[str, str, str
     # --- CUDA ---
     cuda_available = False
     if facts:
+        from poros.core.card import old_driver
+
         _, cuda_ver, cards, threads_default = facts
-        cuda_available = bool(cards)
-        if cards:
+        old = old_driver(facts[0], cuda_ver)
+        cuda_available = bool(cards) and not old
+        if cuda_available:
             checks.append(("CUDA", cuda_ver, "ok"))
             for i, (name, vram_gb) in enumerate(cards):
                 checks.append((
@@ -132,7 +135,7 @@ def _environment_checks(quietly: bool = False) -> tuple[list[tuple[str, str, str
                     "ok",
                 ))
         else:
-            checks.append(("CUDA", "not available", "warn"))
+            checks.append(("CUDA", old or "not available", "error" if old else "warn"))
 
         from poros.core.env import cpu_threads
         from poros.core.errors import PorosConfigError
@@ -226,7 +229,7 @@ def check(
     """
     from poros.cli.context import Context
     from poros.cli.verbs.shared import one_model
-    from poros.core.arch_registry import arch_status, architectures, validated_arch_types
+    from poros.core.arch_registry import arch_status, architectures
     from poros.core.refusal import Refusal
 
     try:  # named as train and fit name a model: the catalog, a Hub id (owner/name), a folder
@@ -375,9 +378,10 @@ def check(
                              S(f"poros train {model} --unvalidated")))
         out(lines)
         raise typer.Exit(code=code)
-    valid = ", ".join(sorted(validated_arch_types() | validated_arch_types("moe")))
+    from poros.preflight.arch import FAMILIES_SAID
+
     lines += uc.error_event("Not supported", f"{model_type} is not in the registry", w)
-    lines.append(uc.rail(S("validated: ", "dm"), S(valid)))
+    lines.append(uc.rail(S(FAMILIES_SAID, "dm")))
     lines.append(uc.rail(S("a type this install knows trains for one run, with no parity "
                            "guarantee: ", "dm"), S(f"poros train {model} --unvalidated")))
     lines.append(uc.rail(S("how a family gets validated: ", "dm"), S("poros docs models")))

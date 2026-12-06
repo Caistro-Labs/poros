@@ -35,7 +35,7 @@ export with `--format adapter`.
 
 ## The base must be in bf16, fp16 or fp32
 
-A release already at 8 bits (FP8, I8, U8) is refused. Use a bf16 repository of the same model.
+In unvalidated families, 8-bit checkpoints (FP8, I8, U8) are refused; validated FP8 checkpoints such as Qwen/Qwen4-35B-A3B-FP8 are supported. Use a bf16 repository of the same model.
 
 ## NVIDIA cards older than Ampere
 

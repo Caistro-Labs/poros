@@ -9,10 +9,9 @@
   a pre-Turing card) is refused in seconds, never a "no kernel image" crash later; bf16 compute on
   a card without native bf16 (Volta sm_70, Turing sm_75 and older) is refused, as Poros supports
   bf16 cards only (Ampere sm_80 / 86, Ada sm_89, Hopper sm_90, Blackwell sm_100 / 103 / 120: NF4's
-  bitwise path computes in bf16), ``torch_dtype: float16`` named as an unsupported, non-bitwise
-  opt-in, not as the fix; the fused compute's Triton kernels on a card Triton does not compile for
-  (pre-Volta): the fused compute stays off, the reason recorded (``poros.core.fused.available``,
-  ``RunCompute.moe_request``).
+  bitwise path computes in bf16), with the cards that run it (``GPU_FIX``); the fused compute's
+  Triton kernels on a card Triton does not compile for (pre-Volta): the fused compute stays off,
+  the reason recorded (``poros.core.fused.available``, ``RunCompute.moe_request``).
 * **Shared memory** (``shared_memory_limit``): the per-block ceiling the fused kernels' launch
   configurations are checked against (``poros.core.fused.kernels``).
 * **Rank fit** (``FUSED_FIT``, ``fused_rank_reason``): the largest LoRA rank whose fused kernels
@@ -201,6 +200,12 @@ def refusal(cfg: Any, cap: Optional[Cap]) -> Optional[str]:
     return bf16_reason(cap)
 
 
+# What a card without bf16 (a T4, a V100, an RTX 20xx) is told to do instead
+GPU_FIX = ("Use a GPU with sm_80 or newer: Ampere (A100, A10, RTX 30xx), Ada (RTX 40xx, L4, L40), "
+           "Hopper (H100, H200), or Blackwell (B200, RTX 50xx). On Colab, choose an L4 or A100 "
+           "runtime (Runtime > Change runtime type).")
+
+
 def check(cfg: Any, device: Any = None) -> None:
     """Refuse, before the download, what this GPU cannot run as asked, with the exact remedy: a
     torch build without kernels for it (PorosTorchBuildError, E_STACK_UNSUPPORTED, exit 5), or
@@ -221,15 +226,10 @@ def check(cfg: Any, device: Any = None) -> None:
                          "check that torch.cuda.get_arch_list() includes it."))
     why = refusal(cfg, cap)
     if why is not None:
-        supported = ("Train on a supported GPU, sm_80 or newer: Ampere (A100, A10, RTX 30xx), "
-                     "Ada (RTX 40xx, L4, L40), Hopper (H100, H200) or Blackwell (B200, RTX 50xx).")
-        opt_in = (" Not a supported target, and not bitwise: torch_dtype: float16 runs the NF4 "
-                  "compute in fp16 on this card (fp16 can overflow; a run whose loss or gradient "
-                  "norm goes non-finite stops at that update).")
         raise PorosGpuUnsupportedError(
             f"Poros needs an NVIDIA GPU with bf16 (Ampere / RTX 30xx or newer); this card "
             f"({name}, {sm(cap)}) has none: {why}.",
-            remediation=supported + opt_in)
+            remediation=GPU_FIX)
 
 
 # -- rank fit -----------------------------------------------------------------------------------
@@ -523,6 +523,25 @@ def _cuda_capabilities() -> dict[str, tuple[int, int]]:
         return caps
     except Exception:  # no driver library, or one that does not have these calls
         return {}
+
+
+def old_driver(torch_version: str, torch_cuda: Optional[str]) -> Optional[str]:
+    """Why torch can use no GPU here although the driver has one: the driver runs an older CUDA
+    than this torch was built for (PyPI's torch is CUDA 13's, which needs driver 580). None when
+    that is not why, or the driver cannot say."""
+    try:
+        v = ctypes.c_int()
+        if ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(v)):
+            return None
+        need = tuple(map(int, str(torch_cuda).split(".")[:2]))  # None, "unknown": not this
+    except (OSError, AttributeError, ValueError):
+        return None
+    have = (v.value // 1000, v.value % 1000 // 10)
+    if v.value <= 0 or have[0] >= need[0]:  # a driver runs every minor version of its CUDA major
+        return None
+    return (f"NVIDIA driver supports CUDA {have[0]}.{have[1]}, but torch {torch_version} needs "
+            f"CUDA {torch_cuda}: update the driver (580 or newer for CUDA 13), or pip install "
+            f"torch=={torch_version.split('+')[0]} --index-url https://download.pytorch.org/whl/cu126")
 
 
 def _with_own_cache(gpu: PlanGpu, index: int = 0) -> PlanGpu:

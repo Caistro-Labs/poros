@@ -57,6 +57,8 @@ COMMANDS: tuple[Command, ...] = (
             about="What a file trains; convert it, or write a clean copy."),
     Command("eval", verb=V + "evaluate", typer=True, agent=True, section="verbs", help_rank=7,
             shell=True, about="Score a run beside the model it started from."),
+    Command("chat", verb=V + "chat", typer=True, agent=True,
+            about="Talk to a run or compare with its base."),
     Command("docs", verb=V + "docs", typer=True, agent=True,
             about="The docs, offline, from this install."),
     # the config-file forms and the advanced tools (Typer's)
@@ -68,6 +70,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("bench", typer=True, typer_first=True, section="advanced", shell=True),
     Command("jobs", typer=True, typer_first=True, section="advanced"),
     Command("agents", typer=True, typer_first=True),
+    Command("omarchy", typer=True, typer_first=True),  # hidden: the bar widget and launcher
     Command("help", typer_first=True),  # `poros help [verb]`: --help, said as a word
 )
 

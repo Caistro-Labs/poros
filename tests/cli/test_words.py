@@ -66,6 +66,35 @@ def test_a_model_is_named_exactly():
     assert "Qwen" in r.value.context[0]
 
 
+def test_no_model_named_offers_five_instruct_models_the_starter_first():
+    """`poros train --data chats.jsonl`: what chats train, the README's own model first and
+    recommended, five of them, never a base model ahead of an instruct one."""
+    from poros.cli.context import Context
+    from poros.cli.verbs import shared
+
+    ask = shared.pick_model_question(Context(fixed_cached=frozenset(), fixed_gpu=None))
+    picks = [model_words.by_id(c.value) for c in ask.choices]
+    assert picks[0].id == shared.START_WITH and "recommended" in ask.choices[0].note
+    assert len(picks) == 5 and {e.variant for e in picks} == {"instruct"}
+    assert "poros models" in ask.prompt
+
+
+def test_an_unsupported_family_is_said_by_name_never_by_model_type():
+    """Llama, Mistral, Phi: refused in words a person knows, with what Poros does train; never
+    the registry's model_type list (inkling2_loop_text, qwen3_5_moe_text, ...)."""
+    from poros.cli.context import Context
+    from poros.cli.verbs import shared
+    from poros.preflight.arch import FAMILIES_SAID
+    from poros.preflight.command import arch_refusal
+
+    with pytest.raises(Refusal) as r:
+        shared.resolve_model(["llama-3.2-1b"], Context(fixed_cached=frozenset()), verb="train")
+    assert r.value.context[0] == FAMILIES_SAID
+    said = arch_refusal("mistralai/Mistral-7B-v0.3", "mistral", "error").context
+    assert FAMILIES_SAID in said and not any("_text" in line for line in said)
+    assert "Llama, Mistral and Phi are not supported yet" in FAMILIES_SAID
+
+
 def test_cache_only_ranks():
     m = model_words.resolve(["qwen", "7b"], cached=["Qwen/Qwen2.5-7B-Instruct"])
     assert [e.id for e in m.entries] == ["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-7B"]

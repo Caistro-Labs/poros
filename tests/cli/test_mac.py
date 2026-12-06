@@ -180,7 +180,10 @@ def test_a_question_on_a_mac_is_only_among_what_it_trains(ctx, capsys):
     assert [c["value"] for c in q["choices"]] == ["Qwen/Qwen2.5-32B", "Qwen/Qwen2.5-32B-Instruct",
                                                   "Qwen/Qwen3-32B"]
     code, obj = as_json(["train"], ctx, capsys)
-    assert len(obj["questions"][0]["choices"]) == 25
+    from poros.cli.verbs.mac import trainable
+
+    picks = {c["value"] for c in obj["questions"][0]["choices"]}  # five, each one this Mac trains
+    assert len(picks) == 5 and picks <= {e.id for e in trainable(ctx)}
 
 
 def test_planning_for_a_card_from_a_mac_stays_cuda(tmp_path):
@@ -833,7 +836,7 @@ def test_arch_try_on_a_macs_train_carries_its_data_as_the_gate_fills_it(
     code, obj = as_json(["arch", "try", SMOL], ctx, capsys)
     assert obj["next"] == [f"poros agents train {SMOL} --data <file>"]
     assert gate.problem_with(Bag(a=Bag(model=SMOL), finished=None), obj["next"][0], None) == ""
-    guide = " ".join(docs._files()[docs.GUIDE].split())
+    guide = " ".join(docs._files()[docs.REFERENCE].split())
     assert "ready to run but for a fill-in: `<file>` is your data file" in guide
 
 

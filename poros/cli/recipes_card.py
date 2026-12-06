@@ -154,17 +154,39 @@ def _certified_facts(r, ctx: Context) -> List[str]:
     out = [f"certified by {certified.CERTIFIER} on {' and '.join(certified.cards(r.key))}"]
     hit = certified_here(r, ctx)
     if hit is not None and hit[1] == "certified":
-        out.append("certified on this machine")
+        out.append("this machine matches")
     elif hit is not None:  # another machine, or another Mac class: where, and no more
         out.append(f"certified on the {hit[0].machine.gpu}; not run on this machine")
     return out
+
+
+def _here(ctx: Context) -> tuple:
+    """(the recipes this machine lists, in the list's order; the files refused; the sync's
+    record): yours, this project's, the shared ones, then Poros's."""
+    from poros.cli.verbs import mac
+    from poros.recipes import hub, presets
+
+    kept, refused = presets.local(ctx.cwd)
+    shared_, said = hub.cached()
+    return [r for r in kept + shared_ + presets.BUILT_IN if mac.trains_here(r, ctx)], refused, said
+
+
+def plain_rows(ctx: Context) -> List[Line]:
+    """`poros recipes` without a terminal: a line a recipe, its id first (what `recipes show`
+    takes), then its whole model id, what its certified run used here, and the data it needs."""
+    from poros.recipes import presets
+
+    recipes = _here(ctx)[0]
+    kw, mw = (max((len(x) for x in xs), default=0) + 2
+              for xs in ([r.key for r in recipes], [r.model for r in recipes]))
+    return [[(r.key.ljust(kw), "tx"), (r.model.ljust(mw), "dm"), *_fit(r, ctx)[0],
+             (f"  takes {presets.DATA[r.data]}", "dm")] for r in recipes]
 
 
 def listing(ctx: Context) -> sh.Listing:
     from poros.cli.sheets.fit import _gpu_name
     from poros.cli.sheets.listings import _cell
     from poros.cli.ui import logos
-    from poros.cli.verbs import mac
     from poros.cli.verbs.data import shape_of
     from poros.cli.verbs.train_data import local_files
     from poros.cli.words.models import by_id
@@ -172,9 +194,7 @@ def listing(ctx: Context) -> sh.Listing:
 
     image = logos.images()
     files = [(f, shape_of(ctx.cwd / f)) for f in local_files(ctx.cwd)[:20]]
-    kept, refused = presets.local(ctx.cwd)
-    shared_, said = hub.cached()
-    recipes = [r for r in kept + shared_ + presets.BUILT_IN if mac.trains_here(r, ctx)]
+    recipes, refused, said = _here(ctx)
     items, start, generic = [], None, False
     for n, r in enumerate(recipes):
         mine = next((f for f, shape in files if r.takes(shape)), None)

@@ -173,5 +173,5 @@ poros/jobs/       background jobs (poros train --detach, poros jobs)
 poros/cli/        the CLI: verbs, the session and its screens, the JSON contract, agents
 poros/bench/      the benchmark harness and RunArtifact
 poros/report/     HTML and Markdown reports of benchmark artifacts
-poros/*.py        catalog, data, losses, ends, runs, stores, links, palette
+poros/*.py        catalog, data, losses, ends, runs, stores, links, palette, omarchy
 ```

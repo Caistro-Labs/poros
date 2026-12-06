@@ -50,7 +50,8 @@ def export_merged(
         src = Path(snapshot_download(model_name_or_path, revision=revision))
 
     if os.path.realpath(output_dir) == os.path.realpath(src):
-        raise ValueError(f"the output directory {output_dir} is the base checkpoint itself")
+        raise ValueError(f"Output folder {output_dir} is the base checkpoint. Choose "
+                         "another folder.")
     by_shard = _shard_map(str(src))
     layers = sorted({codec.parse_fp8_expert(n)[0] for ns in by_shard.values() for n in ns
                      if codec.parse_fp8_expert(n) is not None}
@@ -60,9 +61,9 @@ def export_merged(
                 for factors in _EXPERT_FACTORS.values() for factor in factors}
     if not expected <= adapter.keys() or adapter.keys() - expected:
         raise ValueError(
-            f"the adapter does not match {model_name_or_path}'s expert LoRA: missing "
+            f"Adapter does not match {model_name_or_path}'s expert LoRA: missing "
             f"{sorted(expected - adapter.keys())[:3]}, unexpected "
-            f"{sorted(adapter.keys() - expected)[:3]}")
+            f"{sorted(adapter.keys() - expected)[:3]}.")
     # an earlier export in the folder: its own shards (what its index lists), so none of them
     # outlives this one; a file the index does not name is the user's and stays
     old_index = Path(output_dir, "model.safetensors.index.json")
@@ -138,8 +139,8 @@ def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: to
     scales = {_scale_of(n, where) for n in fp8_names} - {None}
     unscaled = sorted(n for n in fp8_names if _scale_of(n, where) is None)
     if unscaled:
-        raise ValueError(f"FP8 tensors with no scale in the checkpoint, so no merge: "
-                         f"{unscaled[:3]}")
+        raise ValueError(f"Checkpoint has FP8 tensors with no scale and cannot be "
+                         f"merged: {unscaled[:3]}.")
 
     def _flush_3d(layer: int, tname: str, by_exp: Dict[int, torch.Tensor]) -> None:
         nonlocal out_shard_idx
@@ -233,8 +234,9 @@ def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: to
 
     if pending_fp8 or pending_3d:  # an expert or a layer the checkpoint did not hold whole
         raise ValueError(
-            f"the checkpoint holds an incomplete expert set: {len(pending_fp8)} experts missing "
-            f"parts, {len(pending_3d)} layers short of {num_experts} experts; nothing is written")
+            f"Checkpoint has an incomplete expert set: {len(pending_fp8)} experts missing "
+            f"parts, {len(pending_3d)} layers short of {num_experts} experts. Nothing was "
+            "written.")
 
     (out / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {}, "weight_map": new_wm}, indent=2),

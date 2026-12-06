@@ -165,7 +165,7 @@ _EVERY_VERB = ("--json", "--help", "-h", "--plain", "--no-anim", "--theme")
 # The flags `poros agents train` names: train's, less the one it adds itself, and with its own
 # (--allow-unvalidated stays: the not_in_catalog question offers it). Every train flag is read.
 _NOT_AN_AGENTS = ("--detach",)
-_AGENTS_TRAIN = ("--download", "--wait")
+_AGENTS_TRAIN = ("--download", "--wait", "--check")
 
 
 def _known_flags(verb: str, s) -> None:
@@ -180,9 +180,15 @@ def _known_flags(verb: str, s) -> None:
     known = set(shown) | set(_QUIET_FLAGS.get(verb, ())) | set(_EVERY_VERB)
     if verb == "train" and under_agent():  # the flags `poros agents train` takes, named and near
         shown = tuple(f for f in shown if f not in _NOT_AN_AGENTS) + _AGENTS_TRAIN
+        known |= set(_AGENTS_TRAIN)
     unknown = [f for f in s.flags if f not in known]
     if not unknown:
         return
+    if verb == "train":  # `--lr 1e-6`: the same run, in train's words
+        from poros.cli.verbs.train import renamed
+
+        if (said := renamed(s, unknown[0])) is not None:
+            raise said
     import difflib
 
     near = difflib.get_close_matches(unknown[0], shown, n=1)
@@ -258,6 +264,10 @@ def run_sentence(verb: str, s: Sentence, ctx: Context) -> int:
     action, s = resolved(s)
     if action is None:
         return _cancelled()
+    if s.flags.pop("--check", None):  # train --check: what starting it would ask; nothing starts
+        asks = [questions.commands_for(q, s) for q in mod.confirmations(action, ctx)]
+        return _shown(mod, mod.checked(action, questions.with_all(asks, s),
+                                       shlex.join(["poros", *s.canonical()])))
     shown = 0  # lines of the resolved-action screen on the terminal now
     while True:
         confirms = mod.confirmations(action, ctx)
@@ -277,14 +287,16 @@ def run_sentence(verb: str, s: Sentence, ctx: Context) -> int:
         action, s = resolved(s)
         if action is None:
             return _cancelled()
-    result = mod.run(action, ctx)
+    return _shown(mod, mod.run(action, ctx))
+
+
+def _shown(mod, result) -> int:
     if contract.json_mode():
         contract.emit(result)
     else:
         from poros.cli.ui import term
 
-        t = term.get()
-        t.show(lambda w: mod.view(result, w))
+        term.get().show(lambda w: mod.view(result, w))
     return getattr(result, "exit_code", 0) or 0
 
 

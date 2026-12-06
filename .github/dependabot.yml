@@ -13,7 +13,7 @@ updates:
       actions:
         patterns: ["*"]
 
-  # Security updates only. torch and transformers move by hand, after the compat
+  # Security updates only. torch and transformers move by hand, after the
   # canary shows a new release works.
   - package-ecosystem: pip
     directory: "/"

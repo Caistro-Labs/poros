@@ -396,7 +396,7 @@ def test_one_help_per_command_whatever_form_the_line_has(home):
 def test_the_top_level_help_lists_every_command(home):
     proc = _poros("--help", cwd=home, env={"COLUMNS": "100"})
     listed = set(re.findall(r"^│ ([a-z]+) ", proc.stdout, re.M))
-    assert listed == set(registry.names()) - {"help"}
+    assert listed == set(registry.names()) - {"help", "omarchy"}  # omarchy: Omarchy's alone
     assert "<bool>" not in proc.stdout
     init = _poros("init", "--help", cwd=home, env={"COLUMNS": "100"}).stdout
     assert "<bool>" not in init

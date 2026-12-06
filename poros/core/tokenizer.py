@@ -26,6 +26,7 @@ from poros.core.config import planted_base
 from poros.core.errors import PorosConfigError
 
 _PAPERS = ("tokenizer_config.json", "special_tokens_map.json")  # the library's arguments
+_AS_SHIPPED = "shipped_tokenizer_config.json"  # the model's own, kept in the stage for save()
 _TABLE = "tokenizer.json"  # the library's arguments as well: a class is handed its model's vocab
 _FILES = ("vocab.json", "vocab.txt", "merges.txt", "tokenizer.model", "spiece.model",
           "sentencepiece.bpe.model", "added_tokens.json", "chat_template.jinja",
@@ -140,6 +141,8 @@ def _stage(name: str, revision: Optional[str], local_only: bool = False,
         if (raw := fetched(paper, sub or "")) is not None:
             kept = {k: v for k, v in _paper(raw).items() if _kept(k, v)}
             (stage / paper).write_text(json.dumps(kept, ensure_ascii=False))
+            if paper == _PAPERS[0]:
+                (stage / _AS_SHIPPED).write_bytes(raw)
     if (raw := fetched("config.json")) is not None:  # which class a model_type forces
         kept = {k: v for k, v in _paper(raw).items() if k in ("model_type", "tokenizer_class")
                 and isinstance(v, str) and _A_NAME.fullmatch(v)}
@@ -171,7 +174,22 @@ def load_tokenizer(name: Any, revision: Optional[str] = None,
     tokenizer = AutoTokenizer.from_pretrained(str(stage))
     tokenizer.name_or_path = name
     tokenizer.init_kwargs["is_local"] = os.path.isdir(name)  # it saves this: no trace of the copy
+    tokenizer.poros_shipped = stage / _AS_SHIPPED
     return tokenizer
+
+
+def save(tokenizer: Any, folder: Any) -> None:
+    """``save_pretrained``, then the model's own tokenizer_config.json over the one transformers 5
+    writes (extra_special_tokens as a list, a 5-only class), which transformers 4 and llama.cpp's
+    GGUF converter cannot load. Poros never changes a tokenizer's config, only its pad token."""
+    tokenizer.save_pretrained(str(folder))
+    shipped = getattr(tokenizer, "poros_shipped", None)
+    if shipped is not None and shipped.is_file():
+        config = json.loads(shipped.read_text(encoding="utf-8"))
+        if tokenizer.pad_token is not None and not config.get("pad_token"):
+            config["pad_token"] = tokenizer.pad_token  # the one change Poros makes
+        (Path(folder) / _PAPERS[0]).write_text(json.dumps(config, indent=2, ensure_ascii=False),
+                                               encoding="utf-8")
 
 
 def local_tokenizer(name: Any, revision: Optional[str] = None) -> Optional[Any]:

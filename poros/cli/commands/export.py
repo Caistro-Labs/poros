@@ -524,15 +524,14 @@ def export(
 
         # Save the tokenizer alongside the weights so the directory is directly
         # loadable by transformers / vLLM / TGI without a separate fetch.
-        from poros.core.tokenizer import TokenizerRefused, load_tokenizer
+        from poros.core import tokenizer as tokenizers
 
         try:
-            tok = load_tokenizer(
+            tokenizers.save(tokenizers.load_tokenizer(
                 cfg.model_name_or_path, revision=cfg.model_revision,
                 trust_remote_code=cfg.trust_remote_code,
-            )
-            tok.save_pretrained(str(out_path))
-        except TokenizerRefused:
+            ), out_path)
+        except tokenizers.TokenizerRefused:
             raise
         except Exception as tok_exc:  # noqa: BLE001
             tok_ok = False

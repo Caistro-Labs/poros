@@ -25,8 +25,10 @@ RGB = Tuple[int, int, int]
 
 INK: RGB = (22, 22, 22)
 PAPER: RGB = (252, 252, 252)
-ACCENT: RGB = (255, 107, 53)
-ERROR: RGB = (229, 72, 77)
+BRAND: RGB = (255, 107, 53)
+# on Omarchy, the current theme's accent and red (poros.palette.THEME)
+ACCENT: RGB = theme._parse_rgb(theme.THEME.get("accent", "")) or BRAND
+ERROR: RGB = theme._parse_rgb(theme.THEME.get("error", "")) or (229, 72, 77)
 
 SPECTRUM_DARK: tuple[RGB, ...] = (
     (110, 111, 176),
@@ -87,7 +89,7 @@ _CUBE = (0, 95, 135, 175, 215, 255)
 
 
 def _nearest_256(c: RGB) -> int:
-    if c == ACCENT:
+    if c == BRAND:
         return 208
     r, g, b = c
     if max(c) - min(c) < 12:  # grey ramp 232..255 (8..238), plus 16 / 231

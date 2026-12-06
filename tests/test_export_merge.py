@@ -476,6 +476,37 @@ def test_poros_export_merges_a_dense_run_shard_by_shard(tmp_path, cpu_only):
     assert AutoModelForCausalLM.from_pretrained(out).dtype == BF16
 
 
+@pytest.mark.cuda_host(reason="as above: a Mac's merge checks the base's recorded revision")
+def test_a_merged_export_keeps_the_tokenizer_config_transformers_4_loads(tmp_path, cpu_only):
+    """transformers 5 saves extra_special_tokens as a list and a 5-only class; transformers 4,
+    which llama.cpp's GGUF converter pins, reads them as a dict and fails. The export carries the
+    base's own tokenizer_config.json, and the tokenizer still loads as it trained."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import AutoTokenizer
+    from typer.testing import CliRunner
+
+    from poros.cli.main import app
+
+    base = _base(tmp_path / "base")
+    words = ["<unk>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "hello", "world"]
+    table = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    table.pre_tokenizer = pre_tokenizers.Whitespace()
+    table.save(str(base / "tokenizer.json"))
+    shipped = json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+                          "additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    (base / "tokenizer_config.json").write_text(shipped)
+    run, out = tmp_path / "run", tmp_path / "merged"
+    _peft_run(base, run)
+    res = CliRunner().invoke(app, ["export", str(run), "-o", str(out)])
+    assert res.exit_code == 0, res.output
+    said = json.loads((out / "tokenizer_config.json").read_text())
+    assert said.pop("pad_token")  # the one change Poros makes, kept
+    assert said == json.loads(shipped)
+    list(said.get("extra_special_tokens", {}).keys())  # transformers 4's first read of it
+    text = "<|im_start|> hello world <|im_end|>"
+    assert AutoTokenizer.from_pretrained(out)(text) == AutoTokenizer.from_pretrained(base)(text)
+
+
 @pytest.mark.parametrize("given, cwd", [(".", "merged"), ("./", "merged"), ("merged", ".")])
 def test_an_output_named_by_a_relative_path_or_dot_gets_the_merge(tmp_path, monkeypatch, given,
                                                                    cwd):

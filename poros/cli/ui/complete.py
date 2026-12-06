@@ -591,6 +591,7 @@ VERB_FLAGS = {
     "machine": ("--json",),
     "data": ("--convert", "--fix", "--output", "--json"),
     "eval": ("--data", "--checkpoint", "--rows", "--show", "--json"),
+    "chat": ("--prompt", "--compare", "--json"),
 }
 # The words after a verb that are its own action: `runs stop`, `models get`.
 VERB_ACTIONS = {

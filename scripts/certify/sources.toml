@@ -58,6 +58,10 @@ path = "poros/agents.md"
 reason = "the agents guide (text read by coding agents); no run reads it"
 
 [[exempt]]
+path = "poros/agent_docs/reference.md"
+reason = "the agents guide in full (text read by coding agents); no run reads it"
+
+[[exempt]]
 path = "poros/cli/app.py"
 reason = "message and next-command text of poros agents and poros machine; no run executes it"
 

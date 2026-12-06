@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -317,7 +318,7 @@ def checkout(tmp_path):
     (tools / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
     (tools / "python").chmod(0o755)
     env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-           "PYTHONPATH": str(tools)}
+           "PYTHONPATH": str(tools), "PYTHON": str(tools / "python")}
     return work, env
 
 
@@ -366,22 +367,39 @@ def test_publish_refuses_the_placeholder_signing_key(checkout, tmp_path):
     assert out.returncode == 1 and "is still the placeholder" in out.stderr
 
 
-def _signed_publish(work: Path, env: dict, tmp_path: Path, listed: bool = True,
+@pytest.fixture
+def agent():
+    """An ssh agent of its own (a short socket path: a Unix socket's is at most 104 bytes)."""
+    if shutil.which("ssh-agent") is None or shutil.which("ssh-keygen") is None:
+        pytest.skip("needs ssh-agent and ssh-keygen")
+    sock = Path(tempfile.mkdtemp(prefix="pa", dir="/tmp")) / "s"
+    out = subprocess.run(["ssh-agent", "-s", "-a", str(sock)], capture_output=True, text=True,
+                         check=True).stdout
+    pid = int(out.split("SSH_AGENT_PID=")[1].split(";")[0])
+    yield str(sock)
+    os.kill(pid, 15)
+    shutil.rmtree(sock.parent, ignore_errors=True)
+
+
+def _signed_publish(work: Path, env: dict, tmp_path: Path, agent: str, listed: bool = True,
                     config: tuple = ()) -> tuple:
-    """build.sh publish with a fresh ssh key "mine" as the signing key; allowed_signers lists
-    it when ``listed``, else another key. ``config`` is set in the checkout's git config last."""
+    """build.sh publish with a fresh ssh key "mine" in the ssh agent, and no signing key in git's
+    config; allowed_signers lists it when ``listed``, else another key. ``config`` is set in the
+    checkout's git config last."""
     keys = tmp_path / "keys"
     keys.mkdir()
     for name in ("mine", "other"):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f",
                         str(keys / name)], check=True)
+    subprocess.run(["ssh-add", "-q", str(keys / "mine")], env={**env, "SSH_AUTH_SOCK": agent},
+                   check=True, capture_output=True)
+    env.update(SSH_AUTH_SOCK=agent, HOME=str(tmp_path))  # no Secretive under this home
     kind, key = (keys / ("mine.pub" if listed else "other.pub")).read_text().split()[:2]
     (work / ".github" / "allowed_signers").write_text(
         f'release@example.com namespaces="git" {kind} {key}\n')
     _git(work, "commit", "-q", "-am", "the release key")
     _git(work, "push", "-q", "origin", "main")
-    for name, value in (("gpg.format", "ssh"), ("user.signingkey", str(keys / "mine.pub")),
-                        ("user.name", "t"), ("user.email", "t@example.com"), *config):
+    for name, value in (("user.name", "t"), ("user.email", "t@example.com"), *config):
         _git(work, "config", name, value)
     # Stand-ins for what needs the network or a real wheel: the PyPI lookup and the wheel checks.
     tools = Path(env["PATH"].split(os.pathsep)[0])
@@ -395,41 +413,37 @@ def _signed_publish(work: Path, env: dict, tmp_path: Path, listed: bool = True,
 
 
 @pytest.mark.parametrize("listed", [True, False])
-def test_publish_pushes_only_a_tag_that_a_listed_key_signed(checkout, tmp_path, listed):
-    """build.sh runs CI's signature check before the push, so a tag signed by a key that
-    allowed_signers does not list is deleted here and never reaches the remote."""
-    if shutil.which("ssh-keygen") is None:
-        pytest.skip("needs ssh-keygen")
+def test_publish_pushes_only_a_tag_that_a_listed_key_signed(checkout, tmp_path, agent, listed):
+    """build.sh signs with the key allowed_signers lists, found in the ssh agent; with no listed
+    key in an agent it refuses before anything is signed, naming the agents it read."""
     work, env = checkout
-    out, pushed = _signed_publish(work, env, tmp_path, listed=listed)
+    out, pushed = _signed_publish(work, env, tmp_path, agent, listed=listed)
     if listed:
         assert out.returncode == 0, out.stderr
         assert "refs/tags/v1.0.0" in pushed
     else:
-        assert out.returncode == 1 and "nothing was pushed" in out.stderr
+        assert out.returncode == 1 and "is in your ssh agent" in out.stderr, out.stderr
+        assert agent in out.stderr and "Secretive" in out.stderr
         assert pushed == "" and _git(work, "tag", "--list") == ""
 
 
-def test_publish_signs_with_ssh_whatever_git_config_says(checkout, tmp_path):
-    """A checkout whose git config asks for OpenPGP still signs the tag with the listed ssh key,
-    and the tag is pushed: build.sh forces the ssh format."""
-    if shutil.which("ssh-keygen") is None:
-        pytest.skip("needs ssh-keygen")
+def test_publish_signs_with_ssh_whatever_git_config_says(checkout, tmp_path, agent):
+    """A checkout whose git config asks for OpenPGP and another key still signs the tag with the
+    listed ssh key, and the tag is pushed: build.sh forces the ssh format and the key."""
     work, env = checkout
-    out, pushed = _signed_publish(work, env, tmp_path, config=(("gpg.format", "openpgp"),))
+    out, pushed = _signed_publish(work, env, tmp_path, agent, config=(
+        ("gpg.format", "openpgp"), ("user.signingkey", "0123456789ABCDEF")))
     assert out.returncode == 0, out.stderr
     assert "refs/tags/v1.0.0" in pushed
     assert "-----BEGIN SSH SIGNATURE-----" in _git(work, "cat-file", "tag", "v1.0.0")
 
 
-def test_publish_refuses_a_tag_whose_signature_is_not_ssh(checkout, tmp_path):
+def test_publish_refuses_a_tag_whose_signature_is_not_ssh(checkout, tmp_path, agent):
     """verify-tag checks an OpenPGP signature against your own keyring, not allowed_signers, so
     a tag that carries one is deleted and never pushed, even when that keyring vouches for it.
     git's own settings make the tag: gpg.ssh.program is the signer git runs, here one that
     writes an OpenPGP block, and gpg.program is the checker verify-tag runs for that block,
     here one that reports a good signature as a keyring that trusts the key would."""
-    if shutil.which("ssh-keygen") is None:
-        pytest.skip("needs ssh-keygen")
     work, env = checkout
     fake = tmp_path / "fake"
     fake.mkdir()
@@ -444,7 +458,7 @@ def test_publish_refuses_a_tag_whose_signature_is_not_ssh(checkout, tmp_path):
                        'echo "[GNUPG:] TRUST_ULTIMATE"\nexit 0\n')
     for f in (signer, checker):
         f.chmod(0o755)
-    out, pushed = _signed_publish(work, env, tmp_path, config=(
+    out, pushed = _signed_publish(work, env, tmp_path, agent, config=(
         ("gpg.ssh.program", str(signer)), ("gpg.program", str(checker))))
     assert out.returncode == 1 and "does not carry an ssh signature" in out.stderr, out.stderr
     assert "nothing was pushed" in out.stderr

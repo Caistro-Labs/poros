@@ -158,8 +158,10 @@ def test_check_says_why_and_what_next_as_train_and_arch_do(tmp_path, config, say
     assert obj["next"] == ([f"poros arch try {tmp_path}"] if trains else []), obj
     shown = _poros("check", str(tmp_path)).stdout
     assert ("--unvalidated" in shown) is trains, shown
-    if trains:  # the validated list names every family that trains, MoE ones too
-        assert "qwen3_moe" in shown and "qwen2" in shown
+    if trains:  # what Poros trains, by name, MoE ones too, and never as model_type names
+        from poros.preflight.arch import FAMILIES_SAID
+
+        assert FAMILIES_SAID in shown and "qwen3_moe" not in shown
 
 
 def test_check_offers_a_dense_roadmap_target_the_any_model_ladder(tmp_path):

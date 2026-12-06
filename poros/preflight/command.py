@@ -76,7 +76,13 @@ def device_refusal() -> Optional[Refusal]:
         return no_cuda_before_torch()
     import torch
 
-    return None if torch.cuda.is_available() else NO_CUDA
+    from poros.core.card import old_driver
+
+    if torch.cuda.is_available():
+        return None
+    old = old_driver(torch.__version__, torch.version.cuda)
+    return Refusal("E_NO_CUDA", "Driver too old", old, fix="poros machine",
+                   note="checks this machine") if old else NO_CUDA
 
 
 def output_refusal(output_dir: str) -> Optional[Refusal]:
@@ -305,14 +311,14 @@ def model_refusal(model: str, revision: Optional[str] = None, *,
 
 def arch_refusal(model: str, model_type: Optional[str], arch_check: str) -> Optional[Refusal]:
     """The architecture gate (``poros.preflight.arch.arch_refusal``) in this command's words."""
+    from poros.preflight.arch import FAMILIES_SAID
     from poros.preflight.arch import arch_refusal as gate
-    from poros.preflight.arch import routable_arch_types
 
     if arch_check != "error" or model_type is None or gate(model_type) is None:
         return None
     return Refusal("E_ARCH_UNSUPPORTED", "Not supported",
                    f"architecture {model_type} is not in the validated set",
-                   context=[", ".join(sorted(routable_arch_types())), BEFORE_THE_LOAD,
+                   context=[FAMILIES_SAID, BEFORE_THE_LOAD,
                             "--unvalidated trains a family Poros has not validated, this run "
                             "only, with no parity guarantee"],
                    fix=f"poros arch try {model}", note="checks its math on a tiny copy")

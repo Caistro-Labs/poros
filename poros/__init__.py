@@ -12,7 +12,7 @@ ML symbols without torch raises a clear ``ImportError`` with install instruction
 # on the path it cleans.
 from poros import _path_rule  # noqa: F401
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 import os as _os
 import sys as _sys

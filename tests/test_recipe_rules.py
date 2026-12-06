@@ -387,3 +387,21 @@ def test_share_in_the_session_is_the_same_and_is_a_known_command(home, capsys, m
     assert sm.Session(animate=False).dispatch("/share") is True
     assert (home / "qwen2.5-7b-chats-256.toml").exists()
     assert "Shared as a file" in capsys.readouterr().out
+
+
+def test_plain_recipes_is_one_line_a_recipe_with_its_id(home, monkeypatch):
+    """Piped `poros recipes`: one line a recipe, its id first (what `recipes show` takes), and
+    none of the card's detail lines under it (140 lines on a 4090 before)."""
+    from poros.cli import views
+    from poros.cli.ui.style import resolve
+    from poros.cli.ui.text import render_line
+    from poros.cli.verbs import recipes as verb
+
+    monkeypatch.chdir(home)
+    out = verb.run(verb.RecipesAction(), _ctx(home))
+    text = [render_line(line, resolve(depth="plain")) for line in views.recipes(out, 160)]
+    rows = [t for t in text if any(t.lstrip("│ ").startswith(s.key + " ") for s in out.setups)]
+    assert len(rows) == len(out.setups) == len(sheets.recipes_listing(Context()).items)
+    assert len(text) < len(rows) + 8 and "certified on this machine" not in "\n".join(text)
+    first = next(s for s in out.setups if s.key == "first-run")  # the whole model id, uncut
+    assert any(first.model in t and "needs" in t for t in rows)

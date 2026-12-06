@@ -352,3 +352,14 @@ def test_the_shorter_length_offered_is_one_no_estimate_puts_past_the_card():
                   peak_vram_reserved=NS(value=gib + 0.5))
 
     assert shorter_that_fits(1024, 128, at)[0] == 128
+
+
+def test_the_warmup_reads_as_the_run_takes_it(receipts):
+    """A 44-step run ramps over 4 steps, not the 100 warmup_steps says: the card says 4."""
+    sheet = Sheet(sheets.train_form(parse(CARD_SAYS + " --steps 44"), _ctx(receipts)))
+    more = _row(sheet, "more").options()
+    assert next(o for o in more if o.value == "warmup_steps=").now == "4 (of 100)"
+    sheet._add("warmup_steps=", "")
+    assert _row(sheet, "warmup_steps=").shown == "4 (of 100)"
+    long = Sheet(sheets.train_form(parse(CARD_SAYS + " --steps 2000"), _ctx(receipts)))
+    assert next(o for o in _row(long, "more").options() if o.value == "warmup_steps=").now == "100"

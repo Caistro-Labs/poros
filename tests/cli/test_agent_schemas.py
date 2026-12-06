@@ -150,8 +150,12 @@ def _train(home):
             agent("train", "qwen2.5-0.5b-instruct", "--data", "nope.jsonl"),
             agent("train", "qwen2.5-0.5b-instruct", "--data", "odd.jsonl"),  # a row a run fails at
             agent("train", "gpt2", "--data", "d.jsonl"),
-            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--step", "3")]
-    assert _schemas(*outs) == {"poros.train.v1", "poros.needs_input.v1", "poros.error.v1"}
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--step", "3"),
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--check"),
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--seq-len", "32768",
+                  "--check")]
+    assert _schemas(*outs) == {"poros.train.v1", "poros.needs_input.v1", "poros.error.v1",
+                               "poros.train_check.v1"}
     return outs
 
 
@@ -285,12 +289,20 @@ def _eval(home):
     return outs
 
 
+def _chat(home):
+    done = agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--steps", "3")
+    outs = [agent("chat", done["run"], "--prompt", "hi"), agent("chat", "nope"),
+            agent("chat", done["run"], "--prompt", " ")]
+    assert _schemas(*outs) == {"poros.error.v1"}  # a preview trains no weights to talk to
+    return outs
+
+
 def _recipes(home):
     done = agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--steps", "3")
     listed = agent("recipes")
     saved = agent("recipes", "save", done["run"])
     return [listed, saved, agent("recipes"), agent("recipes", "show", "nope"),
-            agent("recipes", "show", agent("recipes")["setups"][0]["name"])]
+            agent("recipes", "show", agent("recipes")["setups"][0]["key"])]
 
 
 def _arch(home):
@@ -322,6 +334,12 @@ def _schema(home):
     return [agent("schema", "zzzz")]
 
 
+def _skill_install(home):
+    installed = agent("skill", "install")
+    (home / "me" / ".agents" / "skills" / "poros" / "SKILL.md").write_text("mine")
+    return [installed, agent("skill", "install"), agent("skill", "install", "--force")]
+
+
 SHAPES = {
     "version": _version, "machine": _machine, "model list": _model_list,
     "data": _data, "train": _train, "run list": _run_list, "run info": _run_info,
@@ -330,7 +348,7 @@ SHAPES = {
     "checkpoint info": _checkpoint_info, "checkpoint download": _checkpoint_download,
     "checkpoint delete": _checkpoint_delete, "checkpoint storage": _checkpoint_storage,
     "export": _export, "eval": _eval, "recipes": _recipes, "arch": _arch, "prove": _prove,
-    "docs": _docs, "schema": _schema,
+    "docs": _docs, "schema": _schema, "chat": _chat, "skill install": _skill_install,
 }
 
 

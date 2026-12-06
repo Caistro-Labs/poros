@@ -508,12 +508,14 @@ def resolve_model(words: list[str], ctx: "Context", *, verb: str):
         return word, word, None
     if model_words.is_model_dir(word):
         return os.path.abspath(word), word, None
+    from poros.preflight.arch import FAMILIES_SAID
+
     near = model_words.closest(word)
     raise Refusal(
         "E_NOT_FOUND",
         "No such model",
         f"nothing in the catalog is called {word}",
-        context=[*([f"closest: {', '.join(near)}"] if near else []),
+        context=[f"closest: {', '.join(near)}" if near else FAMILIES_SAID,
                  "a model is a catalog name, a Hub id (owner/name) or a folder"],
         fix="poros models",
         note="lists every model Poros names",
@@ -549,13 +551,14 @@ def _model_choice(entries: list, said: str, ctx: "Context") -> Question:
 
 
 def pick_model_question(ctx: "Context") -> Question:
-    """No model named at all: offer the validated catalog, smallest first."""
-    entries = sorted((e for e in trainable(ctx)
-                      if ctx.unified or e.evidence in ("validated", "measured")),
-                     key=size_of)
+    """No model named at all: five of the catalog's validated families, the one to start with
+    first, then instruct models (what chats train), smallest first; `poros models` lists the
+    rest."""
+    entries = sorted((e for e in trainable(ctx) if ctx.unified or e.evidence != "none"),
+                     key=lambda e: (e.id != START_WITH, e.variant != "instruct", size_of(e)))
     return Question(
         id="model",
-        prompt="Which model?",
+        prompt="Which model? See all with poros models.",
         default=None,
         choices=[
             Choice(
@@ -563,10 +566,11 @@ def pick_model_question(ctx: "Context") -> Question:
                 label=e.short,
                 note=" · ".join(
                     [e.size.upper(), *(() if ctx.unified else (e.entry,))]
+                    + (["recommended"] if e.id == START_WITH else [])
                     + (["downloaded"] if e.id in ctx.cached else [])
                 ),
             )
-            for e in entries
+            for e in entries[:5]
         ],
     )
 
@@ -649,18 +653,26 @@ def dataset_question(name: str) -> "Question":
 
 def download_question(model_id: str, what: str, flag: str, label: str,
                       disk: Optional[str] = None) -> "Question":
-    """The one way Poros asks before downloading: what, how big, where to."""
+    """The one way Poros asks before downloading: what, how big, where to, and the free disk
+    there, so the size is read against it before anyone says yes."""
+    import shutil
+    from pathlib import Path
+
     from poros.cli.questions import confirmation
+    from poros.metal.store import nearest_existing
 
     name = model_id.split("/")[-1]
-    where = hf_cache_shown()
+    hub = where = hf_cache_shown()
     if disk:
         from poros.metal.store import hub_of
         from poros.metal.table import pack_gb
 
-        where = f"{hub_of(disk)}, and {disk_text(pack_gb(model_id))} to prepare it in {disk}"
-    return confirmation("download", f"Download {name}? {what} from Hugging Face into {where}. "
-                        "Nothing downloads unless you say yes.", flag, label, what)
+        hub = hub_of(disk)
+        where = f"{hub}, and {disk_text(pack_gb(model_id))} to prepare it in {disk}"
+    free = shutil.disk_usage(nearest_existing(Path(hub).expanduser())).free / 1e9
+    return confirmation("download", f"Download {name}? {what} from Hugging Face into {where}"
+                        f" ({disk_text(free)} free). Nothing downloads unless you say yes.",
+                        flag, label, what)
 
 
 def refuse_without_a_device(ctx: "Context", *, cuda: bool = True) -> None:
