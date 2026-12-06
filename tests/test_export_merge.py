@@ -293,6 +293,21 @@ def test_a_truncated_adapter_is_refused_before_any_output(tmp_path):
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_an_old_torchao_is_refused_with_its_fix(tmp_path, monkeypatch):
+    """Colab ships torchao 0.10, which PEFT refuses on a bf16 base: the fix, not its error."""
+    import peft
+
+    def refuses(*a, **k):
+        raise ImportError("Found an incompatible version of torchao")
+
+    base = _base(tmp_path / "base")
+    _, cfg = _peft_run(base, tmp_path / "run")
+    monkeypatch.setattr(peft, "get_peft_model", refuses)
+    with pytest.raises(PorosExportError) as e:
+        export_merged_dense(cfg, tmp_path / "run", str(tmp_path / "merged"), nf4_device="cpu")
+    assert e.value.info.remediation == "pip uninstall -y torchao"
+
+
 def test_an_adapter_for_another_base_is_refused(tmp_path):
     base = _base(tmp_path / "base")
     run = tmp_path / "run"

@@ -64,6 +64,8 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - NVIDIA drivers too old for torch's CUDA build (PyPI torch uses CUDA 13, requiring driver 580 or
   newer) are now reported with the cause and fix in `poros machine` and before training instead of
   "No GPU".
+- Dense merged exports on Colab, where PEFT refuses the preinstalled `torchao`, now report the
+  fix (`pip uninstall -y torchao`) instead of the raw library error.
 
 ## [1.0.2] - 2026-12-04
 
