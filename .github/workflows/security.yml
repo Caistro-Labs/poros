@@ -1,7 +1,8 @@
 name: Security
 
-# Supply-chain audit. Secrets scanning runs on every PR. The dependency audit runs
-# on main and nightly, so it also catches advisories published after a merge.
+# Supply-chain audit. Secrets scanning runs on every PR. The dependency audit runs on main,
+# daily and on each release candidate (nightly's pull request), so it also catches advisories
+# published after a merge.
 on:
   pull_request:
   push:
@@ -36,7 +37,7 @@ jobs:
 
   dependencies:
     name: Dependencies (pip-audit)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' || github.head_ref == 'nightly'  # a release candidate
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
