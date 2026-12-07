@@ -20,8 +20,9 @@ def test_each_notebook_runs_poros_commands_on_a_validated_model(path):
     gpu = nb["metadata"]["colab"]["gpuType"]
     code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     lines = code.splitlines()
-    said = [shlex.split(c.replace("{NAME}", "nb-1").replace("{RUN}", "r1"))  # each step's command
-            for c in re.findall(r'\bporos\(f?"([^"]+)"\)', code)]
+    model = re.search(r'^MODEL = "([^"]+)"', code, re.M).group(1)
+    said = [shlex.split(c.replace("{MODEL}", model).replace("{NAME}", "n").replace("{RUN}", "r1"))
+            for c in re.findall(r'\bporos\(f?"([^"]+)"\)', code)]  # each step's command
     assert [w[0] for w in said] == ["machine", "data", "train", "runs", "eval", "export"]
     assert all(parse(w).verb for w in said)
     assert [w[1] for w in said if w[0] in ("runs", "eval", "export")] == ["r1"] * 3  # never "last"
