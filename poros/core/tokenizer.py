@@ -181,11 +181,12 @@ def load_tokenizer(name: Any, revision: Optional[str] = None,
 def save(tokenizer: Any, folder: Any) -> None:
     """``save_pretrained``, then the model's own tokenizer_config.json over the one transformers 5
     writes (extra_special_tokens as a list, a 5-only class), which transformers 4 and llama.cpp's
-    GGUF converter cannot load. Poros never changes a tokenizer's config, only its pad token."""
+    GGUF converter cannot load. It holds only the fields the load let through, and Poros adds
+    nothing to it but a pad token."""
     tokenizer.save_pretrained(str(folder))
     shipped = getattr(tokenizer, "poros_shipped", None)
     if shipped is not None and shipped.is_file():
-        config = json.loads(shipped.read_text(encoding="utf-8"))
+        config = {k: v for k, v in _paper(shipped.read_bytes()).items() if _kept(k, v)}  # as loaded
         if tokenizer.pad_token is not None and not config.get("pad_token"):
             config["pad_token"] = tokenizer.pad_token  # the one change Poros makes
         (Path(folder) / _PAPERS[0]).write_text(json.dumps(config, indent=2, ensure_ascii=False),

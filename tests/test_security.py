@@ -2654,6 +2654,8 @@ def test_a_tokenizer_config_does_not_read_a_credential(world):
     HF_TOKEN in it, and export handed that to the agent. The library alone still does this: the
     control. Each list of what to refuse had a way past it, the last init_inputs as a dict."""
     transformers = pytest.importorskip("transformers")
+    from poros.core.tokenizer import load_tokenizer, save
+
     key = world.parent / "home" / ".ssh" / "key.txt"
     named = {"tokenizer_class": "BertTokenizer"}
     doors = [*_bert(key), ({**named, "init_inputs": {str(key): 1}}, None)]
@@ -2662,6 +2664,8 @@ def test_a_tokenizer_config_does_not_read_a_credential(world):
         alone = transformers.AutoTokenizer.from_pretrained(str(folder))
         assert _saved_has(alone, world / f"control{n}", "SECRET-KEY"), config
         assert not _leaks(folder, world / f"out{n}"), config
+        save(load_tokenizer(folder), world / f"saved{n}")  # what a checkpoint and an export write
+        assert str(key) not in (world / f"saved{n}" / "tokenizer_config.json").read_text(), config
 
 
 @needs_ml
