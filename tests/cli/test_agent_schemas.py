@@ -337,7 +337,7 @@ def _schema(home):
 def _skill_install(home):
     installed = agent("skill", "install")
     (home / "me" / ".agents" / "skills" / "poros" / "SKILL.md").write_text("mine")
-    return [installed, agent("skill", "install"), agent("skill", "install", "--force")]
+    return [installed, agent("skill", "install"), agent("skill", "install", "--overwrite")]
 
 
 SHAPES = {
