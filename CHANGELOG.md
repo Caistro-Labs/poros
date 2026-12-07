@@ -14,8 +14,10 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - `poros agents train --check`: returns fit verdict, download size, and start questions without
   starting a run (`poros.train_check.v1`).
 - `poros agents skill install`: writes `SKILL.md` to `~/.claude/skills/poros` and
-  `~/.agents/skills/poros`; the repo also ships the skill for the Claude Code plugin marketplace and
-  `npx skills add`.
+  `~/.agents/skills/poros` (`poros agents skill install --overwrite` replaces an edited copy,
+  leaving `--force` for starting a run the memory check refused). The repo also ships the skill for
+  the Claude Code plugin marketplace and `npx skills add`; when needed, the skill asks before
+  installing Poros with `uv tool install --python 3.12 poros-train`.
 - `poros chat <run>` and `poros agents chat` (`poros.chat.v1`): talk to a trained run, with
   `--prompt` for one answer and `--compare` to show the base model's answer beside it.
 - Serving commands printed after every export: vLLM (adding `--max-lora-rank` when rank exceeds 16)
@@ -23,11 +25,15 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - Periodic progress lines every 30 s during downloads, model loads, and long steps in piped and
   notebook output.
 - Two Colab notebooks: Qwen4-35B-A3B on an L4 and Inkling 2 Mini on an A100.
-- Omarchy (3 and 4) integration: `poros omarchy install` writes a launcher entry and bar widget
-  (Omarchy 4) or prints the Waybar module (Omarchy 3); the bar shows the live run's step, loss, and
-  time left; desktop notifications fire when a run ends; the CLI uses the current Omarchy theme's
-  colors. Inert elsewhere. Added "Poros on Omarchy" docs.
-
+- Omarchy (3 and 4) integration: `poros omarchy install` writes a launcher entry, plus on Omarchy 4
+  (tested on 4.0.6; checked against 4.5 and 4.6) a theme-colored bar widget and panel (printing
+  `omarchy plugin enable caistro.poros --section right`), or on Omarchy 3 a Waybar module. The bar
+  shows the Poros mark and any live run's step, loss, and time left (including runs started by
+  coding agents with `poros agents train`); clicking opens a panel to watch or stop the live run
+  (loss curve, peak VRAM, Open in terminal), start a new background run (with fit and download
+  checks), or open recent runs. Desktop notifications fire on run end, the CLI uses the active
+  Omarchy theme's colors, and `poros machine` names Omarchy in its host line. Inert elsewhere.
+  Added "Poros on Omarchy" docs.
 ### Changed
 - Trimmed the `poros agents` guide from 22 KB to 3.4 KB and moved the full reference to
   `poros agents docs reference`. In an internal check with headless Claude Sonnet on a simulated
@@ -53,6 +59,8 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - Qwen4 docs and errors: docs mark `Qwen/Qwen4-35B-A3B-FP8` as validated and note that
   `Qwen/Qwen4-35B-A3B` (BF16) trains the same way but has not been measured (1.0.2 called both
   validated); plain `poros arch` description; merged-export errors match other Poros error wording.
+- Colab notebooks: both notebooks stop as soon as a step fails, and their eval and export cells
+  pass the run id that the notebook trained rather than `last`.
 
 ### Fixed
 - Exports keep the base model's `tokenizer_config.json` (limited to the fields Poros allows at
@@ -63,6 +71,13 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
   "No GPU".
 - Dense merged exports on Colab, where PEFT refuses the preinstalled `torchao`, now report the
   fix (`pip uninstall -y torchao`) instead of the raw library error.
+- Mac installation docs: replaced `pip install poros-train` (which failed on fresh Macs due to a
+  missing `pip`, Homebrew's externally-managed Python, or Apple's Python 3.9) with installing `uv`
+  (`curl -LsSf https://astral.sh/uv/install.sh | sh` or `brew install uv`) followed by
+  `uv tool install --python 3.12 poros-train`, and added an "If the install fails" guide in
+  `docs/install.md` covering each error and unsupported Intel / macOS 13 machines.
+- A merged export on a Mac prints no torch "Redirects are currently not supported" warning.
+- Dependencies: `filelock` 4.3 or newer is now required (older versions have security advisories).
 
 ## [1.0.2] - 2026-12-04
 
