@@ -78,6 +78,8 @@ exclude = ["poros.docs*"]
 
 [tool.setuptools.package-data]
 "poros.report" = ["assets/*.css"]
+# the Omarchy 4 plugin poros omarchy install copies: its QML and the Geist fonts (SIL OFL)
+"poros.omarchy" = ["plugin/*.qml", "plugin/fonts/*"]
 # docs: a link to ../docs; agent_docs/AGENTS.md: a link to ../../AGENTS.md (the agent docs
 # ship too; a folder of its own, as agents.md and AGENTS.md are one name on a Mac's disk);
 # agent_docs/skills: a link to ../../skills, the agent skill `poros agents skill install` writes

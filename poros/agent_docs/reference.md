@@ -33,7 +33,7 @@ people: https://caistrolabs.com/docs (`poros docs` offline).
 | `arch [try] <model>` | what any model would take, from its config alone | `poros.arch.v1` |
 | `prove [<model>\|<receipt>] [--unvalidated]` | streamed against every layer on the GPU (`--block-sizes`: block 4 against one block), with a receipt, and `largest_certified`: the recipe certified here with the largest model, or null; with `--unvalidated`, the GPU checks for a family Poros has not validated | `poros.prove.v1` (`--unvalidated`: `poros.prove_gates.v1`) |
 | `schema [<name>]` | a result's JSON Schema, by the name in its `poros.<name>.v1`; `events` for `events.jsonl`; alone, the names | a document |
-| `skill install [--force]` | install the agent skill into `~/.claude/skills/poros` and `~/.agents/skills/poros`; use `--force` to overwrite an edited copy | `poros.skill.v1` |
+| `skill install [--overwrite]` | install the agent skill into `~/.claude/skills/poros` and `~/.agents/skills/poros`; `--overwrite` replaces an edited copy | `poros.skill.v1` |
 | `docs [<topic> [<words>]]` | Poros's docs, offline: alone the topics; a topic, its Markdown and `sections`; words after it, the section whose heading holds them (`docs cli recipes`) | `poros.docs.v1` |
 
 A run is its id, a unique prefix, its name, or `last`, the one created last (with runs queued,

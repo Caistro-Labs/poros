@@ -29,9 +29,17 @@ uv tool upgrade poros-train
 poros omarchy install
 ```
 
-This adds Poros to the app list (`Super + Space`) without changing your config files. On Omarchy 4 it also writes the bar widget and prints the command to enable it; on Omarchy 3 it writes no widget and prints a Waybar module to add to `~/.config/waybar/config.jsonc`.
+This adds Poros to the app list (`Super + Space`) without changing your config files. On Omarchy 4 it also writes the bar widget and its panel, and prints the command to enable them (`omarchy plugin enable caistro.poros --section right`); on Omarchy 3 it writes no widget and prints a Waybar module to add to `~/.config/waybar/config.jsonc`.
 
-While a run trains, the widget shows its step, loss, and time left. Hover over it for the run card; click it to open `poros runs`. It checks every 10 seconds and hides when no run is live.
+On Omarchy 4 the widget and panel use your active Omarchy theme colors. When idle, the widget shows the Poros mark. While a run trains, it shows the step, loss, and time left over a thin progress line; after a run ends, it shows the outcome and final loss for two minutes. Click it to open the panel:
+
+- the active run at the top: model name and state, loss, step, time left (or time taken once ended), a loss curve that fills across the run, and peak VRAM, with Stop and Open in terminal
+- New run (folded while a run is showing, open when idle): pick a model (marked `fits` or `won't fit` for this machine), a `.jsonl` path (with recent files listed), and steps (leave blank for `auto`). Poros checks the setup before starting, asks before downloading a model, and runs it in the background
+- Recent: the last runs with name, state, and final loss; click one to open it in a terminal
+
+After you update Poros, run `poros omarchy install` again.
+
+On Omarchy 3, the Waybar module shows the live run's step, loss, and time left; click it to open `poros runs`.
 
 ## Notifications
 

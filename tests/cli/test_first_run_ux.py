@@ -281,6 +281,16 @@ def test_a_clean_install_reads_ready_with_no_alarm():
     assert "CUBLAS" not in text and "Almost ready" not in text
 
 
+def test_machine_says_omarchy_on_omarchy(monkeypatch):
+    from poros.cli.views.machine_screens import _machine_rows
+
+    r = _machine(checks=[DoctorCheck(name="Python", value="3.12", status="ok")])
+    monkeypatch.delenv("OMARCHY_PATH", raising=False)
+    assert "Omarchy" not in _text(_machine_rows(r, 100))
+    monkeypatch.setenv("OMARCHY_PATH", "/usr/share/omarchy")
+    assert "host    Omarchy · " in _text(_machine_rows(r, 100))
+
+
 def test_machine_suggests_the_starter_model_with_its_data():
     from poros.cli.commands.train import STARTER_MODEL
     from poros.cli.verbs.shared import START_WITH

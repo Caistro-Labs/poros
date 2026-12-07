@@ -3,6 +3,7 @@ and the live GPU gauges (pure functions from data to ``Line`` lists)."""
 
 from __future__ import annotations
 
+import os
 from typing import Any, List, Optional, Sequence, Tuple
 
 from poros.cli.ui import components as c
@@ -484,7 +485,8 @@ def _machine_body(r: Any, ww: int, show: bool = False) -> List[Line]:
     out: List[Line] = []
     if show:
         out.append(_now_row(r, row))
-    host = " · ".join(x for x in (_os(value.get("Platform", "")),
+    host = " · ".join(x for x in ("Omarchy" if os.environ.get("OMARCHY_PATH") else "",
+                                  _os(value.get("Platform", "")),
                                   f"Python {value['Python']}" if "Python" in value else "") if x)
     if host:
         bad = status.get("Python") in ("warn", "error")

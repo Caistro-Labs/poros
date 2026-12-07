@@ -37,7 +37,7 @@ def test_install_writes_both_homes_and_keeps_an_edited_copy_without_force(home):
     assert _agent("skill", "install")["wrote"]  # this version's copy: written again, no question
     claude.write_text("my own rules")
     refused = _agent("skill", "install", code=2)["error"]
-    assert refused["hint"] == "poros agents skill install --force"
+    assert refused["hint"] == "poros agents skill install --overwrite"
     assert claude.read_text() == "my own rules"
-    _agent("skill", "install", "--force")
+    _agent("skill", "install", "--overwrite")
     assert claude.read_bytes() == SKILL.read_bytes()

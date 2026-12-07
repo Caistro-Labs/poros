@@ -12,7 +12,7 @@ poros machine
 ```
 
 `poros machine` checks your GPU, driver, host RAM, disk and torch, says whether this machine is
-ready to train, and prints the next command. `poros recipes` lists the certified runs and the
+ready to train, and prints the next command. On a Mac, install with uv instead of pip ([Poros on a Mac](mac.md#install-and-train)). `poros recipes` lists the certified runs and the
 machine each ran on.
 
 ## Write your data

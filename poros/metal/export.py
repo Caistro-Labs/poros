@@ -8,6 +8,7 @@ no limit, and the output keeps the base's names, shards and index, so plain tran
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,8 @@ def _factors(adapter: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
 
 def merged(config: Any, adapter_dir: Path, output_dir: Path) -> None:
     """Write the base of ``config``, a run's own, with its adapter folded in, to ``output_dir``."""
+    # It warns on import that a Mac has no stdout redirects, which nothing here uses.
+    logging.getLogger("torch.distributed.elastic.multiprocessing.redirects").disabled = True
     import torch
     from safetensors import safe_open
     from safetensors.torch import load_file, save_file

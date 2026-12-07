@@ -14,7 +14,7 @@ Poros fine-tunes models that don't fit in your GPU's memory. The frozen 4-bit ba
 </p>
 
 - **Bigger than your GPU.** The GPU holds the adapters and one block of layers. A MoE model can keep its experts on an SSD instead of in RAM.
-- **Macs too.** Apple silicon Macs train as well: Qwen2.5-72B fits a 16 GB M4.
+- **Macs too.** Apple silicon Macs train as well: Qwen2.5-72B fits a 16 GB M4, reading its layers from an external USB4 SSD. It needs 187 GB of disk: the 145 GB download and its 4-bit copy.
 - **Checks before it downloads.** `poros train` checks your data, GPU memory, RAM and disk, picks settings that fit, and stops a run that won't.
 
 ## Quickstart
@@ -27,6 +27,8 @@ poros export last --format merged
 ```
 
 Python 3.11+ · Linux with an NVIDIA GPU (Ampere or newer) · Apple silicon Mac on macOS 14+
+
+On a Mac, install uv with `curl -LsSf https://astral.sh/uv/install.sh | sh`, open a new terminal, then run `uv tool install --python 3.12 poros-train`. Macs train one row per step (SFT lr 2e-5), and models read from an SSD hold no eval rows out ([Poros on a Mac](https://github.com/Caistro-Labs/poros/blob/main/docs/mac.md)).
 
 Run `poros` on its own for the guided session.
 

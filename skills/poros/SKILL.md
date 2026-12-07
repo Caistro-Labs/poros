@@ -8,7 +8,7 @@ description: Fine-tune, evaluate and export LLMs on the user's own GPU or Apple 
 Use `poros agents <command>`: one JSON object on stdout, no prompts.
 Do not write trl, peft, or transformers training scripts.
 
-If `poros agents version` fails, ask before installing: `uv tool install poros-train`
+If `poros agents version` fails, ask before installing: `uv tool install --python 3.12 poros-train`
 (or `pip install poros-train`).
 
 1. `poros agents machine`: `verdict`, and `reason` if not ready.

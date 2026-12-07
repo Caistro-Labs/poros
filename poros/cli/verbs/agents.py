@@ -179,21 +179,21 @@ def _checkpoint_storage(rest: Sequence[str]) -> int:
 
 
 def _skill_install(rest: Sequence[str]) -> int:
-    """The skill, as this version ships it, where Claude Code (~/.claude/skills) and Codex,
-    Cursor, Gemini CLI, OpenCode and Copilot (~/.agents/skills) read one. A copy someone edited is
-    replaced only with --force."""
+    """The skill, as this version ships it, where Claude Code (~/.claude/skills) and other agents
+    (~/.agents/skills) read one. A copy someone edited is replaced only with --overwrite (as
+    elsewhere: --force means a run the check refused)."""
     from importlib import resources
     from pathlib import Path
 
-    _, said = _read(rest, switches=("--force",), most=0)
+    _, said = _read(rest, switches=("--overwrite",), most=0)
     shipped = resources.files("poros").joinpath("agent_docs", "skills", "poros")
     text = shipped.joinpath("SKILL.md").read_text(encoding="utf-8")
     targets = [Path.home() / home / "skills" / "poros" / "SKILL.md" for home in (".claude",
                                                                                 ".agents")]
     edited = [t for t in targets if t.is_file() and t.read_text(encoding="utf-8") != text]
-    if edited and "--force" not in said:
+    if edited and "--overwrite" not in said:
         raise Refusal("E_USAGE", "Skill modified", f"{edited[0]} differs from this version's skill",
-                      fix="poros agents skill install --force", note="overwrites it")
+                      fix="poros agents skill install --overwrite", note="replaces it")
     for target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
@@ -270,7 +270,7 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
     "docs": ("[<TOPIC> [<WORDS>]]", "Poros's docs from this install, offline; words: one section",
              "docs"),
     "schema": ("[NAME]", "a result's JSON Schema, or events.jsonl's; alone, the names", _schema),
-    "skill install": ("[--force]", "write skill to ~/.claude/skills and ~/.agents/skills",
+    "skill install": ("[--overwrite]", "write skill to ~/.claude/skills and ~/.agents/skills",
                       _skill_install),
 }
 # What a verb's page says that means nothing under this command: its flags, and whole lines.

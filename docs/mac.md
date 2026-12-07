@@ -6,14 +6,22 @@ settings.
 ## Install and train
 
 You need Apple silicon (M1 or later) and macOS 14 or later (macOS 27.0 is refused: a torch matrix-multiply bug on that release). `uv` brings a
-Python 3.12; nothing needs a compiler or sudo.
+Python 3.12; nothing needs a compiler or sudo. Install uv:
 
 ```bash
-uv venv --python 3.12 && source .venv/bin/activate
-uv pip install poros-train
+curl -LsSf https://astral.sh/uv/install.sh | sh    # or: brew install uv
+```
+
+Open a new terminal, then:
+
+```bash
+uv tool install --python 3.12 poros-train
 poros machine
 poros train qwen2.5-7b-instruct --data chats.jsonl
 ```
+
+If the shell says `command not found: poros`, run `uv tool update-shell` and open a new terminal.
+[If the install fails](install.md#if-the-install-fails) lists pip and uv errors and their fixes.
 
 On a Mac it pins torch 2.15.0, transformers 5.20.2, peft 0.20.0, accelerate 1.15.0,
 safetensors 0.8.0 and datasets 5.1.0 (no bitsandbytes).
