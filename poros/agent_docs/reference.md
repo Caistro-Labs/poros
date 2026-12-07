@@ -92,7 +92,7 @@ guarantees its results. Every result of that run, its report,
 `receipt.json` and a recipe from it say `support: user_asserted` with its `model_type`. `run
 continue` keeps the flag. A recipe of such a run asks for the flag again.
 
-No flag trains a repo that needs its own code, an FP8, I8 or U8 release, a gated repo, a
+No flag trains a repo that needs its own code, an FP8, I8 or U8 release in an unvalidated family, a gated repo, a
 `model_type` this install does not know, or on a GPU a mixture of experts no one has validated:
 each is `E_ARCH_UNSUPPORTED` (exit 4), saying why.
 

@@ -14,7 +14,7 @@ This installs Poros with its own Python 3.13 and checks that the machine is read
 Omarchy 4 includes `uv`. On Omarchy 3, install `uv` before running the command above:
 
 ```bash
-omarchy pkg add uv
+omarchy-pkg-add uv
 ```
 
 To update Poros later:
@@ -29,7 +29,7 @@ uv tool upgrade poros-train
 poros omarchy install
 ```
 
-This adds Poros to the app list (`Super + Space`) and writes the bar widget without changing your config files. On Omarchy 4 it prints the command to enable the widget; on Omarchy 3 it prints the Waybar module to add.
+This adds Poros to the app list (`Super + Space`) without changing your config files. On Omarchy 4 it also writes the bar widget and prints the command to enable it; on Omarchy 3 it writes no widget and prints a Waybar module to add to `~/.config/waybar/config.jsonc`.
 
 While a run trains, the widget shows its step, loss, and time left. Hover over it for the run card; click it to open `poros runs`. It checks every 10 seconds and hides when no run is live.
 

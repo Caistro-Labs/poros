@@ -73,7 +73,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an RTX 4090: 9.1 GiB VRAM reserved, 4.6 s a step.
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
-- **Qwen4-35B-A3B** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
+- **Qwen4-35B-A3B-FP8** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
 

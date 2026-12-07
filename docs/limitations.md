@@ -33,9 +33,9 @@ No full fine-tuning and no pretraining. The embedding table and LM head don't tr
 one, or the base is already quantized, or a layer type the merge does not take. With a tied table,
 export with `--format adapter`.
 
-## The base must be in bf16, fp16 or fp32
+## 8-bit checkpoints are refused in unvalidated families
 
-In unvalidated families, 8-bit checkpoints (FP8, I8, U8) are refused; validated FP8 checkpoints such as Qwen/Qwen4-35B-A3B-FP8 are supported. Use a bf16 repository of the same model.
+Validated FP8 checkpoints such as `Qwen/Qwen4-35B-A3B-FP8` train as normal. In families Poros has not validated, 8-bit checkpoints (FP8, I8, U8) are refused; use a bf16, fp16, or fp32 repository of the same model instead.
 
 ## NVIDIA cards older than Ampere
 

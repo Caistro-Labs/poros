@@ -29,7 +29,7 @@ This converts your merged export to a `q8_0` GGUF file in its own venv, creates 
 llama-server -m model.gguf
 ```
 
-This runs the same `model.gguf` in llama.cpp.
+This runs the same `model.gguf` in `llama.cpp` once `llama.cpp` is built or installed (the clone above provides the converter script, not `llama-server`).
 
 ## vLLM
 

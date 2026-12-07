@@ -103,6 +103,7 @@ def run(a: ChatAction, ctx: Context) -> ChatOutput:
     from poros.cli.ui import simulate, term
     from poros.cli.verbs import evaluate_pass as ep
     from poros.core.env import under_agent
+    from poros.core.template_guard import template_bound
     from poros.ends import turn_end
 
     r = evaluate._run(a.run)
@@ -145,9 +146,10 @@ def run(a: ChatAction, ctx: Context) -> ChatOutput:
             return ep.plain(tok.decode(said, skip_special_tokens=True), most=10 * MOST_NEW)
 
         for text in [a.prompt] if a.prompt is not None else _asked():
-            ids = (tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True,
-                                           add_generation_prompt=True, return_dict=False)
-                   if getattr(tok, "chat_template", None) else tok.encode(text))
+            with template_bound():  # the model's template: time and memory bound, as everywhere
+                ids = (tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True,
+                                               add_generation_prompt=True, return_dict=False)
+                       if getattr(tok, "chat_template", None) else tok.encode(text))
             with t.activity("Answering") as act:
                 turn = Turn(prompt=text, base=answer(ids, base) if a.compare else None,
                             answer=answer(ids, ours))

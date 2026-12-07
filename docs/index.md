@@ -36,6 +36,8 @@ What it trains on hardware people own:
 - [Architectures](architectures.md): Poros supports models by architecture: any dense or mixture-of-experts model in a supported family trains with no extra flags.
 - [Other models and settings](other-models.md): try a model outside those families, and change any setting
 - [Coding agents](agents.md): hand a fine-tune to Claude Code, Cursor, Codex or another agent
+- [Serve it](serve.md): serve an export with vLLM, Ollama, or llama.cpp
+- [Poros on Omarchy](omarchy.md): theme colors, run-end notifications, launcher entry, and bar widget
 
 ## Reference
 
