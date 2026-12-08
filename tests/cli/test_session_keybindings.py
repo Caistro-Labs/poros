@@ -38,7 +38,8 @@ def _rows(lines):
 
 
 def _size(monkeypatch, rows):
-    monkeypatch.setattr(km.shutil, "get_terminal_size", lambda *_, **__: os.terminal_size((120, rows)))
+    size = os.terminal_size((120, rows))
+    monkeypatch.setattr(km.shutil, "get_terminal_size", lambda *_, **__: size)
 
 
 # -- the table ------------------------------------------------------------------------------------
