@@ -51,6 +51,8 @@ SHELL_WORDS: Dict[str, str] = {
     "help": "Show commands (or one command's help)",
     "settings": "Theme, motion and what Poros remembers",
     "theme": "Switch color theme",
+    "keybindings": "Every key, and where it works",
+    "keys": "Every key, and where it works",
     "version": "Show the Poros version",
     "clear": "Clear the screen",
     "quit": "Exit the shell",

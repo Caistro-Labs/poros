@@ -104,9 +104,9 @@ def size(stream=None) -> Tuple[int, int]:
 
 
 def close_hint() -> str:
-    from poros.cli.ui import components as c
+    from poros.cli.session.keymap import CLOSE_TAB, say
 
-    return f"{c.key_name('ctrl-w')} close "
+    return f"{say(CLOSE_TAB.keys)} {CLOSE_TAB.hint} "
 
 
 def tab_row(tabs: Sequence[Tab], active: int, w: int, over: Optional[Tab] = None) -> List[Line]:

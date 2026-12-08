@@ -56,7 +56,8 @@ _SAYS = dict(HOME)
 MENU = tuple((n, _SAYS["/" + n]) for n in (
     "recipes", "train", "data", "eval", "models", "runs", "export", "machine", "settings",
 )) + (("prove", "see streaming change nothing, bit for bit"),
-      ("share", "your last finished run as a recipe file, to send to anyone"))
+      ("share", "your last finished run as a recipe file, to send to anyone"),
+      ("keybindings", "every key, and where it works"))
 
 
 # What a suggested next step says beside it.
@@ -69,7 +70,7 @@ NEXT = {"eval": "how the run you just trained does, beside its base",
 
 # commands that open a card (a sheet or a list) in a terminal
 # Quick cards that open over the tab you are in and make no tab of their own.
-OVER = frozenset({"settings", "theme"})
+OVER = frozenset({"settings", "theme", "keybindings", "keys"})
 
 
 def _blank(w: int) -> List[Line]:

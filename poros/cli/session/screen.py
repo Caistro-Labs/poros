@@ -188,7 +188,7 @@ class _Screen:
             rows += self._menu_rows(pk, w)
             rows.append(self._picked_row(pk, w))
         else:
-            rows.append(self._status_row(w, busy=busy))
+            rows.append(self._status_row(w, busy=busy or self._hint_keys(w)))
         self.floor = max(self.floor, len(rows))
         rows += [[] for _ in range(self.floor - len(rows))]
         return rows, crow, ccol
@@ -227,6 +227,35 @@ class _Screen:
         while keys and c.keys_width(keys) + len(count) + 2 > w:
             keys = keys[:-1]
         return _spread(c.key_segs(keys), [(count, "rl")] if count else [], w)
+
+    def _hints(self) -> tuple:
+        """The few keys that matter on screen now, from the one table (keymap)."""
+        from poros.cli.session import keymap as km
+
+        scr, typing = self.screen, bool(self.s.buf)
+        if scr is None:
+            return (km.CLEAR,) if typing else km.AT_REST
+        if scr.tab.running:
+            return km.WHILE_RUNNING
+        finished = scr.active > 0  # a command typed here goes in its place
+        if typing:
+            return ((km.HERE,) if finished else ()) + (km.NEW_RUN, km.CLEAR)
+        if finished:
+            return km.FINISHED
+        return km.WITH_TABS if len(scr.tabs) > 1 else km.AT_REST
+
+    def _hint_keys(self, w: int) -> Keys:
+        """The hints at the statusline's right: they drop from the right before the GPU would go,
+        and below ``keymap.HINTS_MIN`` columns there are none."""
+        from poros.cli.session import keymap as km
+
+        if w < km.HINTS_MIN:
+            return []
+        keys = km.pairs(self._hints())
+        room = w - len(self.status_items()[0]) - 2
+        while keys and c.keys_width(keys) > room:
+            keys.pop()
+        return keys
 
     def _status_row(self, w: int, *, busy: Keys = "") -> Line:
         st = self.s

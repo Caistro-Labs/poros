@@ -21,7 +21,8 @@ footer under them via ``components.status_hook``. Keys: enter run · tab
 complete · → take the suggestion · ↑↓ history/picker · esc close, esc esc
 clear · ctrl+c clear, twice on empty to exit · ctrl+d exit · ctrl+l clear
 screen · ctrl+u / ctrl+w / ctrl+a / ctrl+e. Tabs: 1-9 on an empty prompt goes
-to one · ctrl+n a new tab · ctrl+w on an empty prompt closes it. Every app key
+to one · ctrl+n a new tab · ctrl+w on an empty prompt closes it. Every key is
+in one table (session.keymap): ? on an empty prompt shows it. Every app key
 is one modifier + one letter, the same letter on every card: alt on Linux,
 ctrl on a Mac (both work on both; see components.key_name).
 
@@ -76,6 +77,7 @@ SHELL_WORDS = {
     "help": ("[command]", "Show commands, or one command's flags"),
     "clear": ("", "Clear the screen"),
     "settings": ("", "Theme, motion and what Poros remembers"),
+    "keybindings": ("", "Every key, and where it works"),
     "report": ("[last|<run>]", "A run in depth, the same as /runs <run>"),
     "theme": ("[auto|dark|light]", "Switch the color theme"),
     "version": ("", "Show the Poros version"),
@@ -269,6 +271,9 @@ class Session(_Screen, _Tabs):
                     st.armed = ("stop", now)
                 self.draw()
                 continue
+            if kind == "char" and ch == "?" and not st.buf:  # no command starts with ?
+                st.buf = "/keybindings"
+                return self._finish()
             if kind == "shift-enter":  # the same as enter, into a tab of its own
                 self._new_tab, kind = True, "enter"
             if kind == "enter":
@@ -521,6 +526,11 @@ class Session(_Screen, _Tabs):
 
             settings.open_settings(self)
             self._retheme()
+            return True
+        if head in ("keybindings", "keys"):
+            from poros.cli.session import keymap
+
+            keymap.show()
             return True
         if head == "version":
             from poros import __version__

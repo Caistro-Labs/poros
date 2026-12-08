@@ -352,10 +352,11 @@ def test_the_statusline_says_keys_one_way(session):
     scr = session.screen
     scr.open(tui.Tab("machine", lines=[[("done", None)]]))
     rows, _ = session._tab_footer(100)
-    assert plain(rows[-1]).rstrip().endswith("⏎ here   ctrl+n new tab   1-9 switch")  # no ⌥
+    assert plain(rows[-1]).rstrip().endswith(
+        "? keys   ⏎ here   ctrl+n new tab   1-9 switch tabs")  # no ⌥
     scr.switch(0)
     rows, _ = session._tab_footer(100)
-    assert plain(rows[-1]).rstrip().endswith("switch tabs")
+    assert plain(rows[-1]).rstrip().endswith("? keys   1-9 switch tabs   ctrl+d quit")
 
 
 # -- /machine -------------------------------------------------------------------------

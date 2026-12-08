@@ -25,6 +25,10 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - Periodic progress lines every 30 s during downloads, model loads, and long steps in piped and
   notebook output.
 - Two Colab notebooks: Qwen4-35B-A3B on an L4 and Inkling 2 Mini on an A100.
+- Interactive `poros` session keybindings card (`/keybindings`, `/keys`, or `?` on an empty
+  prompt) listing every key grouped by where it works, context key hints on the right of the
+  statusline (hidden under 60 columns), and new shortcuts `ctrl+pgup`/`pgdn` (previous/next tab)
+  and `home`/`end` on an empty prompt (tab top/bottom).
 - Omarchy (3 and 4) integration: `poros omarchy install` writes a launcher entry, plus on Omarchy 4
   (tested on 4.0.6; checked against 4.5 and 4.6) a theme-colored bar widget and panel (printing
   `omarchy plugin enable caistro.poros --section right`), or on Omarchy 3 a Waybar module. The bar
