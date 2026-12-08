@@ -5,7 +5,7 @@ and the command's own events follow it. A footer stays pinned under the
 last row of scrollback and is redrawn on every key:
 
     ─────────────────────────────────      the composer's box
-    ▛▜ ❯ train train.yaml --steps 50       mark in the accent, ghost in dim
+    ❯ train train.yaml --steps 50          the arch before it where images draw, ghost in dim
     ─────────────────────────────────      then the statusline, or the picker:
     Commands 15 · type to filter     1–6
                                            (gap)
@@ -49,6 +49,7 @@ from poros.cli.session.parts import (
     _known,
     _unknown,
     prompt,
+    unprompt,
 )
 from poros.cli.session.screen import _Screen
 from poros.cli.session.tabs import _Tabs
@@ -64,9 +65,9 @@ from poros.cli.ui.text import Line, S, render_line
 
 def echo_lead(line: str, pal: Palette) -> str:
     """A command as it stays in scrollback, under the composer's cleared top
-    rule and with a blank after: ``▛▜ ❯ /train``."""
-    return ("\x1b[K\n" + render_line(prompt() + [(line, "hi")], pal) + "\x1b[K\n"
-            + "\x1b[K\n")
+    rule and with a blank after: ``❯ /train``, the arch before it where images draw."""
+    return (unprompt() + "\x1b[K\n" + render_line(prompt(slot=None) + [(line, "hi")], pal)
+            + "\x1b[K\n" + "\x1b[K\n")
 
 
 SHEET_VERBS = frozenset(
@@ -171,8 +172,8 @@ class Session(_Screen, _Tabs):
         return self._gpu
 
     def echo(self, line: str) -> Line:
-        """The typed line as it stays in scrollback: ``▛▜ ❯ /train``."""
-        return prompt() + [(line, "hi")]
+        """The typed line as it stays in scrollback: ``❯ /train``."""
+        return prompt(slot=None) + [(line, "hi")]
 
     def run(self) -> None:
         import termios
@@ -198,6 +199,13 @@ class Session(_Screen, _Tabs):
         # under a live surface: the composer at rest (in tabs the screen draws it)
         c.status_hook = (lambda *_: []) if self.screen is not None else self.busy_footer
         c.in_session = True
+        from poros.cli.commands import update
+
+        news = update.news()  # a newer Poros: said once, at the start
+        if news and self.screen is not None:
+            self._note = news
+        elif news:
+            self.out.write(render_line([(news, "dm")], self.pal) + "\n")
         try:
             while True:
                 _keys_mode(self.fd)

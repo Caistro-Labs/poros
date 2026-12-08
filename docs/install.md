@@ -67,6 +67,21 @@ anything downloads, says whether the machine is ready to train, and prints the n
 [Exit codes](cli.md#json-output-and-exit-codes) lists when it exits
 non-zero.
 
+## Updating
+
+```bash
+poros update            # asks, then runs the upgrade for how Poros was installed
+poros update --check    # the installed and latest versions, and the command; changes nothing
+```
+
+`poros update` runs `uv tool upgrade poros-train` for a uv tool install, `pipx upgrade
+poros-train` for pipx, and `pip install -U poros-train` otherwise. While a run is going, it
+refuses: update once the run ends.
+
+Once a day Poros asks PyPI for the latest release in the background and, when there is a newer
+one, says so in one line after a command. `POROS_NO_UPDATE_CHECK=1` turns that off; so do CI
+and `HF_HUB_OFFLINE=1`.
+
 ## From source
 
 ```bash

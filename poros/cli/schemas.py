@@ -304,6 +304,24 @@ class SkillOutput(Output):
 class VersionOutput(Output):
     schema_: Literal["poros.version.v1"] = Field("poros.version.v1", alias="schema")
     version: str
+    latest: Optional[str] = Field(None, description="the newest release on PyPI at the last daily "
+                                  "check; left out when unknown")
+    update_available: Optional[bool] = Field(None, description="latest is newer than version")
+
+    @model_serializer(mode="wrap")
+    def _said(self, handler):  # no return type: one would replace the fields in its JSON Schema
+        return {k: v for k, v in handler(self).items() if v is not None}  # unknown: left out
+
+
+class UpdateOutput(Output):
+    """`poros update`: the upgrade it ran, or with --check the one it would run."""
+
+    schema_: Literal["poros.update.v1"] = Field("poros.update.v1", alias="schema")
+    from_: str = Field(alias="from", description="the version installed")
+    to: str = Field(description="the newest release on PyPI")
+    command: str = Field(description="the upgrade command, for how Poros was installed")
+    ok: Optional[bool] = Field(None, description="true: Poros is at `to` (updated, or already "
+                               "there); null with --check, which changes nothing")
 
 
 class CheckpointRow(BaseModel):
@@ -361,6 +379,7 @@ OUTPUTS: dict[str, type[Output]] = {
     "train_check": TrainCheckOutput,
     "skill": SkillOutput,
     "version": VersionOutput,
+    "update": UpdateOutput,
     "checkpoints": CheckpointsOutput,
 }
 

@@ -51,7 +51,8 @@ class _Tabs:
             scr.paint()
             return True
         new, self._new_tab = self._new_tab, False
-        tab = tui.Tab(head or "run", lines=[prompt() + [(line, "hi")], []], echo=0, command=line)
+        tab = tui.Tab(head or "run", lines=[prompt(slot=None) + [(line, "hi")], []], echo=0,
+                      command=line)
         here = scr.active
         at = scr.twin(line)
         swapped = None  # the finished tab this one took the place of

@@ -10,7 +10,8 @@ people: https://caistrolabs.com/docs (`poros docs` offline).
 
 | Command | Does | JSON result |
 |---|---|---|
-| `version` | Poros's version | `poros.version.v1` |
+| `version` | Poros's version; `latest` and `update_available` once the daily check has read PyPI | `poros.version.v1` |
+| `update [--yes]` | update Poros to the latest release, the way it was installed; asks first without `--yes`; refused while a run is going | `poros.update.v1` |
 | `machine` | whether this machine is ready to train: the GPU, driver, host RAM, disk and installed stack checked, a verdict (not ready: exit 5) with its `reason` and `next` | `poros.machine.v1` |
 | `model list [SUBSTRING]` | the catalog, each model with `certified_here`: the built-in recipes certified on this machine for it | `poros.models.v1` |
 | `data <path> [--fix [-o FILE]]` | a file's shape, `rows` and `lines`, samples, problems and what it trains; `--convert` writes chats; `--fix` writes a clean copy | `poros.data.v1` |

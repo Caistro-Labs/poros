@@ -139,7 +139,7 @@ Column {
     height: name.implicitHeight
 
     Mark {
-      leg: 3
+      px: 1
       color: sheet.host.brand
       y: Math.round(name.y + name.baselineOffset - height)
     }

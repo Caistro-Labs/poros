@@ -17,6 +17,7 @@ lazy (inside the command functions that need them).
 
 from __future__ import annotations
 
+import atexit
 import os
 import sys
 
@@ -176,6 +177,10 @@ def cli() -> None:
 
     make_home()
     quiet_hub_notice()  # every command's anonymous questions to the Hub: its notice of them
+    from poros.cli.commands import update
+
+    update.check_in_background()  # at most daily, on a thread of its own: nothing waits on it
+    atexit.register(update.notice)  # a newer Poros, said once the command is done
     # Decided from argv up front: a usage error is raised before any
     # command's --json option is parsed, and must still be JSON. Help and
     # --version are documents, not results: they keep the real stdout.

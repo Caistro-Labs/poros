@@ -2,7 +2,7 @@
 //
 // Every cell is drawn with the character and the colors the program asked for. The terminal's
 // own colors (what capture.py answered when the program asked) fill the cells it left at their
-// default. Text is set in Geist Mono; block elements (the mark, the loss chart) and the rules are
+// default. Text is set in Geist Mono; block elements (the logo card, the loss chart) and the rules are
 // drawn as shapes filling their cell, the way a terminal draws them, so they tile without gaps.
 // The only changes are a crop to rows and columns and the plate around the screen.
 //
@@ -85,6 +85,15 @@ for (let y = r0; y < r1; y++) {
       if (cell.u) body += rect(X, Y + Math.round(ch * 0.86), w, 2, fg);
     }
   }
+}
+
+// the images Poros placed (its arch, the loss chart: kitty PNGs over c by r cells), drawn over
+// their cells, as the terminal draws them
+for (const im of [...(shot.images || [])].sort((a, b) => (a.z || 0) - (b.z || 0))) {
+  const w = im.cols || 2, h = im.rows || 1;
+  if (im.row < r0 || im.row + h > r1 + 0.01 || im.col < c0 || im.col + w > c1 + 0.01) continue;
+  const X = padX + (im.col - c0) * cw, Y = padY + (im.row - r0) * ch;
+  body += `<image href="data:image/png;base64,${im.png}" x="${X.toFixed(2)}" y="${Y.toFixed(2)}" width="${(w * cw).toFixed(2)}" height="${(h * ch).toFixed(2)}" preserveAspectRatio="none"/>`;
 }
 
 const edge = dark ? 'rgba(255,255,255,0.10)' : 'rgba(22,22,22,0.10)';

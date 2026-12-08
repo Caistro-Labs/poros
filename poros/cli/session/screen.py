@@ -17,7 +17,6 @@ from poros.cli.session.parts import (
     MENU,
     NEXT,
     PICK_ROWS,
-    PROMPT,
     TRAINS,
     Keys,
     Picker,
@@ -27,6 +26,7 @@ from poros.cli.session.parts import (
     _spread,
     _workspace,
     prompt,
+    unprompt,
 )
 from poros.cli.ui import components as c
 from poros.cli.ui.live import SYNC_OFF, SYNC_ON, take_pending, up
@@ -161,7 +161,8 @@ class _Screen:
             ghost = ""  # without color a ghost would read as typed text
         # a line longer than the terminal scrolls sideways around the caret
         # (one row, so the footer never changes height while typing)
-        field_w = max(8, w - len(PROMPT) - 1)
+        lead_w = width(prompt())
+        field_w = max(8, w - lead_w - 1)
         start = 0
         if len(st.buf) > field_w:
             start = max(0, min(st.caret - field_w + 1, len(st.buf) - field_w + 1))
@@ -181,7 +182,7 @@ class _Screen:
             prompt() + lead + ln(S(shown, "tx"), S(ghost, "dm") if ghost else None),
             box,
         ]
-        crow, ccol = 1, min(len(PROMPT) + st.caret - start, w - 1)
+        crow, ccol = 1, min(lead_w + st.caret - start, w - 1)
         pk = self.picker()
         if pk is not None:
             # the menu drops down under the box; the keys sit under it
@@ -324,7 +325,7 @@ class _Screen:
             return
         if not self.footer_h:
             return
-        self.out.write(up(self.cursor_row) + "\x1b[J")
+        self.out.write(up(self.cursor_row) + "\x1b[J" + unprompt())
         self.out.flush()
         self.footer_h = 0
         self.cursor_row = 0

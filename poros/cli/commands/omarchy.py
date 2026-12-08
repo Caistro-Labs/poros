@@ -64,7 +64,6 @@ def bar() -> None:
 
 def _shown(r) -> dict:
     from poros import runs
-    from poros.cli.ui.agent_text import MARK
     from poros.cli.ui.components import duration
     from poros.cli.verbs import runs_live
 
@@ -78,7 +77,7 @@ def _shown(r) -> dict:
            "total": s.total, "loss": s.loss_smooth, "eta": eta, "peak_gib": s.vram_peak_gib,
            "took": duration(s.elapsed_s) if ended and s.elapsed_s else None,
            "label": " · ".join(said), "losses": _losses(r.output_dir)}
-    return {"text": f"{MARK} {run['label']}", "tooltip": "\n".join(s.card), "class": s.state,
+    return {"text": run["label"], "tooltip": "\n".join(s.card), "class": s.state,
             "run": run}
 
 

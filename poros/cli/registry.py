@@ -70,6 +70,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("bench", typer=True, typer_first=True, section="advanced", shell=True),
     Command("jobs", typer=True, typer_first=True, section="advanced"),
     Command("agents", typer=True, typer_first=True),
+    Command("update", typer=True, typer_first=True, section="advanced", shell=True),
     Command("omarchy", typer=True, typer_first=True),  # hidden: the bar widget and launcher
     Command("help", typer_first=True),  # `poros help [verb]`: --help, said as a word
 )

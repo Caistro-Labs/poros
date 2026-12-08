@@ -1,6 +1,6 @@
 """The settings sheet: a command's whole setup on one screen, set from the keys.
 
-    ▛▜ Train Qwen2.5-7B-Instruct on notes.jsonl
+    Train Qwen2.5-7B-Instruct on notes.jsonl      (the arch before it where images draw)
       │
       │ model     Qwen2.5-7B-Instruct             recommended here
       │ data      notes.jsonl                     1,204 chats · newest file here

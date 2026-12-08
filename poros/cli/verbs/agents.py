@@ -86,7 +86,17 @@ def _show(result: Output, view: Callable[[Output, int], list[Line]]) -> int:
 
 def _version(rest: Sequence[str]) -> int:
     _read(rest, most=0)
-    return _show(VersionOutput(version=__version__), lambda r, w: [[S(f"poros {r.version}", "tx")]])
+    from poros.cli.commands import update
+
+    return _show(VersionOutput(version=__version__, **update.known()),
+                 lambda r, w: [[S(f"poros {r.version}", "tx")]])
+
+
+def _update(rest: Sequence[str]) -> int:
+    _, said = _read(rest, switches=("--yes",), most=0)
+    from poros.cli.commands import update
+
+    return _show(update.run(yes="--yes" in said), update.view)
 
 
 def _model_list(rest: Sequence[str]) -> int:
@@ -272,6 +282,8 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
     "schema": ("[NAME]", "a result's JSON Schema, or events.jsonl's; alone, the names", _schema),
     "skill install": ("[--overwrite]", "write skill to ~/.claude/skills and ~/.agents/skills",
                       _skill_install),
+    "update": ("[--yes]", "update Poros to the latest release; asks unless --yes",
+               _update),
 }
 # What a verb's page says that means nothing under this command: its flags, and whole lines.
 _NOT_HERE = {"train": ("--detach", "In a terminal"),
@@ -349,7 +361,7 @@ _REMOVED = {"fit": ("poros agents recipes",
                     "the runs measured on the release, machine by machine")}
 # What changes something: never offered as the closest spelling of another word.
 _CHANGES = {"train", "run stop", "run continue", "run report", "checkpoint download",
-            "checkpoint delete", "export", "recipes", "prove", "skill install"}
+            "checkpoint delete", "export", "recipes", "prove", "skill install", "update"}
 
 
 def _command(argv: Sequence[str]) -> tuple[str, list[str]]:

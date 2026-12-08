@@ -84,7 +84,7 @@ def machine_head(r: Any, w: int) -> Line:
         why = f"training {_needs_gpu()}" if r.gpu is None else f"{n} to fix"
         return c.error_event("Not ready", why, _w(w))[0]
     if not n:
-        return ln(S("● ", "tx"), S("Ready to train", "hi"))  # the card's ▛▜ goes on the dot
+        return ln(S("● ", "tx"), S("Ready to train", "hi"))  # the card's arch goes on the dot
     ml = any(ch.name in _ML for ch in _problems(r))
     why = ("the training stack is one install away" if ml and n == 1 else
            _fix_names(r) or f"{n} to fix")

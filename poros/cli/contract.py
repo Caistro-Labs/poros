@@ -93,7 +93,7 @@ _PATHS = {"output", "output_dir", "path", "converted", "wrote", "adapter", "even
 # top-level fields `poros agents` shows only when set
 _WHEN_SET = {"learned", "plan", "command", "from", "queued_behind", "starts_next", "lines",
              "converted", "converted_rows", "wrote", "kept", "dropped", "support", "model_type",
-             "fidelity", "issues_more", "phase",
+             "fidelity", "issues_more", "phase", "latest", "update_available",
              # a run's held-out counts and its best checkpoint: chats have ends, pairs prefers
              "eval_ends", "eval_answer_rows", "eval_prefers_start", "eval_prefers", "best"}
 # the same path as `output`, or a run's own: an eval's checkpoint names its weights

@@ -1,6 +1,6 @@
 """The ``poros`` commands, one module per group, registered on ``poros.cli.root.app``:
 ``train`` (init, train, plan), ``jobs``, ``export`` (eval, export), ``report`` (report,
-leaderboard, bench), ``check`` (check, agents, schema), ``omarchy`` (hidden).
+leaderboard, bench), ``check`` (check, agents, schema), ``update``, ``omarchy`` (hidden).
 
 Importing this package registers all of them, whichever command module is imported first, and
 then every verb that has no Typer command of its own as a stub that runs the verb
@@ -17,6 +17,7 @@ app.add_typer(jobs.jobs_app, name="jobs")
 from poros.cli.commands import export  # noqa: E402, F401
 from poros.cli.commands import report  # noqa: E402, F401
 from poros.cli.commands import check  # noqa: E402, F401
+from poros.cli.commands import update  # noqa: E402, F401
 from poros.cli.commands import omarchy  # noqa: E402
 
 app.add_typer(omarchy.omarchy_app, name="omarchy")

@@ -603,7 +603,7 @@ def run_page(x: dict, f: dict, ww: int, do: str = "show",
     word = {"stop": "Stop requested"}.get(do) or _RUN_WORD.get(x["state"], x["state"]).capitalize()
     when = _when(x.get("finished_at") or x.get("created_at"))
     # the mark heads it, as on every card; the state's own color carries a failure
-    head = ln(S(c.MARK_INLINE + " ", "a"), S(word, "e" if style == "e" else "hi"),
+    head = ln(c.mark(c.RUN_SLOT), S(word, "e" if style == "e" else "hi"),
               S(f"  {x['name']}", "tx"))
     gap = ww - width(head) - len(when)
     out = [head + ([S(" " * gap + when, "rl")] if gap > 2 else [])]

@@ -432,7 +432,7 @@ def test_few_held_out_rows_give_no_verdict_their_words_say_rough(home):
             print(json.dumps({"event_type": "eval", "step": step,
                               "data": {"eval_loss": loss, "rows": 8}}), file=f)
     frame = _agent("run", "watch", RUN, "--frame")["frame"]
-    assert frame[0].startswith("▛▜ Trained · 20 steps") and "rough" in frame[2]
+    assert frame[0].startswith("Trained · 20 steps") and "rough" in frame[2]
 
 
 def test_a_pairs_run_says_how_often_it_preferred_the_chosen(home):

@@ -69,7 +69,7 @@ def test_the_card_lists_every_key_by_group_in_two_columns_where_they_fit(monkeyp
     _size(monkeypatch, 34)
     rows = _rows(km.Card().render(120))
     text = "\n".join(rows)
-    assert rows[0].startswith("▛▜ Keys") and rows[-1].strip() == "esc close"  # nothing to scroll
+    assert rows[0].startswith("Keys") and rows[-1].strip() == "esc close"  # nothing to scroll
     assert all(len(r) <= c.CAP for r in rows)
     for title, group in km.GROUPS:
         assert title in text

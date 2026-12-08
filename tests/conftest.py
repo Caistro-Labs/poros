@@ -28,8 +28,9 @@ needs_fadvise = pytest.mark.skipif(not hasattr(os, "posix_fadvise"),
 
 def pytest_configure(config):
     """Every run is offline and leaves the user's own Poros home alone, whoever invokes pytest:
-    HF_HUB_OFFLINE=1 (the configs tests read come from the Hugging Face cache already here), and
-    POROS_HOME a fresh folder unless the caller named one. Subprocesses inherit both.
+    HF_HUB_OFFLINE=1 (the configs tests read come from the Hugging Face cache already here),
+    POROS_NO_UPDATE_CHECK=1 (no daily look at PyPI), and POROS_HOME a fresh folder unless the
+    caller named one. Subprocesses inherit them.
 
     The help reads as a pipe gets it, wherever pytest runs: typer forces a terminal, and so
     colour, whenever GITHUB_ACTIONS, FORCE_COLOR or PY_COLORS is set (typer.rich_utils,
@@ -42,6 +43,7 @@ def pytest_configure(config):
                      "OMARCHY_PATH"):
         os.environ.pop(variable, None)
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ["POROS_NO_UPDATE_CHECK"] = "1"
     if "POROS_HOME" not in os.environ:
         os.environ["POROS_HOME"] = tempfile.mkdtemp(prefix="poros-test-home-")
     config.addinivalue_line("markers", "cuda_host: tests a CUDA host's route (faking its "

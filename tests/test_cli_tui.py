@@ -26,7 +26,7 @@ def _screen(n_tabs: int = 1):
 def test_the_tab_row_underlines_the_active_tab():
     tabs = [tui.Tab("home"), tui.Tab("train", label=lambda: "train 42%"), tui.Tab("runs")]
     top, under = (plain(r) for r in tui.tab_row(tabs, 1, 60))
-    assert "▛▜" not in top and top.startswith(" 1 home ") and "2 train 42% ✕" in top
+    assert top.startswith(" 1 home ") and "2 train 42% ✕" in top
     assert "3 runs" in top and top.rstrip().endswith("ctrl+w close")
     start = top.index(" 2 train 42% ✕ ")
     assert set(under[start : start + len(" 2 train 42% ✕ ")]) == {"━"}
@@ -66,11 +66,11 @@ def test_closing_a_tab_steps_left_and_home_never_closes():
 
 def test_the_frame_is_tab_row_canvas_and_footer_with_the_caret_in_it():
     scr = _screen(2)
-    scr.footer = lambda w: ([[("─" * w, "rl")], [("▛▜ ❯ ", None)]], (1, 5))
+    scr.footer = lambda w: ([[("─" * w, "rl")], [("❯ ", None)]], (1, 2))
     rows, caret = scr.rows(40, 12)
     text = [plain(r) for r in rows]
-    assert len(rows) == 12 and text[0].startswith(" 1 home") and text[-1].startswith("▛▜ ❯")
-    assert caret == (11, 5)
+    assert len(rows) == 12 and text[0].startswith(" 1 home") and text[-1].startswith("❯")
+    assert caret == (11, 2)
     assert "receipt 1" in text
 
 
@@ -123,7 +123,7 @@ def test_a_command_writes_into_its_own_tab():
 
 def test_a_settled_card_retells_the_tab_line_and_esc_drops_the_tab(monkeypatch):
     scr = _screen(1)
-    tab = scr.open(tui.Tab("train", lines=[[("▛▜ ❯ /train", None)], []], echo=0))
+    tab = scr.open(tui.Tab("train", lines=[[("❯ /train", None)], []], echo=0))
     monkeypatch.setattr(tui, "current", scr)
     tui.retell("/train qwen --data x.jsonl")
     assert "/train qwen --data x.jsonl" in plain(tab.lines[0])

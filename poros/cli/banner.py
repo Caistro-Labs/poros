@@ -93,7 +93,7 @@ def print_banner(console: Console, version: str, animate: bool = True) -> None:
         hint = ln(S("  ", None), S("↑↓", "tx"), S(" pick · ", "dm"), S("⏎", "tx"),
                   S(" open", "dm"))
     if w < intro.MIN_WIDTH:
-        out.write("\n" + render_line(ln(S(c.MARK_INLINE, "a"), S(" ", None), S("poros", "hi")), pal)
+        out.write("\n" + render_line(ln(c.mark(c.HEADER_SLOT), S("poros", "hi")), pal)
                   + "\n")  # no version on the home screen: poros --version says it
     elif animate and pal.depth not in ("none", "plain") and intro.enabled(out):
         intro.play(out, pal, w, line1, line2)

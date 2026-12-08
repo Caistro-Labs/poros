@@ -39,7 +39,18 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
   checks), or open recent runs. Desktop notifications fire on run end, the CLI uses the active
   Omarchy theme's colors, and `poros machine` names Omarchy in its host line. Inert elsewhere.
   Added "Poros on Omarchy" docs.
+- Update check and `poros update` (`/update` in a session; `poros agents update`): checks PyPI at
+  most once a day in the background and prints one notice line when a newer release is out (never
+  in JSON, pipes, agent runs, CI, or with `POROS_NO_UPDATE_CHECK=1` or `HF_HUB_OFFLINE=1`).
+  `poros update` asks to confirm (unless `--yes`), upgrades via `uv`, `pipx`, or `pip` matching
+  the install, and refuses while a run is active (`--check` prints versions and the command
+  without upgrading); `poros agents version` adds `latest` and `update_available`.
 ### Changed
+- Replaced the `▛▜` text glyph with the Caistro Labs arch, drawn in whole pixels as a two-cell
+  image in terminals that support images (Ghostty, kitty, WezTerm, iTerm2) on Linux and macOS;
+  terminals without image support (Apple Terminal, Alacritty, tmux), pipes, and agent output omit
+  the mark. The Omarchy 4 bar and panel draw the same arch in the theme's color, and Omarchy 3
+  Waybar text drops the glyph.
 - Trimmed the `poros agents` guide from 22 KB to 3.4 KB and moved the full reference to
   `poros agents docs reference`. In an internal check with headless Claude Sonnet on a simulated
   RTX 4090 (6 tasks, 2 runs each; 2 runs of one task voided by the harness in both versions):

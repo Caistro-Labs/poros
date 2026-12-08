@@ -3,9 +3,10 @@ the two paths a model trains on (a Mac, through Metal; Linux, through CUDA).
 
 The SVGs are LobeHub's monochrome icons (MIT, see LICENSE here), one path
 each on a 24 by 24 box; thinkingmachines.svg (the lab's mark, a rounded square) is drawn here
-on the same box, as LobeHub has none. They are drawn in Poros' own inks, never the brands'
-colors, as an image where the terminal shows one (kitty's protocol). A
-terminal without images (Terminal.app) names each lab in words and shows
+on the same box, as LobeHub has none; caistro.svg is Caistro Labs' arch on its 13 by 10 pixel grid,
+Poros' own mark beside its name and on its prompt, drawn in whole pixels. They are drawn in
+Poros' own inks, never the brands' colors, as an image where the terminal shows one
+(kitty's protocol). A terminal without images (Terminal.app) names each lab in words and shows
 the Mac path as Apple's own glyph. Pure Python: the paths are flattened and
 filled even-odd.
 """
@@ -47,9 +48,18 @@ _TOK = re.compile(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\
 
 
 @lru_cache(maxsize=None)
+def _svg(mark: str) -> str:
+    return resources.files(__name__).joinpath(f"{mark}.svg").read_text()
+
+
+@lru_cache(maxsize=None)
 def path(mark: str) -> str:
-    svg = resources.files(__name__).joinpath(f"{mark}.svg").read_text()
-    return " ".join(re.findall(r'<path[^>]*\sd="([^"]+)"', svg))
+    return " ".join(re.findall(r'<path[^>]*\sd="([^"]+)"', _svg(mark)))
+
+
+def box(mark: str) -> Pt:
+    """The mark's viewBox, width and height (from 0 0)."""
+    return tuple(float(v) for v in re.search(r'viewBox="([^"]+)"', _svg(mark))[1].split()[2:])
 
 
 def subpaths(d: str, steps: int = 12) -> List[List[Pt]]:
@@ -208,12 +218,16 @@ def _arc(p0: Pt, rx: float, ry: float, rot: float, large: bool, sweep: bool, p1:
 
 @lru_cache(maxsize=None)
 def coverage(mark: str, w: int, h: int, sub: int = 4) -> Tuple[Tuple[float, ...], ...]:
-    """The mark filled even-odd on a ``w`` by ``h`` grid, centred and kept
-    square: each cell's share covered, 0..1 (``sub`` by ``sub`` samples)."""
+    """The mark filled even-odd on a ``w`` by ``h`` grid, centred at its own
+    shape: each cell's share covered, 0..1 (``sub`` by ``sub`` samples)."""
     polys = subpaths(path(mark))
     edges = [(a, b) for p in polys for a, b in zip(p, p[1:] + p[:1]) if a[1] != b[1]]
-    s = min(w, h) / 24.0
-    ox, oy = (w - 24 * s) / 2, (h - 24 * s) / 2
+    vw, vh = box(mark)
+    s = min(w / vw, h / vh)
+    ox, oy = (w - vw * s) / 2, (h - vh * s) / 2
+    if "crispEdges" in _svg(mark) and s >= 1:  # pixel art (caistro): whole pixels, even at 1x
+        s = max(1, int(s) - int(s) % 2 if s >= 2 else 1)
+        ox, oy = (int(w - vw * s) // 4) * 2, (int(h - vh * s) // 4) * 2
     rows = []
     for y in range(h):
         acc = [0] * w
@@ -278,6 +292,13 @@ def cells(mark: str, st: str, *, image: bool, apple_glyph: bool = False, slot: i
     return [("  ", None)]
 
 
+def forget(mark: str, slot: int) -> str:
+    """What takes a place's kitty image off the screen, where one was sent: erasing the
+    cells under it does not."""
+    ident = _IDS.get((mark, slot)) if protocol() == "kitty" else None
+    return f"\x1b_Ga=d,d=I,i={ident},q=2\x1b\\" if ident else ""
+
+
 def escape(text: str, pal) -> str:
     """The image a placeholder stands for, drawn over the two cells before
     the cursor and the cursor put back after them; nothing in a plain
@@ -294,8 +315,8 @@ def escape(text: str, pal) -> str:
     color = ink(pal, st)
     if proto == "kitty":
         ident = _IDS.setdefault((mark, int(slot)), gpu_image.new_id())  # sent again: replaced
-        px = max(16, min(2 * cw, ch) * 2)  # twice the cell: sharp on retina
-        image = _kitty(_png_cached(mark, px, px, color), ident)
+        # the two cells' own shape, at twice their pixels (sharp on retina): kitty fills them
+        image = _kitty(_png_cached(mark, 2 * cw * 2, ch * 2, color), ident)
     elif proto == "iterm":
         image = gpu_image._iterm(_png_cached(mark, 2 * cw * 2, ch * 2, color), 2)
     else:

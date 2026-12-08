@@ -142,7 +142,7 @@ def test_the_bar_shows_the_live_run_and_nothing_when_none_is(home):
     assert _bar() == {"text": "", "recent": []}
     _run(home / ".poros")
     said = _bar()
-    assert said["text"] == "▛▜ 4/10 · 2.70 · 6.0s" and said["class"] == "running"
+    assert said["text"] == "4/10 · 2.70 · 6.0s" and said["class"] == "running"
     assert said["tooltip"].splitlines()[0].endswith("4/10  eta 6.0s")
     assert {k: said["run"][k] for k in ("step", "total", "eta", "label", "losses")} == {
         "step": 4, "total": 10, "eta": "6.0s", "label": "4/10 · 2.70 · 6.0s",
@@ -165,7 +165,7 @@ def test_a_run_that_ended_stays_on_the_bar_two_minutes(home, ago, shown):
     ended = datetime.now(timezone.utc) - timedelta(seconds=ago)
     runs.update(folder, state="succeeded", finished_at=ended.isoformat(timespec="seconds"))
     said = _bar()
-    assert said["text"] == ("▛▜ trained · 2.70" if shown else "")
+    assert said["text"] == ("trained · 2.70" if shown else "")
     assert said.get("class") == ("succeeded" if shown else None)
     assert said["recent"] == ([] if shown else [{  # on the bar, or else in the panel's list
         "id": folder.name, "name": runs.all_runs()[0].name, "model": "Qwen/Qwen2.5-7B-Instruct",

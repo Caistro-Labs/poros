@@ -276,10 +276,10 @@ def _prompt(readline_active: bool) -> str:
         return "poros > "
     # Same prompt as the raw editor. \001/\002 mark zero-width sequences so
     # readline keeps its column math right.
-    hi, dm, reset = _ui_sgr("hi"), _ui_sgr("dm"), theme.RESET
+    dm, reset = _ui_sgr("dm"), theme.RESET  # no arch: a readline prompt draws no image
     if readline_active:
-        return f"\001{hi}\002▛▜\001{reset}\002 \001{dm}\002❯\001{reset}\002 "
-    return f"{hi}▛▜{reset} {dm}❯{reset} "
+        return f"\001{dm}\002❯\001{reset}\002 "
+    return f"{dm}❯{reset} "
 
 
 def _handle_theme(rest: list[str]) -> None:

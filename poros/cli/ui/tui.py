@@ -2,13 +2,13 @@
 
 The whole session lives on the terminal's second screen:
 
-    ▛▜  home   train 42%   runs                  the tab row: the active tab
+     1 home   2 train 42%   3 runs               the tab row: the active tab
       ━━━━━━──────────────────────────────────   bright and underlined
                                                  the canvas: what the active
       (the start box, a card, a live run ...)    tab holds, cut to fit
                                                  the footer: the composer,
     ──────────────────────────────────────────   its picker, the statusline
-    ▛▜ ❯
+    ❯                                            the arch before it where images draw
     ──────────────────────────────────────────
     RTX 4090 24.0 GB · train.yaml · ~/support-bot
 
@@ -341,7 +341,7 @@ def retell(command: Optional[str]) -> None:
     elif 0 <= t.echo < len(t.lines):
         from poros.cli.session.parts import prompt
 
-        t.lines[t.echo] = prompt() + [(command, "hi")]
+        t.lines[t.echo] = prompt(slot=None) + [(command, "hi")]
         t.title = command.lstrip("/").split()[0] if command.strip() else t.title
 
 
