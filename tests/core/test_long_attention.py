@@ -187,12 +187,15 @@ def test_score_bytes():
 
 CARD_24 = 24564 * 2**20  # an RTX 4090's total memory (23.99 GiB)
 CARD_8 = 8188 * 2**20
+CARD_40 = 40438 * 2**20  # an A100 40 GB's (39.49 GiB)
 
 
 @pytest.mark.parametrize("length,heads,rows,total,kernel", [
-    (8192, 24, 1, CARD_24, "efficient"),  # Qwen3.8-27B on a 24 GB card: 6 GiB > 4.8
+    (8192, 24, 1, CARD_24, "efficient"),  # Qwen3.8-27B on a 24 GB card: 6 GiB > 2.4
     (4096, 24, 1, CARD_24, "math"),  # 1.5 GiB: as it trained (section 3, run a)
-    (2048, 64, 1, CARD_8, "math"),  # a 72B at 2,048 tokens on an 8 GB card: 1 of 1.6
+    (8192, 24, 1, CARD_40, "efficient"),  # the 27B on an A100 40 GB: 6 GiB > 3.9
+    (2048, 64, 1, CARD_8, "efficient"),  # a 72B at 2,048 tokens on an 8 GB card: 1 GiB > 0.8
+    (1536, 64, 1, CARD_8, "math"),  # 0.56 GiB
     (2048, 64, 8, CARD_24, "efficient"),  # eight rows a micro-batch: 8 GiB
     (512, 64, 1, CARD_8, "math"),  # the published lengths: 64 MiB
     (65536, 24, 1, None, "math"),  # total memory unknown
@@ -204,8 +207,8 @@ def test_the_rule(length, heads, rows, total, kernel):
 
 
 def test_a_pair_recipe_counts_both_rows():
-    sft = _cfg(max_seq_length=2048, recipe="sft")
-    dpo = _cfg(max_seq_length=2048, recipe="dpo")
+    sft = _cfg(max_seq_length=1536, recipe="sft")
+    dpo = _cfg(max_seq_length=1536, recipe="dpo")
     assert compute.pass_rows(sft) == 1 and compute.pass_rows(dpo) == 2
     assert compute.attention_choice(sft, heads=64, total_bytes=CARD_8).kernel == "math"
     assert compute.attention_choice(dpo, heads=64, total_bytes=CARD_8).kernel == "efficient"
@@ -660,13 +663,13 @@ def test_the_attention_kernel_takes_the_pass_s_real_rows(monkeypatch):
     backend and two take the efficient kernel: decided on two."""
     from poros.core.config import PorosConfig
 
-    cfg = PorosConfig(model_name_or_path="m", dataset="synthetic", max_seq_length=2**14)
-    # 4 heads x (2**14)^2 x 4 B = 4 GiB a row against a fifth of 24 GB (4.8 GiB)
+    cfg = PorosConfig(model_name_or_path="m", dataset="synthetic", max_seq_length=12288)
+    # 4 heads x 12288^2 x 4 B = 2.25 GiB a row against a tenth of 24 GB (2.4 GiB)
     assert compute.attention_choice(cfg, heads=4, total_bytes=CARD_24).kernel == "math"
     cfg._data_shape = "pairs"
     assert compute.attention_choice(cfg, heads=4, total_bytes=CARD_24).kernel == "efficient"
     _card(monkeypatch)
-    t = _trainer("cuda", max_seq_length=2**14)
+    t = _trainer("cuda", max_seq_length=12288)
     t.compute.install_attention()
     assert t.config.ran_compute["attention"] == "math"
     t.compute.first_pass(2)

@@ -356,10 +356,12 @@ def _moe_expert(cfg: Any, *, cuda: bool, triton: bool, silu_experts: bool,
 
 #: unset, the memory-efficient kernel runs where one fp32 score matrix of a micro-batch would take
 #: more than this share of the GPU's total memory: the math backend holds it with its softmax in
-#: the forward and two more in the backward, beside the block's weights and activations. Total,
-#: not free: the same config on the same card decides the same every time, before the load or
-#: after, streamed or resident, in training, a resume or an eval.
-SCORE_SHARE = 0.2
+#: the forward and two more in the backward (four in all, up to 40% of the card), beside the
+#: block's weights and activations. Total, not free: the same config on the same card decides the
+#: same every time, before the load or after, streamed or resident, in training, a resume or an
+#: eval. Measured: the 27B at 8,192 tokens on an A100 40 GB held 37.9 GB on the math backend at
+#: 0.2, 26.3 GB at 16,384 tokens on the efficient kernel.
+SCORE_SHARE = 0.1
 
 # What a run records (ran_compute's attention_reason) and the refusal of
 # memory_efficient_attention: true where it cannot run.

@@ -86,6 +86,13 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
 - GPU out-of-memory errors from kernels such as Triton (`RuntimeError: Triton Error [CUDA]: out of
   memory` under `path=fast`) are now classified as `E_OOM` (exit 3) instead of `E_INTERNAL`
   (exit 1), so an agent knows to shorten `--seq-len` or change `path`.
+- Lowered the automatic switch from `math` to memory-efficient attention (when
+  `memory_efficient_attention` is unset) from 20% to 10% of GPU memory per fp32 score matrix,
+  updating the pre-check to match. Because `math` holds four copies across forward and backward,
+  in 1.0.2 a Qwen3.8-27B run on a 40 GB A100 peaked at 37.9 GB at `--seq-len 8192` (refused by
+  the pre-check) vs 26.3 GB at 16384; at 8K it now peaks at 19.9 GB. Certified recipes and measured
+  runs are unaffected; runs that now switch may differ slightly from 1.0.2, and resumed runs keep
+  the kernel recorded in their checkpoint.
 
 ## [1.0.2] - 2026-12-04
 
