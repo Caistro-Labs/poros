@@ -1,0 +1,44 @@
+name: Hardware port
+description: Propose support for a new GPU, chip, or backend before starting a pull request.
+labels: [hardware-port]
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Target hardware
+      placeholder: "AMD Radeon RX 7900 XTX 24 GB · 64 GB RAM · Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: stack
+    attributes:
+      label: Software stack
+      description: Driver, ROCm, oneAPI, or other runtime and PyTorch version.
+      placeholder: "ROCm 6.3 · Linux 6.8 · PyTorch"
+    validations:
+      required: false
+  - type: textarea
+    id: plan
+    attributes:
+      label: What you plan to change
+      description: Approach, affected modules, and open questions.
+    validations:
+      required: true
+  - type: dropdown
+    id: access
+    attributes:
+      label: Can you run tests and training on this hardware?
+      options:
+        - "Yes, I own it"
+        - "I have cloud access"
+        - "No"
+    validations:
+      required: true
+  - type: textarea
+    id: machine
+    attributes:
+      label: poros machine output
+      description: Paste the output of `poros machine` if Poros runs on this machine.
+      render: text
+    validations:
+      required: false

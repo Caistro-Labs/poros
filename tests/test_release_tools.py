@@ -519,7 +519,7 @@ def test_repo_rules_dry_run_prints_valid_calls_and_the_real_check_names(tmp_path
     assert [m for m, _, _ in blocks] == ["PATCH", "POST", "POST", "POST", "PUT", "PUT", "PATCH",
                                          "PUT"]
     bodies = [json.loads(b) for _, _, b in blocks if b]
-    assert bodies[0]["pull_request_creation_policy"] == "collaborators_only"  # no outside PRs
+    assert bodies[0]["pull_request_creation_policy"] == "all"  # outside PRs, never merged here
     kept = next(b for b in bodies if b.get("name") == "main: never rewritten")
     assert kept["bypass_actors"] == [] and {r["type"] for r in kept["rules"]} == {
         "deletion", "non_fast_forward"}  # no one, an admin included, rewrites main

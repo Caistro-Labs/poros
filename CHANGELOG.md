@@ -66,6 +66,10 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
   validated); plain `poros arch` description; merged-export errors match other Poros error wording.
 - Colab notebooks: both notebooks stop as soon as a step fails, and their eval and export cells
   pass the run id that the notebook trained rather than `last`.
+- `CONTRIBUTING.md` now welcomes outside pull requests, especially ports to more hardware (AMD
+  GPUs, other GPUs and chips), and explains how accepted PRs land (brought into the source tree,
+  credited, and closed with a link to the commit) and where a port starts in the code; added a
+  "Hardware port" issue form and a PR template asking for tests, `ruff`, and real-hardware logs.
 
 ### Fixed
 - Exports keep the base model's `tokenizer_config.json` (limited to the fields Poros allows at

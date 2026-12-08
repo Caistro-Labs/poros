@@ -66,11 +66,11 @@ call() {
   fi
 }
 
-# 1. Only collaborators can open pull requests: the public files issues, hardware reports and
-# Discussions. Public main takes only the maintainers' export commits, pushed directly: no PRs and
-# no merges, so no merge settings either.
+# 1. Anyone can open a pull request (CONTRIBUTING.md). None is merged on GitHub: public main takes
+# only the maintainers' export commits, pushed directly. An accepted PR is brought into the source
+# tree, credited, and closed with a link, so no merge settings either.
 call PATCH "repos/$repo" "$(jq -n '{
-  pull_request_creation_policy: "collaborators_only"
+  pull_request_creation_policy: "all"
 }')"
 
 # 2. Discussions on (gh's own flag; the REST description has no field for it).
