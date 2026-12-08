@@ -426,6 +426,14 @@ def test_a_gated_repo_is_a_login_to_do_not_a_bug_to_report():
     assert _error_code(OSError("something else")) == "E_INTERNAL"
 
 
+def test_a_kernel_out_of_memory_is_e_oom():
+    """path=fast's Triton kernel says it in a RuntimeError, not torch's OutOfMemoryError."""
+    from poros.cli.errors import _error_code
+
+    assert _error_code(RuntimeError("Triton Error [CUDA]: out of memory")) == "E_OOM"
+    assert _error_code(RuntimeError("something else")) == "E_INTERNAL"
+
+
 @pytest.mark.cuda_host  # a Mac's machine lists the models it trains, not the registry's rows
 def test_machine_lists_the_validated_moe_families_too():
     from poros.core.arch_registry import validated_arch_types

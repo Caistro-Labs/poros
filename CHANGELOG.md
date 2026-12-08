@@ -17,7 +17,8 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
   `~/.agents/skills/poros` (`poros agents skill install --overwrite` replaces an edited copy,
   leaving `--force` for starting a run the memory check refused). The repo also ships the skill for
   the Claude Code plugin marketplace and `npx skills add`; when needed, the skill asks before
-  installing Poros with `uv tool install --python 3.12 poros-train`.
+  installing Poros (`uv tool install --python 3.12 poros-train`) or upgrading an older install when
+  `train --check` is refused (`uv tool upgrade poros-train` or `pip install -U poros-train`).
 - `poros chat <run>` and `poros agents chat` (`poros.chat.v1`): talk to a trained run, with
   `--prompt` for one answer and `--compare` to show the base model's answer beside it.
 - Serving commands printed after every export: vLLM (adding `--max-lora-rank` when rank exceeds 16)
@@ -82,6 +83,9 @@ CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop i
   `docs/install.md` covering each error and unsupported Intel / macOS 13 machines.
 - A merged export on a Mac prints no torch "Redirects are currently not supported" warning.
 - Dependencies: `filelock` 4.3 or newer is now required (older versions have security advisories).
+- GPU out-of-memory errors from kernels such as Triton (`RuntimeError: Triton Error [CUDA]: out of
+  memory` under `path=fast`) are now classified as `E_OOM` (exit 3) instead of `E_INTERNAL`
+  (exit 1), so an agent knows to shorten `--seq-len` or change `path`.
 
 ## [1.0.2] - 2026-12-04
 

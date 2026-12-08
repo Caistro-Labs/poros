@@ -14,6 +14,7 @@ If `poros agents version` fails, ask before installing: `uv tool install --pytho
 1. `poros agents machine`: `verdict`, and `reason` if not ready.
 2. `poros agents data FILE`: if `trains_as_is` is false, run `poros agents data FILE --fix`.
 3. `poros agents train MODEL --data FILE --check`: `fits`, `download_gib`; starts nothing.
+   `--check` refused: ask, then `uv tool upgrade poros-train` or `pip install -U poros-train`.
 4. `poros agents train MODEL --data FILE`: returns `run` id at once.
 5. `poros agents run watch RUN --wait 30`: repeat while `state` is `running`; show `card`.
    If `eta_s` exceeds 600, report time left and stop polling unless asked to wait.

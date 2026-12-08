@@ -23,8 +23,9 @@ def _error_code(exc: Exception) -> str:
     if isinstance(exc, PorosError):
         return exc.code
     name, module = type(exc).__name__, type(exc).__module__
-    if name == "OutOfMemoryError":  # torch.cuda.OutOfMemoryError, torch-free check
-        return "E_OOM"
+    if name == "OutOfMemoryError" or (isinstance(exc, RuntimeError)
+                                      and "out of memory" in str(exc).lower()):
+        return "E_OOM"  # torch's own (a torch-free check), or a kernel's words (Triton, cuBLAS)
     if (hub := _hub_code(exc)) is not None:
         return hub
     if isinstance(exc, ImportError):
