@@ -199,7 +199,10 @@ def test_each_card_title_keeps_its_own_arch(monkeypatch):
     """Two cards in the scrollback: the second title's image must not replace the first's
     (kitty takes an id sent again off the screen), and a card redrawn keeps its own place."""
     _images(monkeypatch, True)
-    slot = lambda line: next(t for t, st in c.titled(line) if st == "raw").rsplit(":", 1)[1]
+
+    def slot(line):
+        return next(t for t, st in c.titled(line) if st == "raw").rsplit(":", 1)[1]
+
     first, second = c.event("Machine"), c.event("Models", "3 fit")
     assert slot(first) != slot(second)
     assert slot(first) == slot(c.event("Machine", "refreshed"))  # the same card, drawn again
