@@ -37,6 +37,7 @@ from poros.core.env import under_agent
 from poros.core.errors import error_to_keep
 
 TERMINAL = ("succeeded", "failed", "cancelled")
+ENDED = {"succeeded": "trained", "cancelled": "stopped", "failed": "failed"}  # how each is said
 
 
 def home() -> Path:
@@ -136,6 +137,10 @@ def update(run_dir: Path, **fields: Any) -> dict:
     status = json.loads((run_dir / "status.json").read_text())
     status.update(fields, error=error_to_keep(fields.get("error", status.get("error"))))
     write_json(run_dir / "status.json", status)
+    if fields.get("state") in TERMINAL:
+        from poros import omarchy
+
+        omarchy.ended(run_dir.name, fields["state"])
     return status
 
 

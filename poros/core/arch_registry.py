@@ -201,15 +201,15 @@ _ARCHITECTURES: Dict[str, ArchSpec] = {
     ),
     "qwen4_moe": ArchSpec(
         "qwen4_moe", "validated", "0.00e+00",
-        "Qwen4 MoE (30 Gated DeltaNet + 10 QSA layers, 4-stream hyper-connections, zero-VRAM "
-        "PLE engram, 256 routed experts + shared expert), text only through poros.moe.qwen4: "
-        f"Qwen4-35B-A3B: {QWEN4_EVIDENCE}",
+        "Qwen4 MoE via poros.moe with Poros's own text decoder: drops the vision tower and "
+        "draft head, and reads the per-layer embedding table from disk instead of GPU memory. "
+        f"Qwen4-35B-A3B-FP8 (whole): {QWEN4_EVIDENCE}",
         entry="moe",
     ),
     "qwen4_moe_text": ArchSpec(
         "qwen4_moe_text", "validated", "0.00e+00",
         "Text decoder of the qwen4_moe wrapper: what model.config says once loaded. "
-        f"Qwen4-35B-A3B: {QWEN4_EVIDENCE}",
+        f"Qwen4-35B-A3B-FP8 (whole): {QWEN4_EVIDENCE}",
         entry="moe",
     ),
 }

@@ -89,9 +89,8 @@ def test_bf16_runs_from_ampere_and_is_refused_before_with_the_remedy(monkeypatch
     # this GPU is not supported (cli-contract.md: exit 4), not a config to edit
     assert e.value.code == "E_GPU_UNSUPPORTED" and EXIT_CODES[e.value.code] == 4
     remedy = e.value.info.remediation
-    assert remedy.startswith("Train on a supported GPU")
-    assert "Not a supported target, and not bitwise" in remedy and "torch_dtype: float16" in remedy
-    card.check(_cfg(torch_dtype="float16"))  # the remedy runs
+    assert remedy == card.GPU_FIX and "an L4 or A100 runtime" in remedy  # the fix, by name
+    assert "float16" not in remedy and "--force" not in remedy  # no opt-in the docs never name
 
 
 def test_from_pretrained_refuses_bf16_on_turing_before_any_download(monkeypatch):

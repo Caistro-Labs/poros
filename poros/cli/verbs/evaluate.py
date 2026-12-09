@@ -355,8 +355,8 @@ def _ready(cfg, ctx: Context) -> None:
     import torch
 
     if not torch.cuda.is_available():
-        raise Refusal("E_NO_CUDA", "No GPU", "eval streams the run's base on a CUDA GPU, "
-                      "and none is here", fix="poros machine", note="inspects this machine")
+        raise Refusal("E_NO_CUDA", "No GPU", "the run's base streams on a CUDA GPU; none found",
+                      fix="poros machine", note="inspects this machine")
 
 
 def _checkpoint(a: EvalAction) -> str:

@@ -7,7 +7,8 @@ from poros.cli import registry
 
 NAMES = {c.name for c in registry.COMMANDS}
 # The words of the shell and the session that are not commands of their own.
-SHELL_ONLY = {"help", "theme", "version", "clear", "quit", "settings", "share", "exit"}
+SHELL_ONLY = {"help", "theme", "version", "clear", "quit", "settings", "share", "exit",
+              "keybindings"}
 
 
 def test_every_typer_command_is_registered_and_none_more():

@@ -115,8 +115,12 @@ def test_the_mark_and_the_composer_carry_the_brand_on_any_ground(monkeypatch):
 
     _terminal(monkeypatch, None, None)
     pal = resolve(depth="truecolor")
+    from poros.cli.ui import logos
+
+    monkeypatch.setenv("POROS_IMAGES", "kitty")
+    monkeypatch.setenv("POROS_FORCE_COLOR", "1")
     out = render([sm.parts.prompt()], pal)
-    assert "38;2;255;107;53m▛▜" in out  # the arch mark in the accent
+    assert "\x1b_Ga=T" in out and logos.ink(pal, "a") == (255, 107, 53)  # the arch, in the accent
     assert "\x1b[2m" not in out  # nothing in the composer is faint
 
 

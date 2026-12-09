@@ -860,21 +860,21 @@ class _Checkpointing(_TrainerState):
         export`. A tokenizer that cannot be loaded (e.g. offline) is skipped
         with a warning rather than failing the whole save.
         """
+        from poros.core.tokenizer import TokenizerRefused, load_tokenizer, save
+
         if self._tokenizer is not None:
             try:
-                self._tokenizer.save_pretrained(str(out_path))
+                save(self._tokenizer, out_path)
                 return
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Could not save cached tokenizer: %s", exc)
-        from poros.core.tokenizer import TokenizerRefused, load_tokenizer
-
         try:
             tok = load_tokenizer(
                 self.config.model_name_or_path,
                 revision=self.config.model_revision,
                 trust_remote_code=self.config.trust_remote_code,
             )
-            tok.save_pretrained(str(out_path))
+            save(tok, out_path)
         except TokenizerRefused:  # no tokenizer that could not be had: the run says so, and stops
             raise
         except Exception as exc:  # noqa: BLE001

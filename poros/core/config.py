@@ -156,7 +156,7 @@ CHUNKED_SOFTCAP_LOSS_TEXT = (
 MEMORY_EFFICIENT_ATTENTION_TEXT = (
     "Dense models on CUDA: use the memory-efficient attention kernel instead of building a [heads, "
     "tokens, tokens] score matrix. null (default): enabled in deterministic mode when the math "
-    "backend's score matrix at max_seq_length would exceed 20% of total GPU memory "
+    "backend's score matrix at max_seq_length would exceed 10% of total GPU memory "
     "(poros.core.compute.attention_choice), otherwise off; true: require it (refused off CUDA, "
     "without SDPA, or with attention dropout or a soft cap); false: keep the math backend in "
     "deterministic mode (when deterministic is false, torch still chooses the SDPA kernel). Chosen "

@@ -15,9 +15,13 @@ machine. Show me the machine check and the recipe you pick before you start, and
 download, overwrite or forced run.
 ```
 
-The guide tells the agent every command, the JSON each one returns, and how to act on a question or
-an error. An agent working in a clone of the repository also reads `AGENTS.md` at its root. The
-agent can read this page itself with `poros docs agents`.
+The guide covers the 7-command workflow (including `train --check` and `chat`), how to act on a
+question or an error, and points to `poros agents docs reference` for every command and schema. An
+agent working in a clone of the repository also reads `AGENTS.md` at its root. The agent can read
+this page itself with `poros docs agents`.
+
+Run `poros agents skill install` to write the Poros skill to `~/.claude/skills/poros` and
+`~/.agents/skills/poros`.
 
 ## What the agent reads
 
@@ -27,7 +31,7 @@ returns its id at once instead of holding the shell.
 
 | What | Where | Tells the agent |
 |---|---|---|
-| The guide | `poros agents` | every command, its result's schema, the rules |
+| The guide | `poros agents` | the 7-command workflow and rules (`poros agents docs reference` has every command and schema) |
 | A result | stdout, one `poros.<name>.v1` object | what happened; `next` is the command to run after it |
 | Its schema | `poros agents schema <name>` | every field a result can hold |
 | A question | `poros.needs_input.v1`, exit 2 | what Poros needs to know; each choice carries the `command` that answers it |

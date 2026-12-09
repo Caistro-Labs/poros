@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ from poros.cli import contract
 from poros.cli.schemas import OUTPUTS, RESULTS, JobOutput, result_schema
 from poros.cli.verbs import agents
 from tests.cli.test_agents import _a_run, _exportable, _poros, _scored
+from tests.conftest import checkout_env
 
 jsonschema = pytest.importorskip(
     "jsonschema", reason="the [dev] extra installs it: pip install jsonschema")
@@ -150,8 +153,12 @@ def _train(home):
             agent("train", "qwen2.5-0.5b-instruct", "--data", "nope.jsonl"),
             agent("train", "qwen2.5-0.5b-instruct", "--data", "odd.jsonl"),  # a row a run fails at
             agent("train", "gpt2", "--data", "d.jsonl"),
-            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--step", "3")]
-    assert _schemas(*outs) == {"poros.train.v1", "poros.needs_input.v1", "poros.error.v1"}
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--step", "3"),
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--check"),
+            agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--seq-len", "32768",
+                  "--check")]
+    assert _schemas(*outs) == {"poros.train.v1", "poros.needs_input.v1", "poros.error.v1",
+                               "poros.train_check.v1"}
     return outs
 
 
@@ -285,12 +292,20 @@ def _eval(home):
     return outs
 
 
+def _chat(home):
+    done = agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--steps", "3")
+    outs = [agent("chat", done["run"], "--prompt", "hi"), agent("chat", "nope"),
+            agent("chat", done["run"], "--prompt", " ")]
+    assert _schemas(*outs) == {"poros.error.v1"}  # a preview trains no weights to talk to
+    return outs
+
+
 def _recipes(home):
     done = agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--steps", "3")
     listed = agent("recipes")
     saved = agent("recipes", "save", done["run"])
     return [listed, saved, agent("recipes"), agent("recipes", "show", "nope"),
-            agent("recipes", "show", agent("recipes")["setups"][0]["name"])]
+            agent("recipes", "show", agent("recipes")["setups"][0]["key"])]
 
 
 def _arch(home):
@@ -322,6 +337,34 @@ def _schema(home):
     return [agent("schema", "zzzz")]
 
 
+def _skill_install(home):
+    installed = agent("skill", "install")
+    (home / "me" / ".agents" / "skills" / "poros" / "SKILL.md").write_text("mine")
+    return [installed, agent("skill", "install"), agent("skill", "install", "--overwrite")]
+
+
+def _update(home):
+    """PyPI faked to say 99.0 and the upgrade to succeed: the question, the update, and the
+    refusal while a run is going."""
+    fake = ("import poros.cli.commands.update as u\nu.latest_release = lambda: '99.0'\n"
+            "u._upgrade = lambda argv: 0\nfrom poros.cli.main import cli; cli()")
+
+    def said(*args):
+        proc = subprocess.run([sys.executable, "-P", "-c", fake, "agents", "update", *args],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              env=checkout_env())
+        return held(proc.stdout, " ".join(("agents update", *args)))
+
+    outs = [said(), said("--yes")]
+    _, lock = _a_job(home, "20261105-090000-aaaa", "running")
+    try:
+        outs.append(said("--yes"))
+    finally:
+        lock.close()
+    assert _schemas(*outs) == {"poros.needs_input.v1", "poros.update.v1", "poros.error.v1"}
+    return outs
+
+
 SHAPES = {
     "version": _version, "machine": _machine, "model list": _model_list,
     "data": _data, "train": _train, "run list": _run_list, "run info": _run_info,
@@ -330,7 +373,8 @@ SHAPES = {
     "checkpoint info": _checkpoint_info, "checkpoint download": _checkpoint_download,
     "checkpoint delete": _checkpoint_delete, "checkpoint storage": _checkpoint_storage,
     "export": _export, "eval": _eval, "recipes": _recipes, "arch": _arch, "prove": _prove,
-    "docs": _docs, "schema": _schema,
+    "docs": _docs, "schema": _schema, "chat": _chat, "skill install": _skill_install,
+    "update": _update,
 }
 
 

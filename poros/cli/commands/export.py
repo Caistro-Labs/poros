@@ -474,6 +474,11 @@ def export(
                     revision=cfg.model_revision,
                     expert_codec=cfg.moe_expert_format,  # the run's record, never the environment
                 )
+                kept = adapter_dir / "tokenizer.json"  # a base fetched without one: the run's
+                if kept.exists() and not (out_path / kept.name).exists():
+                    import shutil
+
+                    shutil.copyfile(kept, out_path / kept.name)
                 act.done([])
         except Exception as exc:
             _friendly_error(exc)
@@ -524,15 +529,14 @@ def export(
 
         # Save the tokenizer alongside the weights so the directory is directly
         # loadable by transformers / vLLM / TGI without a separate fetch.
-        from poros.core.tokenizer import TokenizerRefused, load_tokenizer
+        from poros.core import tokenizer as tokenizers
 
         try:
-            tok = load_tokenizer(
+            tokenizers.save(tokenizers.load_tokenizer(
                 cfg.model_name_or_path, revision=cfg.model_revision,
                 trust_remote_code=cfg.trust_remote_code,
-            )
-            tok.save_pretrained(str(out_path))
-        except TokenizerRefused:
+            ), out_path)
+        except tokenizers.TokenizerRefused:
             raise
         except Exception as tok_exc:  # noqa: BLE001
             tok_ok = False

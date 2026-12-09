@@ -48,7 +48,7 @@ capture() {  # name theme cols rows argv...
   [ "$theme" = dark ] && ink=236,236,234 ground=22,22,22
   (cd "$WORK/home/finetune" && "$SHOTS_PYTHON" "$HERE/capture.py" --python "$POROS_PYTHON" \
     --cols "$cols" --rows "$rows" --ink "$ink" --ground "$ground" --settle 4 --timeout 60 \
-    --env HOME="$WORK/home" --out "$WORK/$name-$theme.json" -- "$@" >/dev/null)
+    --env HOME="$WORK/home" POROS_IMAGES=1 --out "$WORK/$name-$theme.json" -- "$@" >/dev/null)
 }
 
 for theme in light dark; do

@@ -527,6 +527,11 @@ def _peft_plan(adapter_dir: Path, state: Dict[str, torch.Tensor], skeleton: nn.M
         validate_peft_adapter_state(wrapped, state, str(adapter_dir))
     except RuntimeError as exc:
         raise PorosExportError(str(exc)) from exc
+    except ImportError as exc:  # Colab ships torchao 0.10: PEFT refuses it on a bf16 base
+        if "torchao" not in str(exc):
+            raise
+        raise PorosExportError("PEFT refuses the installed torchao (Poros does not use it)",
+                               remediation="pip uninstall -y torchao") from exc
     scaling = lcfg.lora_alpha / (math.sqrt(lcfg.r) if lcfg.use_rslora else lcfg.r)
     prefix = "base_model.model."
     plan = _Plan({}, {}, scaling, "peft")

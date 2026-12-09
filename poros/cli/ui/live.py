@@ -7,8 +7,8 @@ On ``close`` the surface is erased and replaced by whatever the caller prints
 last, so nothing half-drawn is left in scrollback.
 
 Not a TTY (CI, pipes, ``TERM=dumb``) or ``POROS_NO_ANIM``: there is no
-surface. ``print`` writes plain lines, and ``update`` writes one heartbeat line
-at most every ``heartbeat_s`` seconds.
+surface. ``print`` writes plain lines, and a heartbeat line is written at most, and
+at least, every ``heartbeat_s`` seconds (``update`` may write it sooner).
 """
 
 from __future__ import annotations
@@ -186,6 +186,9 @@ class Live:
 
     def start(self) -> None:
         if not self.live:
+            if self.heartbeat:  # a pipe or a notebook: a beat between updates too
+                self._thread = threading.Thread(target=self._beats, name="poros-beat", daemon=True)
+                self._thread.start()
             return
         self._write(_HIDE)
         atexit.register(self._restore)
@@ -247,11 +250,12 @@ class Live:
         if self.live:
             self._draw()
             return
-        now = time.monotonic()
-        if self.heartbeat and now - self._last_beat >= self.heartbeat_s:
-            self._last_beat = now
-            self._write(self.heartbeat(self._frame) + "\n")
-            self._flush()
+        with self._lock:
+            now = time.monotonic()
+            if self.heartbeat and now - self._last_beat >= self.heartbeat_s:
+                self._last_beat = now
+                self._write(self.heartbeat(self._frame) + "\n")
+                self._flush()
 
     # -- internals ---------------------------------------------------------
 
@@ -267,6 +271,14 @@ class Live:
                 self.live = False
                 self._restore()
                 return
+
+    def _beats(self) -> None:
+        """Not a TTY: a heartbeat at least every ``heartbeat_s``, also through a download, a load
+        or a step longer than that, which no update marks; the first after ``heartbeat_s``."""
+        began = time.monotonic()
+        while not self._stop.wait(1.0):
+            if time.monotonic() - max(began, self._last_beat) >= self.heartbeat_s:
+                self.update()
 
     def _draw(self, locked: bool = False, before: Sequence[Line] = ()) -> None:
         """Repaint without ever blanking: climb to the surface's first row,

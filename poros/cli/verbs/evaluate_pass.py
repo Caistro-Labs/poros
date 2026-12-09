@@ -556,9 +556,9 @@ def prompts(rows: Rows, n: int) -> List[Ask]:
 
 
 def answers(trainer: Any, asked: List[Ask], end: Optional[int],
-            eos: Optional[int] = None) -> List[List[int]]:
+            eos: Optional[int] = None, most: int = MOST_NEW) -> List[List[int]]:
     """Each prompt's greedy answer through the run's own forward, a token at a time, to its
-    end-of-turn token, the end of text, ``MOST_NEW`` tokens or the run's length. Padded to the
+    end-of-turn token, the end of text, ``most`` new tokens or the run's length. Padded to the
     run's length on a Mac (the one length its memory was measured at), else to a multiple of 128,
     on the right, so no position moves."""
     import torch
@@ -574,7 +574,7 @@ def answers(trainer: Any, asked: List[Ask], end: Optional[int],
         with torch.no_grad():
             for ask in asked:
                 ids, said = list(ask.prompt), []
-                for _ in range(MOST_NEW):
+                for _ in range(most):
                     n = len(ids)
                     if n >= length:
                         break

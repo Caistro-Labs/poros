@@ -19,7 +19,7 @@ from typing import Callable, Optional, Sequence, Union
 
 from poros import __version__, runs
 from poros.cli import contract, questions
-from poros.cli.schemas import CheckpointsOutput, Output, VersionOutput
+from poros.cli.schemas import CheckpointsOutput, Output, SkillOutput, VersionOutput
 from poros.cli.ui.text import Line, S
 from poros.cli.verbs import checkpoints
 from poros.core.errors import EXIT_CODES
@@ -86,7 +86,17 @@ def _show(result: Output, view: Callable[[Output, int], list[Line]]) -> int:
 
 def _version(rest: Sequence[str]) -> int:
     _read(rest, most=0)
-    return _show(VersionOutput(version=__version__), lambda r, w: [[S(f"poros {r.version}", "tx")]])
+    from poros.cli.commands import update
+
+    return _show(VersionOutput(version=__version__, **update.known()),
+                 lambda r, w: [[S(f"poros {r.version}", "tx")]])
+
+
+def _update(rest: Sequence[str]) -> int:
+    _, said = _read(rest, switches=("--yes",), most=0)
+    from poros.cli.commands import update
+
+    return _show(update.run(yes="--yes" in said), update.view)
 
 
 def _model_list(rest: Sequence[str]) -> int:
@@ -178,6 +188,30 @@ def _checkpoint_storage(rest: Sequence[str]) -> int:
     return _show(checkpoints.storage(), checkpoints.view)
 
 
+def _skill_install(rest: Sequence[str]) -> int:
+    """The skill, as this version ships it, where Claude Code (~/.claude/skills) and other agents
+    (~/.agents/skills) read one. A copy someone edited is replaced only with --overwrite (as
+    elsewhere: --force means a run the check refused)."""
+    from importlib import resources
+    from pathlib import Path
+
+    _, said = _read(rest, switches=("--overwrite",), most=0)
+    shipped = resources.files("poros").joinpath("agent_docs", "skills", "poros")
+    text = shipped.joinpath("SKILL.md").read_text(encoding="utf-8")
+    targets = [Path.home() / home / "skills" / "poros" / "SKILL.md" for home in (".claude",
+                                                                                ".agents")]
+    edited = [t for t in targets if t.is_file() and t.read_text(encoding="utf-8") != text]
+    if edited and "--overwrite" not in said:
+        raise Refusal("E_USAGE", "Skill modified", f"{edited[0]} differs from this version's skill",
+                      fix="poros agents skill install --overwrite", note="replaces it")
+    for target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    snippet = shipped.joinpath("AGENTS-snippet.md").read_text(encoding="utf-8")
+    return _show(SkillOutput(wrote=[str(t) for t in targets], agents_md=snippet),
+                 lambda r, w: [[S("wrote ", "dm"), S(path, "tx")] for path in r.wrote])
+
+
 # Each result this table names, as `schema` prints it: the verbs' own, past poros.cli.schemas's.
 
 
@@ -212,7 +246,9 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
                    _model_list),
     "data": ("<PATH> [--convert] [--fix [-o FILE]]",
              "what a file trains; --convert writes csv as chats, --fix a clean copy", "data"),
-    "train": ("<MODEL> --data <DATA> [--wait]", "fine-tune: a run id at once, or --wait", "train"),
+    "train": ("<MODEL> --data <DATA> [--wait|--check]",
+              "fine-tune: run id, or --wait; --check checks readiness without starting",
+              "train"),
     "run list": ("[--limit N]", "the runs, newest first (default 20, 0 for all)", _run_list),
     "run info": ("<RUN_ID>", "one run", "runs"),
     "run watch": ("<RUN_ID> [--wait N] [--frame]",
@@ -239,9 +275,15 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
     "arch": ("[try] <MODEL>", "what any model would take, from its config", "arch"),
     "prove": ("[<MODEL>|<RECEIPT>] [--unvalidated]",
               "streamed against resident, bit for bit; a new family's GPU gates", "prove"),
+    "chat": ("[<RUN>] --prompt TEXT [--compare]",
+             "answer one prompt from a run; --compare adds the base", "chat"),
     "docs": ("[<TOPIC> [<WORDS>]]", "Poros's docs from this install, offline; words: one section",
              "docs"),
     "schema": ("[NAME]", "a result's JSON Schema, or events.jsonl's; alone, the names", _schema),
+    "skill install": ("[--overwrite]", "write skill to ~/.claude/skills and ~/.agents/skills",
+                      _skill_install),
+    "update": ("[--yes]", "update Poros to the latest release; asks unless --yes",
+               _update),
 }
 # What a verb's page says that means nothing under this command: its flags, and whole lines.
 _NOT_HERE = {"train": ("--detach", "In a terminal"),
@@ -319,7 +361,7 @@ _REMOVED = {"fit": ("poros agents recipes",
                     "the runs measured on the release, machine by machine")}
 # What changes something: never offered as the closest spelling of another word.
 _CHANGES = {"train", "run stop", "run continue", "run report", "checkpoint download",
-            "checkpoint delete", "export", "recipes", "prove"}
+            "checkpoint delete", "export", "recipes", "prove", "skill install", "update"}
 
 
 def _command(argv: Sequence[str]) -> tuple[str, list[str]]:
@@ -392,7 +434,7 @@ def _verb(name: str, verb: str, rest: list[str], json_out: bool) -> list[str]:
         if "--wait" in rest:
             rest = [r for r in rest if r != "--wait"]
             contract.keep_waiting()
-        elif not simulate.enabled():  # a simulated run is foreground only
+        elif not simulate.enabled() and "--check" not in rest:  # simulated: foreground only
             rest = [*rest, "--detach"]
     return [*verb.split(), *rest, *(["--json"] if json_out else [])]
 

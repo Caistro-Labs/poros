@@ -63,14 +63,14 @@ def test_the_card_is_two_narrow_rows_of_plain_text(home):
     _run(home)
     out = runs_live.snapshot(_one(), card_gib=24.0)
     # the model whole: an Instruct run's card never names the base
-    assert out.card == ["▛▜ Qwen2.5-7B-Instruct  ━━━━━━──────────  4/10  eta 6.0s",
+    assert out.card == ["Qwen2.5-7B-Instruct  ━━━━━━──────────  4/10  eta 6.0s",
                         "   loss 3.00 █▆▃▁ 2.70 · peak 5.6/24.0 GiB"]
 
 
 def test_the_frame_is_the_run_card_with_its_line_unbroken(home):
     _run(home, steps=10)
     out = runs_live.snapshot(_one(), frame=True, card_gib=24.0)
-    assert out.frame[:2] == ["▛▜ Step 10 of 10 · 100%", "   Qwen2.5-7B-Instruct"]
+    assert out.frame[:2] == ["Step 10 of 10 · 100%", "   Qwen2.5-7B-Instruct"]
     axis = next(i for i, r in enumerate(out.frame) if r.split() == ["1", "5", "10"])
     curve = [r[8:] for r in out.frame[3:axis]]
     assert set("".join(curve)) <= set(" ─╮╰╯╭│○")  # a line in plain text: no fill to fade
@@ -188,7 +188,7 @@ def _ended(home, losses, gap_after=None):
 def test_the_frames_title_gives_the_training_time_not_the_pause(home):
     _ended(home, [3.0 - i / 10 for i in range(10)], gap_after=4)
     out = runs_live.snapshot(_one(), frame=True)
-    assert out.frame[0] == "▛▜ Trained · 10 steps · 10s"  # ten steps of a second, the hour out
+    assert out.frame[0] == "Trained · 10 steps · 10s"  # ten steps of a second, the hour out
     assert out.elapsed_s > 3600  # the wall time stays in its own field
 
 

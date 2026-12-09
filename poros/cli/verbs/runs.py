@@ -455,9 +455,8 @@ def view(result: Output, w: int) -> list[Line]:
     from poros.cli import views
     from poros.cli.verbs.runs_live import RunLiveOutput
 
-    if isinstance(result, RunLiveOutput):  # the text an agent shows, the mark in the bright tier
-        rows = result.frame or result.card
-        return [[S(r[:2], "hi"), S(r[2:])] if r.startswith("▛▜") else [S(r, "tx")] for r in rows]
+    if isinstance(result, RunLiveOutput):  # the text an agent shows
+        return [[S(r, "tx")] for r in result.frame or result.card]
     if isinstance(result, CheckpointsOutput):  # the agent's table: one view of a checkpoint
         from poros.cli.verbs import checkpoints
 

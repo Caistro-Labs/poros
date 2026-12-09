@@ -158,8 +158,10 @@ def test_check_says_why_and_what_next_as_train_and_arch_do(tmp_path, config, say
     assert obj["next"] == ([f"poros arch try {tmp_path}"] if trains else []), obj
     shown = _poros("check", str(tmp_path)).stdout
     assert ("--unvalidated" in shown) is trains, shown
-    if trains:  # the validated list names every family that trains, MoE ones too
-        assert "qwen3_moe" in shown and "qwen2" in shown
+    if trains:  # what Poros trains, by name, MoE ones too, and never as model_type names
+        from poros.preflight.arch import FAMILIES_SAID
+
+        assert FAMILIES_SAID in shown and "qwen3_moe" not in shown
 
 
 def test_check_offers_a_dense_roadmap_target_the_any_model_ladder(tmp_path):
@@ -422,6 +424,14 @@ def test_a_gated_repo_is_a_login_to_do_not_a_bug_to_report():
 
     assert _error_code(OSError("You are trying to access a gated repo.")) == "E_HUB_AUTH"
     assert _error_code(OSError("something else")) == "E_INTERNAL"
+
+
+def test_a_kernel_out_of_memory_is_e_oom():
+    """path=fast's Triton kernel says it in a RuntimeError, not torch's OutOfMemoryError."""
+    from poros.cli.errors import _error_code
+
+    assert _error_code(RuntimeError("Triton Error [CUDA]: out of memory")) == "E_OOM"
+    assert _error_code(RuntimeError("something else")) == "E_INTERNAL"
 
 
 @pytest.mark.cuda_host  # a Mac's machine lists the models it trains, not the registry's rows

@@ -115,6 +115,10 @@ def write_status(job_dir: Path, /, **fields: Any) -> None:
     if "error" in fields:
         status["error"] = error_to_keep(fields["error"])
     write_bytes_atomic(path, json.dumps(status, indent=1).encode(), sync=True)  # never a link
+    if fields.get("state") in TERMINAL:
+        from poros import omarchy
+
+        omarchy.ended(job_dir.name, fields["state"])
 
 
 def error(code: str, message: str, hint: str = "") -> dict:

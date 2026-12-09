@@ -38,6 +38,7 @@ import os
 import re
 import shlex
 import stat
+from collections import Counter
 from pathlib import Path
 from typing import ClassVar, Literal, Optional
 
@@ -67,11 +68,12 @@ from poros.preflight.data import (
     _Unread,
 )
 
-# What a row does in a run, from the checks `problems` says in words: ``fails`` a run stops at it,
-# ``dropped`` the trainer leaves it out, ``converted`` it trains as a chat, ``empty_answer`` it
-# trains the model to say nothing, ``identical`` a pair's chosen and rejected are the same, so it
-# teaches nothing, ``cut`` its answer starts past the longest length train picks.
 IssueKind = Literal["fails", "dropped", "converted", "empty_answer", "identical", "cut"]
+# What a row does in a run, from the checks `problems` says in words
+KINDS = ("fails: a run stops at it; dropped: the trainer leaves it out; converted: it trains as a "
+         "chat; empty_answer: it trains the model to say nothing; identical: a pair's chosen and "
+         "rejected are the same, so it teaches nothing; cut: its answer starts past the longest "
+         "length train picks")
 
 
 class DataAction(Action):
@@ -90,9 +92,9 @@ class DataAction(Action):
 class Issue(BaseModel):
     """One row `problems` names, as data: its number, what it does in a run, and why."""
 
-    row: int  # in a .jsonl, its line
-    kind: IssueKind
-    why: str  # what `problems` says of it
+    row: int = Field(description="row number (line in .jsonl)")
+    kind: IssueKind = Field(description=KINDS)
+    why: str = Field(description="reason from problems")
 
 
 class DataOutput(Output):
@@ -107,6 +109,7 @@ class DataOutput(Output):
     problems: list[str] = []  # rows that cannot train, by number
     issues: list[Issue] = []  # the same rows as data, the first LISTED of them
     issues_more: Optional[int] = None  # how many rows past those `issues` lists
+    counts: dict[IssueKind, int] = Field({}, description="issue counts by kind")
     converted: Optional[str] = None  # --convert: the file it wrote
     converted_rows: Optional[list[str]] = None  # --fix: rows made the file's shape, data's reason
     wrote: Optional[str] = None  # --fix: the clean copy
@@ -374,7 +377,7 @@ def run(action: DataAction, ctx: Context) -> DataOutput:
                      samples=samples, problems=problems[:5] + more,
                      issues=[Issue(row=n, kind=k, why=w) for n, k, w in checked.issues[:LISTED]],
                      issues_more=len(checked.issues) - LISTED if len(checked.issues) > LISTED
-                     else None)
+                     else None, counts=Counter(kind for _, kind, _ in checked.issues))
     if action.convert and shape in ("convertible", "text") and (
             path.suffix != ".jsonl" or shape == "convertible"):
         # Next to a file, and in a folder, not beside it.

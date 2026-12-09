@@ -168,7 +168,45 @@ def test_paths_are_never_truncated():
 
 def test_welcome_drops_items_to_fit():
     line = c.welcome("poros", "Qwen/Qwen3-30B-A3B-Instruct-2507", "RTX 4090 24.0 GB", max_width=50)
-    assert width(line) <= 50 and plain(line).startswith("▛▜ poros v")
+    assert width(line) <= 50 and plain(line).startswith("poros v")
+
+
+def _images(monkeypatch, on: bool) -> None:
+    """Images on (kitty, pinned) or off, whatever the test's stdout is."""
+    monkeypatch.setenv("POROS_IMAGES", "kitty" if on else "0")
+    monkeypatch.setenv("POROS_FORCE_COLOR", "1")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+
+def test_the_header_has_no_mark_where_images_do_not_draw(monkeypatch):
+    _images(monkeypatch, False)
+    line = c.welcome("poros", "RTX 4090 24.0 GB")
+    assert plain(line).startswith("poros v") and all(st != "raw" for _, st in line)
+
+
+def test_the_header_carries_the_arch_as_an_image_two_cells_wide(monkeypatch):
+    from poros.cli.ui.text import MARK
+
+    _images(monkeypatch, True)
+    line = c.welcome("poros", "RTX 4090 24.0 GB", max_width=60)
+    raw = [t for t, st in line if st == "raw"]
+    assert raw == [f"{MARK}caistro:a:{c.HEADER_SLOT}"] and plain(line).startswith("   poros v")
+    assert width(line) == 3 + len(plain(line).lstrip())  # two cells and a space
+    assert "\x1b_Ga=T" in render([line], Palette("truecolor", True))
+
+
+def test_the_arch_is_drawn_in_whole_pixels():
+    """Two cells of 8 by 17 at twice their pixels (32 by 34): the 13 by 10 arch at 2x, solid
+    pixels on even offsets, so a 1x screen showing it at half size keeps every edge sharp."""
+    from poros.cli.ui import logos
+
+    assert logos.box("caistro") == (13.0, 10.0)
+    cov = logos.coverage("caistro", 32, 34)
+    rows = [y for y, r in enumerate(cov) if any(r)]
+    cols = [x for x in range(32) if any(r[x] for r in cov)]
+    assert (cols[0], cols[-1] - cols[0] + 1, rows[0], len(rows)) == (2, 26, 6, 20)
+    assert {v for r in cov for v in r} == {0.0, 1.0}  # no soft edge anywhere
+    assert not any(cov[y][x] for y in rows for x in (14, 15))  # the slit stays open
 
 
 # --------------------------------------------------------------------------
@@ -196,6 +234,24 @@ def test_live_without_a_tty_prints_plain_lines_and_heartbeats():
     assert "\x1b[" not in out  # no escape codes into a pipe
     assert "● Loaded tiny  1.0s" in out and "step 1/3" in out and "● Trained 3 steps" in out
     assert "surface" not in out  # the live region is never drawn without a tty
+
+
+def test_without_a_tty_a_long_wait_still_says_it_is_going(monkeypatch):
+    """A pipe or a notebook: a download, a load or a long step, with no update between, still
+    gets a line every heartbeat_s (the Activity's own line, the step line), never escape codes."""
+    import time
+
+    from poros.cli.ui import train_view
+    from poros.cli.ui.live import Live
+
+    buf = io.StringIO()
+    beat = Live(lambda t, w: [], stream=buf, heartbeat=lambda t: "step 3/9", heartbeat_s=0.5)
+    monkeypatch.setattr(train_view, "Live", lambda fn, **kw: Live(fn, **kw, heartbeat_s=0.5))
+    act = train_view.Activity("Loading Qwen3-0.6B", stream=buf)
+    with act, beat:
+        time.sleep(1.6)  # no update at all: the beats alone
+    out = buf.getvalue()
+    assert "step 3/9" in out and "Loading Qwen3-0.6B" in out and "\x1b[" not in out
 
 
 def test_live_clip_keeps_rows_from_wrapping():
@@ -353,9 +409,9 @@ def test_idle_footer_is_composer_blank_statusline(session):
     session.s.buf, session.s.caret = "train", 5
     rows, crow, ccol = session.footer(100)
     text = _plain_rows(rows)
-    assert text[0] == text[2] == "─" * 100 and text[1].startswith("▛▜ ❯ train")
+    assert text[0] == text[2] == "─" * 100 and text[1].startswith("❯ train")
     assert text[-1].startswith("RTX 4090 24.0 GB · train.yaml · Qwen2.5-7B")
-    assert (crow, ccol) == (1, 10)
+    assert (crow, ccol) == (1, 7)
 
 
 def test_home_lists_the_commands_with_the_next_step_on_top(session, monkeypatch):
@@ -552,9 +608,9 @@ def test_esc_and_ctrl_c_arm_their_hints(session):
 
 def test_busy_footer_tells_how_to_stop(session):
     rows = session.busy_footer([], 100, "")
-    assert plain(rows[1]) == "▛▜ ❯" and plain(rows[-1]).endswith("ctrl+c to stop")
+    assert plain(rows[1]) == "❯" and plain(rows[-1]).endswith("ctrl+c to stop")
     assert plain(rows[0]) == plain(rows[2]) == "─" * 100  # the idle footer's box
-    assert rows[1][0][1] != "dm"  # the mark keeps the brand while it breathes
+    assert rows[1][0] == ("❯", "rl")  # the caret rests
 
 
 def test_loaders_keep_a_fixed_slot_and_have_a_still_frame():
@@ -686,3 +742,22 @@ def test_the_start_box_never_leaves_a_word_alone():
     lines = intro.balanced("Fine-tune models bigger than your GPU.", 30)
     assert len(lines) == 2 and min(map(len, lines)) > len("your GPU.")
     assert intro.balanced("short", 40) == ["short"]
+
+
+def test_no_kitty_delete_where_images_are_off(monkeypatch):
+    """An image id kept from an earlier draw sends nothing once the terminal shows none."""
+    from poros.cli.ui import logos
+
+    monkeypatch.setitem(logos._IDS, ("caistro", 99), 7)
+    monkeypatch.setattr(logos, "protocol", lambda stream=None: None)
+    assert logos.forget("caistro", 99) == ""
+    monkeypatch.setattr(logos, "protocol", lambda stream=None: "kitty")
+    assert logos.forget("caistro", 99) == "\x1b_Ga=d,d=I,i=7,q=2\x1b\\"
+
+
+def test_the_arch_fits_a_cell_smaller_than_its_grid():
+    """A sixel cell of 6 pixels (12 by 12): scaled down whole, never cropped."""
+    from poros.cli.ui import logos
+
+    cov = logos.coverage("caistro", 12, 12)
+    assert any(cov[y][0] for y in range(12)) and any(cov[y][11] for y in range(12))

@@ -140,6 +140,7 @@ class SetupRow(BaseModel):
     model_type: Optional[str] = None
     says: str = ""
     certified: Optional[Certification] = None  # Poros's own: who certified it, where, and here
+    here: Optional[str] = None  # certified.here.status: what its runs say for this machine
     # a built-in that takes any data: its command with --data synthetic, which trains the whole
     # loop on generated rows, for someone with no file of their own yet
     without_data: Optional[str] = None
@@ -390,6 +391,7 @@ def _certification(r: presets.Recipe, ctx: Context, show: bool) -> Optional[Cert
 
 
 def _row(r: presets.Recipe, ctx: Optional[Context] = None, show: bool = False) -> SetupRow:
+    cert = _certification(r, ctx or Context(), show)
     # a shared recipe's words are for the card: an agent gets its name made of what it is
     return SetupRow(key=r.key, name=r.title() if r.source == "shared" else r.name, by=r.by,
                     source=r.source, model=r.model, data=r.data,
@@ -399,7 +401,7 @@ def _row(r: presets.Recipe, ctx: Optional[Context] = None, show: bool = False) -
                     if r.source == "poros" and r.data == "any" else None,
                     support="user_asserted" if r.unvalidated else None,
                     model_type=r.unvalidated or None, says=r.says(),
-                    certified=_certification(r, ctx or Context(), show))
+                    certified=cert, here=cert.here.status if cert else None)
 
 
 def run(action: RecipesAction, ctx: Context) -> RecipesOutput:

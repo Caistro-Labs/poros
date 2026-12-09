@@ -48,6 +48,7 @@ def test_a_local_base_folder_leaves_no_path_in_the_export(tmp_path, monkeypatch)
         assert "private-models" not in f.read_text(errors="replace"), f.name
     said = json.loads(_export(tmp_path / "home", out, "--json").stdout)
     assert said["base_model"] == "<the base model's Hub id>" and said["load"] is None
+    assert said["serve"] is None
     assert "set base_model_name_or_path in adapter_config.json" in said["note"]
     assert json.loads((out / "adapter_config.json").read_text())["base_model_name_or_path"] == \
         "<the base model's Hub id>"
@@ -68,5 +69,17 @@ def test_a_native_adapter_gets_no_line_that_cannot_load_it(tmp_path, monkeypatch
     # what opens an adapter-only folder: a new run started from it (Run.open needs a run's own)
     assert f"init_adapter={str(out)!r}" in said["note"] and "Run.open" not in said["note"]
     plain = _export(tmp_path / "home", out, "--plain").stdout
-    assert "vllm serve" not in plain and "PeftModel" not in plain
+    assert "vllm serve" not in plain and "PeftModel" not in plain and said["serve"] is None
     assert "--format merged gives a model any" in " ".join(plain.split())
+
+
+def test_an_adapter_export_gives_agents_the_vllm_line_with_its_rank(tmp_path, monkeypatch):
+    monkeypatch.setenv("POROS_HOME", str(tmp_path / "home"))
+    _run(tmp_path / "home", "Qwen/Qwen2.5-0.5B-Instruct", {
+        "adapter_config.json": json.dumps({"base_model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+                                           "r": 32}),
+        "adapter_model.safetensors": "w"})
+    out = tmp_path / "adapter"
+    said = json.loads(_export(tmp_path / "home", out, "--json").stdout)
+    assert said["serve"] == ("vllm serve Qwen/Qwen2.5-0.5B-Instruct --enable-lora "
+                             f"--max-lora-rank 32 --lora-modules run={out}")

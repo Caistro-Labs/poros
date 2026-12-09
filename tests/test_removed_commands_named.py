@@ -182,6 +182,7 @@ FIT_WORDS_OK = {
     "docs/training.md#what-fits": "the docs anchor of the section headed What fits",
     "fit": "a removed command's name, a verb word, the train card's row label",
     "fits": "the row word of a certified run of these settings on this machine; fit_note's token",
+    "evidence behind fits": "train_check's fit_basis description: names the field fits",
     "Won't fit": "a refusal's title: what the check refused",
     "won't fit": "a refusal: what the check refused",
     "won't fit host RAM": "a refusal: what the check refused",
@@ -263,6 +264,8 @@ DOC_FIT_OK = {
     "0 success; 1 a Poros bug; 2 usage, config or an answer needed; 3 won't fit; 4 unsupported, "
     "or a": "exit code 3's name: a refusal",
     "3 won't fit, 4 unsupported (a pre-Ampere GPU: `E_GPU_UNSUPPORTED`), 5 environment,":
+        "exit code 3's name: a refusal",
+    "answer needed, 3 won't fit, 4 unsupported, 5 environment (GPU, disk, install), 6 data, 7 run":
         "exit code 3's name: a refusal",
 }
 

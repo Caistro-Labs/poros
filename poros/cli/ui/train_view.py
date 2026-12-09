@@ -29,7 +29,7 @@ from poros.cli.ui.screens import (
     train_done,
     train_surface,
 )
-from poros.cli.ui.text import Line, S
+from poros.cli.ui.text import Line, S, plain
 from poros.train.reporting import (
     Reporter,
     StepReport,
@@ -64,7 +64,9 @@ class Activity:
         self._status = statusline or []
         self._tag = tag
         make = live or (lambda fn, **kw: Live(fn, stream=stream, **kw))
-        self.live = make(self._surface, heartbeat=None, **({"fps": 15.0} if below else {}),
+        # without a TTY a long wait (a download, a load) still says it is going, every 30 s
+        self.live = make(self._surface, heartbeat=lambda t: plain(self._surface(t, c.CAP)[0]),
+                         **({"fps": 15.0} if below else {}),
                          **({"delay": delay} if delay else {}))
 
     def _surface(self, t: int, w: int) -> List[Line]:

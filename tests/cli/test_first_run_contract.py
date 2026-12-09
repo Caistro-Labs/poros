@@ -34,7 +34,8 @@ from tests.conftest import Tok, checkout_env, machine_exit_here
 MODEL = "qwen2.5-0.5b-instruct"
 CHAT = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
 CARD = PlanGpu(name="RTX 4090", total_gib=24.0, free_gib=None, source="spec")
-GUIDE = " ".join((Path(poros.__file__).parent / "agents.md").read_text().split())
+GUIDE = " ".join((Path(poros.__file__).parent / "agent_docs" / "reference.md").read_text()
+                 .split())
 
 
 @pytest.fixture
@@ -383,8 +384,8 @@ def test_a_chat_with_no_assistant_turn_is_said_dropped_as_the_trainer_drops_it(h
     assert _Checked(odd).rows == built.rows
     out = _agent("data", "odd.jsonl")
     assert (out["rows"], out["lines"], out["trains_as_is"]) == (10, 11, True)
-    assert out["issues"] == [{"row": 10, "kind": "dropped",
-                              "why": "row 10 has no assistant turn; it is left out"}]
+    assert out["issues"] == [{"row": 10, "kind": "dropped"}]
+    assert out["problems"] == ["row 10 has no assistant turn; it is left out"]
     assert out["next"][-1] == "poros agents data odd.jsonl --fix"  # it trains; the fix drops it
     fixed = _agent("data", "odd.jsonl", "--fix")
     assert fixed["kept"] == 10 and fixed["dropped"] == [
@@ -457,7 +458,7 @@ def test_the_guide_agrees_with_the_commands():
     assert "a measured run says fits" not in GUIDE and "- `support`:" not in GUIDE
     assert "`export <run> [--merged] [--output DIR]`" in GUIDE
     assert agents.COMMANDS["export"][0] == "<RUN>|<PATH> [--merged] [--output DIR]"
-    assert len((Path(poros.__file__).parent / "agents.md").read_bytes()) < 22_000
+    assert len((Path(poros.__file__).parent / "agents.md").read_bytes()) <= 4096
 
 
 # On a machine with no CUDA GPU, wherever the tests run

@@ -287,7 +287,7 @@ def test_a_jobs_parent_is_the_run_whose_checkpoint_it_starts_from(home):
 def test_the_guide_says_cuda_queues_too():
     from poros.cli.verbs import agents
 
-    guide = (Path(agents.__file__).parents[2] / "agents.md").read_text()
+    guide = (Path(agents.__file__).parents[2] / "agent_docs" / "reference.md").read_text()
     rules = guide[guide.index("## Rules"):guide.index("## On a Mac")]
     assert "queued_behind" in rules and "CUDA" in rules
 
@@ -432,7 +432,7 @@ def test_few_held_out_rows_give_no_verdict_their_words_say_rough(home):
             print(json.dumps({"event_type": "eval", "step": step,
                               "data": {"eval_loss": loss, "rows": 8}}), file=f)
     frame = _agent("run", "watch", RUN, "--frame")["frame"]
-    assert frame[0].startswith("▛▜ Trained · 20 steps") and "rough" in frame[2]
+    assert frame[0].startswith("Trained · 20 steps") and "rough" in frame[2]
 
 
 def test_a_pairs_run_says_how_often_it_preferred_the_chosen(home):
@@ -560,7 +560,7 @@ def test_a_file_that_trains_with_empty_answers_offers_the_fix_after_train(home):
 def test_the_guide_says_what_rows_and_lines_count_and_how_to_fix():
     from poros.cli.verbs import agents
 
-    guide = (Path(agents.__file__).parents[2] / "agents.md").read_text()
+    guide = (Path(agents.__file__).parents[2] / "agent_docs" / "reference.md").read_text()
     assert "`lines`" in guide and "row N is line N" in guide and "--fix" in guide
 
 
@@ -569,7 +569,7 @@ def test_the_guide_says_what_a_mac_does_and_one_rule_per_platform():
 
     from poros.cli.verbs import agents
 
-    guide = (Path(agents.__file__).parents[2] / "agents.md").read_text()
+    guide = (Path(agents.__file__).parents[2] / "agent_docs" / "reference.md").read_text()
     eval_row = next(line for line in guide.splitlines() if line.startswith("| `eval "))
     assert "on CUDA or a Mac" in eval_row
     mac = " ".join(guide[guide.index("## On a Mac"):guide.index("## Training without")].split())

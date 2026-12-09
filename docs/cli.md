@@ -240,8 +240,9 @@ measured. ([What fits](training.md#what-fits).)
 | `poros jobs logs ID [-f]` | a job's log, by its id alone (`--json`: its `events.jsonl` rows) |
 | `poros jobs cancel ID`, `poros jobs resume ID` | stops a job with a checkpoint; reruns a stopped or failed one |
 | `poros report PATH [--md] [--no-html] [-o FILE]`, `poros leaderboard PATH [-t N]`, `poros bench run\|matrix\|compare\|report` | benchmark reports, rankings and the harness ([Benchmarks](bench.md)) |
+| `poros chat RUN [--prompt TEXT] [--compare]` | talks to a trained run (`--prompt` for one answer, `--compare` adds the base model's answer) |
 | `poros docs [TOPIC [WORDS]]` | these pages offline |
-| `poros agents [COMMAND]` | the coding-agent guide, or a command in their form |
+| `poros agents [COMMAND]` | the coding-agent guide, or a command in their form (`poros agents train ... --check` prints the verdict, download size and questions without starting) |
 | `poros help` | `--help` |
 
 Jobs keep files in `$POROS_HOME/jobs/<id>/artifacts/`; one job runs on a GPU at a time.

@@ -42,8 +42,8 @@ def test_a_file_of_pairs_that_teach_nothing_trains_and_then_offers_the_fix(home)
     _pairs(home, [good, same, good])
     said = _agent("data", "prefs.jsonl")
     assert said["trains_as_is"] is True and said["rows"] == 3
-    assert said["issues"] == [{"row": 2, "kind": "identical", "why": "row 2: chosen and rejected "
-                               "are the same: it teaches nothing"}]
+    assert said["issues"] == [{"row": 2, "kind": "identical"}]  # said once, in its problems
+    assert said["problems"] == ["row 2: chosen and rejected are the same: it teaches nothing"]
     assert said["next"][0].startswith("poros agents train ") and said["next"][0].endswith(
         "--data prefs.jsonl")
     assert said["next"][1:] == ["poros agents data prefs.jsonl --fix"]
@@ -109,7 +109,7 @@ def test_the_plan_says_which_checkpoints_a_run_keeps(home):
 def test_the_guide_says_when_a_run_saves_on_both_platforms_and_how_to_set_it():
     from poros.cli.verbs import docs
 
-    guide = " ".join(docs._files()[docs.GUIDE].split())
+    guide = " ".join(docs._files()[docs.REFERENCE].split())
     assert "500 unless a `save_steps=N` field says" not in guide  # untrue on a Mac
     assert "500 on CUDA; on a Mac the Mac table sets it" in guide
     assert "`poros agents train <model> --data <file> save_steps=50`" in guide
@@ -135,7 +135,7 @@ def test_a_finished_runs_last_step_and_final_each_name_the_other(home):
 def test_the_guide_says_what_same_as_means():
     from poros.cli.verbs import docs
 
-    guide = " ".join(docs._files()[docs.GUIDE].split())
+    guide = " ".join(docs._files()[docs.REFERENCE].split())
     assert "the same moment, and each one's `same_as` names the other's path" in guide
 
 
@@ -248,10 +248,10 @@ def test_the_guide_points_at_the_ladder_and_a_macs_new_family_and_the_docs_hold_
     from poros.cli.verbs import docs
 
     files = docs._files()
-    guide = files[docs.GUIDE]
-    # the guide stays under 22 kB, with eval --checkpoint and --show, eval_rows and the
-    # ipo/kto/orpo/simpo pair loops documented
-    assert len(guide.encode()) < 22_000
+    guide = files[docs.REFERENCE]
+    # the guide `poros agents` prints stays within 4 KiB; the reference holds eval --checkpoint
+    # and --show, eval_rows and the ipo/kto/orpo/simpo pair loops
+    assert len(files[docs.GUIDE].encode()) <= 4096
     heads = [h for _, level, h in docs._headings(guide) if level == 2]
     ladder = guide[guide.index("## Validating a new family"):guide.index("## Rules")]
     assert "## Validating a new family" in guide and len(ladder.strip().splitlines()) == 4
@@ -294,6 +294,21 @@ def test_the_download_question_names_the_cache_hugging_face_uses(monkeypatch, en
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     assert shared.hf_cache_shown() == shown
-    assert f"into {shown}." in shared.download_question("Qwen/Qwen2.5-7B", "x", "--download",
+    assert f"into {shown} (" in shared.download_question("Qwen/Qwen2.5-7B", "x", "--download",
                                                         "Yes").prompt
     assert f"into {shown}," in shared.dataset_question("org/data").prompt
+
+
+def test_the_download_question_says_the_free_disk_beside_the_size(monkeypatch, tmp_path):
+    """145.4 GB against 28 GB free reads in the question itself, before anyone says yes."""
+    import shutil
+
+    from poros.cli.verbs import shared
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))  # not made yet: its disk is read
+    seen = []
+    monkeypatch.setattr(shutil, "disk_usage",
+                        lambda p: seen.append(p) or shutil._ntuple_diskusage(0, 0, 28e9))
+    q = shared.download_question("Qwen/Qwen2.5-72B-Instruct", "145.4 GB", "--download", "Yes")
+    assert "145.4 GB from Hugging Face into " in q.prompt and "(28.0 GB free)" in q.prompt
+    assert seen == [tmp_path]

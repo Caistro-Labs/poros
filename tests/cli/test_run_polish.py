@@ -16,15 +16,34 @@ def _text(lines) -> str:
 
 
 def test_an_adapter_exports_serve_line_names_its_base():
+    from poros.cli.verbs.export import serve_line
     from poros.cli.views import run_screens
 
+    serve = serve_line("adapter", "./adapter-9889", "Qwen/Qwen2.5-0.5B-Instruct", 8)
     r = SimpleNamespace(format="adapter", run="1117-1124-9889", output="./adapter-9889",
-                        fidelity="the adapter exactly as trained, bit for bit",
-                        base_model="Qwen/Qwen2.5-0.5B-Instruct")
+                        fidelity="the adapter exactly as trained, bit for bit", serve=serve)
     said = _text(run_screens.exported(r, 120))
     assert ("vllm serve Qwen/Qwen2.5-0.5B-Instruct --enable-lora --lora-modules "
             "run=./adapter-9889") in said
+    assert '"run"' in said and "poros docs serve" in said
     assert "<base>" not in said and said.count("Continue with") == 1
+
+
+@pytest.mark.parametrize("rank, flag", [(None, ""), (16, ""), (24, " --max-lora-rank 32"),
+                                        (64, " --max-lora-rank 64")])
+def test_vllm_is_told_a_rank_above_its_default_from_its_own_list(rank, flag):
+    from poros.cli.verbs.export import serve_line
+
+    assert serve_line("adapter", "./a", "b", rank) == f"vllm serve b --enable-lora{flag} " \
+        "--lora-modules run=./a"
+
+
+def test_a_merged_export_says_how_to_reach_gguf_and_ollama():
+    from poros.cli import views
+
+    said = _text(views.export_done("./merged", 14.0, 120))
+    assert "vllm serve ./merged" in said and "poros docs serve" in said
+    assert "convert_hf_to_gguf.py ./merged --outtype q8_0 --outfile model.gguf" in said
 
 
 def test_a_merged_export_through_the_verb_shows_one_card():

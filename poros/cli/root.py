@@ -194,7 +194,9 @@ def _version_callback(value: bool) -> None:
             from poros.cli.schemas import VersionOutput
 
             contract.force_json()
-            contract.emit(VersionOutput(version=__version__))
+            from poros.cli.commands import update
+
+            contract.emit(VersionOutput(version=__version__, **update.known()))
         else:
             print(f"poros {__version__}", file=contract.stdout())
         raise typer.Exit()

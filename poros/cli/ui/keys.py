@@ -90,6 +90,8 @@ def read_key(fd: int) -> Tuple[str, str]:
                 b"3~": "delete",
                 b"5~": "page-up",
                 b"6~": "page-down",
+                b"5;5~": "ctrl-page-up",  # the tab before, as in a browser
+                b"6;5~": "ctrl-page-down",
                 b"1;5C": "ctrl-right",
                 b"1;5D": "ctrl-left",
                 b"1;3C": "ctrl-right",  # alt+arrows, where ctrl+arrows move spaces (macOS)

@@ -51,6 +51,8 @@ SHELL_WORDS: Dict[str, str] = {
     "help": "Show commands (or one command's help)",
     "settings": "Theme, motion and what Poros remembers",
     "theme": "Switch color theme",
+    "keybindings": "Every key, and where it works",
+    "keys": "Every key, and where it works",
     "version": "Show the Poros version",
     "clear": "Clear the screen",
     "quit": "Exit the shell",
@@ -591,6 +593,7 @@ VERB_FLAGS = {
     "machine": ("--json",),
     "data": ("--convert", "--fix", "--output", "--json"),
     "eval": ("--data", "--checkpoint", "--rows", "--show", "--json"),
+    "chat": ("--prompt", "--compare", "--json"),
 }
 # The words after a verb that are its own action: `runs stop`, `models get`.
 VERB_ACTIONS = {

@@ -485,7 +485,7 @@ def test_the_guide_names_every_exit_code():
     from poros.cli.verbs import agents
     from poros.core.errors import EXIT_CODES
 
-    guide = (Path(agents.__file__).parents[2] / "agents.md").read_text()
+    guide = (Path(agents.__file__).parents[2] / "agent_docs" / "reference.md").read_text()
     rules = guide[guide.index("Errors are"):guide.index("`command`, `next`")]
     for code in sorted(set(EXIT_CODES.values())):
         assert f"{code} " in rules, code

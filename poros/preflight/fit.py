@@ -940,12 +940,13 @@ def _settings_differ(cfg: "PorosConfig", run_settings: dict) -> list:
 
 
 def measured_rows(cfg: "PorosConfig", gpu: Optional[PlanGpu], entry: Optional[str],
-                  model_config: Optional[dict]) -> list:
+                  model_config: Optional[dict], upper: bool = False) -> list:
     """The measured runs (measured_runs.json) whose every field but PEFT's outcome matches
     ``cfg`` on ``gpu``: its model of the measured shape, a dense entry, a card of the measured
     band, its rows reaching the length, its settings field by field (outside
     MEMORY_FREE_FIELDS), its LoRA targets no head, no resumed chunked loss, its loop's kind, its
-    length, its attention kernel. Cheap: nothing spawned, nothing imported."""
+    length, its attention kernel (``upper``: a math run's too for an efficient one, which holds
+    less: its peak an upper bound). Cheap: nothing spawned, nothing imported."""
     from poros.plan.make import attention_kernel, head_targets
 
     try:
@@ -964,14 +965,16 @@ def measured_rows(cfg: "PorosConfig", gpu: Optional[PlanGpu], entry: Optional[st
     kind = _loop_kind(cfg)
     return [r for r in table["runs"]
             if r["loop"] == kind and r["tokens"] == cfg.max_seq_length
-            and r["attention"] == kernel]
+            and (r["attention"] == kernel or (upper and (r["attention"], kernel) == ("math",
+                                                                          "efficient")))]
 
 
 def measured_placements(cfg: "PorosConfig", p: PlanOutput, model_config: Optional[dict]) -> list:
     """The placements measured runs took for ``cfg``'s shape (_covering_rows), each only where
     its run's measured peak leaves the headroom on ``p``'s card (_row_has_room). Each placement:
     (path, block_size, tables in host RAM, saved inputs in host RAM)."""
-    return [_placement(r) for r in _covering_rows(cfg, p, model_config) if _row_has_room(r, p.gpu)]
+    return [_placement(r) for r in _covering_rows(cfg, p, model_config, upper=True)
+            if _row_has_room(r, p.gpu)]
 
 
 def measured_short(cfg: "PorosConfig", p: PlanOutput, model_config: Optional[dict]) -> bool:
@@ -1003,13 +1006,14 @@ def _row_has_room(r: dict, gpu: Optional[PlanGpu]) -> bool:
     return r["allocated"] <= free - headroom_gib(gpu)
 
 
-def _covering_rows(cfg: "PorosConfig", p: PlanOutput, model_config: Optional[dict]) -> list:
+def _covering_rows(cfg: "PorosConfig", p: PlanOutput, model_config: Optional[dict],
+                   upper: bool = False) -> list:
     """The measured runs of ``cfg``'s shape (measured_rows), where its resolved fused compute
     and head are the measured runs' too: PEFT's import outcome probed last, only where a row
     matched."""
     from poros.core.arch_registry import registry_type
 
-    rows = measured_rows(cfg, p.gpu, p.entry, model_config)
+    rows = measured_rows(cfg, p.gpu, p.entry, model_config, upper)
     if not rows:
         return []  # no measured run of this shape: nothing to probe
     from poros.core.compute import peft_imports, triton_installed

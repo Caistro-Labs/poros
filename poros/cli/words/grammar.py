@@ -33,7 +33,7 @@ BOOL_FLAGS = frozenset(
     "--trust-remote-code "
     "--download "
     "--md --markdown --html --no-html --follow -f --help -h --plain --no-anim --version -V "
-    "--list --convert --fix --live --frame --merged --explain".split()
+    "--list --convert --fix --live --frame --merged --explain --compare --check".split()
 )
 
 # Field -> its flag in a canonical command.

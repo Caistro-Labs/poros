@@ -7,7 +7,6 @@ from poros.cli.session.parts import (
     EXIT_WORDS,
     OVER,
     TRAINS,
-    Keys,
     _blank,
     _known,
     _only_error,
@@ -23,17 +22,9 @@ class _Tabs:
 
     def _tab_footer(self, w: int):
         """Under the canvas: the composer (caret in it), or, while a command
-        runs, its resting shape."""
-        scr = self.screen
-        running = scr.tab.running
-        reused = scr.active and not running  # a finished tab: a command goes in its place
-        new = c.key_name("ctrl-n")
-        hint: Keys = ([("⏎", "here"), (new, "new tab"), ("1-9", "switch")] if reused
-                      else [("1-9", "switch tabs")] if len(scr.tabs) > 1 else [])
-        if self._note:
-            hint = self._note
-        busy = [(c.key_name("ctrl-c"), "twice stops it")] if running else hint
-        rows, crow, ccol = self.footer(w, busy=busy)
+        runs, its resting shape. A note (ctrl+w on a running tab) says itself
+        over the hints (screen._hint_keys)."""
+        rows, crow, ccol = self.footer(w, busy=self._note)
         while rows and not rows[-1]:  # the floor's padding is for the inline footer
             rows.pop()
         return rows, (crow, ccol)
@@ -60,7 +51,8 @@ class _Tabs:
             scr.paint()
             return True
         new, self._new_tab = self._new_tab, False
-        tab = tui.Tab(head or "run", lines=[prompt() + [(line, "hi")], []], echo=0, command=line)
+        tab = tui.Tab(head or "run", lines=[prompt(slot=None) + [(line, "hi")], []], echo=0,
+                      command=line)
         here = scr.active
         at = scr.twin(line)
         swapped = None  # the finished tab this one took the place of
@@ -78,7 +70,8 @@ class _Tabs:
             scr.replace(here, tab)  # a finished tab: the command goes in its place
         else:
             scr.open(tab)
-        c.next_step = None
+        if head not in OVER:  # a quick card leaves the suggested next step where it was
+            c.next_step = None
 
         def work() -> None:
             tui.local.tab = tab
@@ -198,14 +191,16 @@ class _Tabs:
             scr.switch(int(ch) - 1)
         elif kind == "alt":  # ⌥1-9, still, where the terminal sends it
             scr.switch(int(ch) - 1)
-        elif kind == "ctrl-right":
+        elif kind in ("ctrl-right", "ctrl-page-down"):
             scr.step(1)
-        elif kind == "ctrl-left":
+        elif kind in ("ctrl-left", "ctrl-page-up"):
             scr.step(-1)
         elif kind == "page-up":
             scr.scroll(10)
         elif kind == "page-down":
             scr.scroll(-10) if scr.tab.scroll > 10 else scr.scroll(0)
+        elif kind in ("home", "end") and not self.s.buf and not scr.tab.listening:
+            scr.scroll(10**6 if kind == "home" else 0)  # the tab's top; end jumps back
         elif kind == "ctrl-w" and not self.s.buf:
             self._close_tab()
         elif kind == "ctrl-n" and not self.s.buf:  # ctrl+n (or ⌥n): an empty new tab

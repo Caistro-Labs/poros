@@ -82,6 +82,7 @@ def stdout():
 
 _VERBS = set(registry.names(agent=True))  # `poros agents <verb>` runs them (poros.cli.registry)
 _GONE = {"--json", "--detach", "--live"}  # what `poros agents` says for itself, or means nothing
+LISTED = ("recipes", "losses", "setups")  # a whole list: an agent reads one item, not all
 _WITH_VALUE = {"--data", "--output", "-o", "--name", "--eval", "--recipe", "--from"}
 _IN_TICKS = re.compile(r"`(poros [^`\n]*)`")
 _WITH_COMMANDS = {"command", "next", "hint", "train", "without_data", "docs"}  # whole commands
@@ -92,7 +93,7 @@ _PATHS = {"output", "output_dir", "path", "converted", "wrote", "adapter", "even
 # top-level fields `poros agents` shows only when set
 _WHEN_SET = {"learned", "plan", "command", "from", "queued_behind", "starts_next", "lines",
              "converted", "converted_rows", "wrote", "kept", "dropped", "support", "model_type",
-             "fidelity", "issues_more", "phase",
+             "fidelity", "issues_more", "phase", "latest", "update_available",
              # a run's held-out counts and its best checkpoint: chats have ends, pairs prefers
              "eval_ends", "eval_answer_rows", "eval_prefers_start", "eval_prefers", "best"}
 # the same path as `output`, or a run's own: an eval's checkpoint names its weights
@@ -100,6 +101,12 @@ _LEFT_OUT = {"poros.export.v1": {"adapter"}, "poros.eval.v1": {"adapter"}}
 # poros.checkpoints.v1: each of these only under the `do` it means something for
 _CHECKPOINT_FIELDS = (("runs", ("storage",)), ("total_bytes", ("storage", "delete")),
                       ("output", ("download",)), ("more", ("list",)), ("warnings", ("delete",)))
+# poros.recipes.v1: a list's setups as these alone (`recipes show <key>` has the rest); every other
+# `do` says only its own fields
+_SETUP_ROW = {"key", "model", "data", "by", "here", "support"}
+# what a row always carries, by its model in $defs: a data issue's words are said once, in
+# `problems`, and a recipes list's setup is its compact row
+_ROW_REQUIRED = {"Issue": {"row", "kind"}, "SetupRow": {"key", "model", "data", "by"}}
 _waiting = False  # `--wait` was said: this result's commands keep it
 
 
@@ -225,11 +232,13 @@ def _for_agent(value: Any, key: str = "") -> Any:
     and in any string nothing a reader cannot see and nothing shaped like a key."""
     from poros.core.errors import CONTROL
 
-    if isinstance(value, dict):
+    if isinstance(value, dict):  # every step's loss is the frame's curve and events.jsonl's
         return {_for_agent(k): _for_agent(v, k) for k, v in value.items()
-                if not (k in _RUN_FILES and isinstance(v, str))}
+                if not (k in _RUN_FILES and isinstance(v, str)) and k != "loss_history"}
     if isinstance(value, list):
         return [_for_agent(item, key) for item in value]
+    if isinstance(value, float):  # 4 significant digits: what any reading of it uses
+        return float(f"{value:.4g}")
     if not isinstance(value, str):
         return value
     seen = CONTROL.sub(lambda hit: hit[0] if hit[0] in "\n\t" else "", _whole(value))
@@ -258,6 +267,14 @@ def _as_agent_result(said: dict) -> dict:
                 out.pop(key, None)
         for row in out.get("checkpoints", []) if do not in ("info", "download") else []:
             row.pop("files", None)
+    if said.get("schema") == "poros.recipes.v1":
+        for key in LISTED if said.get("do") != "list" else ():
+            out.pop(key, None)
+        if "setups" in out:
+            out["setups"] = [{k: v for k, v in row.items() if k in _SETUP_ROW and v is not None}
+                             for row in out["setups"]]
+    for row in out.get("issues", []) if said.get("schema") == "poros.data.v1" else []:
+        row.pop("why", None)
     return _for_agent(out)
 
 
@@ -277,10 +294,13 @@ def published(doc: dict) -> dict:
         gone |= unset | {"simulated"}
     if name == "poros.checkpoints.v1":
         gone |= {key for key, _ in _CHECKPOINT_FIELDS}
-    for part in (doc, *doc.get("$defs", {}).values()):  # a run's own files, at any depth
+    if name == "poros.recipes.v1":
+        gone |= set(LISTED)
+    for model, part in (("", doc), *doc.get("$defs", {}).items()):  # a run's own files, anywhere
         if "required" in part:
             part["required"] = [k for k in part["required"] if k not in _RUN_FILES
-                                and not (part is doc and k in gone)]
+                                and not (part is doc and k in gone)
+                                and (model not in _ROW_REQUIRED or k in _ROW_REQUIRED[model])]
     return doc
 
 

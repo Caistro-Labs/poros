@@ -3,6 +3,7 @@ and the live GPU gauges (pure functions from data to ``Line`` lists)."""
 
 from __future__ import annotations
 
+import os
 from typing import Any, List, Optional, Sequence, Tuple
 
 from poros.cli.ui import components as c
@@ -83,7 +84,7 @@ def machine_head(r: Any, w: int) -> Line:
         why = f"training {_needs_gpu()}" if r.gpu is None else f"{n} to fix"
         return c.error_event("Not ready", why, _w(w))[0]
     if not n:
-        return ln(S("● ", "tx"), S("Ready to train", "hi"))  # the card's ▛▜ goes on the dot
+        return ln(S("● ", "tx"), S("Ready to train", "hi"))  # the card's arch goes on the dot
     ml = any(ch.name in _ML for ch in _problems(r))
     why = ("the training stack is one install away" if ml and n == 1 else
            _fix_names(r) or f"{n} to fix")
@@ -484,7 +485,8 @@ def _machine_body(r: Any, ww: int, show: bool = False) -> List[Line]:
     out: List[Line] = []
     if show:
         out.append(_now_row(r, row))
-    host = " · ".join(x for x in (_os(value.get("Platform", "")),
+    host = " · ".join(x for x in ("Omarchy" if os.environ.get("OMARCHY_PATH") else "",
+                                  _os(value.get("Platform", "")),
                                   f"Python {value['Python']}" if "Python" in value else "") if x)
     if host:
         bad = status.get("Python") in ("warn", "error")

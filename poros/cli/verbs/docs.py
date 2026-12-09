@@ -6,7 +6,8 @@
 
 With no topic, the topics: each one's name, title and what it covers. With a topic, its text in
 Markdown and its sections. With words after the topic, the one section whose heading holds them
-all, so an agent reads what it needs and no more. `guide` is what `poros agents` prints.
+all, so an agent reads what it needs and no more. `guide` is what `poros agents` prints, and
+`reference` the guide in full.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from poros.cli.words.grammar import Sentence
 from poros.core.refusal import Refusal
 
 GUIDE = "guide"  # poros/agents.md: what `poros agents` prints
+REFERENCE = "reference"  # poros/agent_docs/reference.md: the guide in full
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _HEADING = re.compile(r"(#{1,4})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"\s*(```|~~~)")
@@ -68,6 +70,7 @@ def _files() -> dict[str, str]:
             if stem and _NAME.fullmatch(stem) and f.is_file():
                 found[stem] = f.read_text(encoding="utf-8")
     found[GUIDE] = root.joinpath("agents.md").read_text(encoding="utf-8")
+    found[REFERENCE] = root.joinpath("agent_docs", "reference.md").read_text(encoding="utf-8")
     return found
 
 

@@ -1,13 +1,16 @@
 name: Tests
 
-# The CPU lanes: the light install without torch on each supported Python, the training stack
-# on Linux at the floor and top of its range, tests/metal on Apple Silicon, and the wheel
-# smoke. No GPU runs here. No paths filter: `Check` is a required status check, and a
-# workflow that a filter skips never reports one.
+# The CPU lanes. No GPU runs here. On each pull request push (about 16 minutes): the light
+# install without torch on Python 3.11, the Linux training stack at the top of its range in three
+# parts by folder, tests/metal on Apple Silicon, and the wheel smoke. Once per release candidate,
+# by hand (`gh workflow run tests.yml --ref nightly`), the full matrix: the light install on
+# 3.11 to 3.13, the Linux stack at its floor, top and today, each as one pytest session (some
+# tests read what other folders import), and the canary. No push to main: the pull request ran
+# this on the merged tree. No paths filter: `Check` is a required status check, and a workflow
+# that a filter skips never reports one.
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.11", "3.12", "3.13"]
+        python: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["3.11", "3.12", "3.13"]' || '["3.11"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,20 +57,21 @@ jobs:
       - run: pytest -v -ra -m "not gpu"
 
   linux:
-    # The training stack off a Mac, at its floor and at the top it was gated on, plus what the
-    # range resolves today (with the newest TRL). CPU only: the real blockwise engine on tiny
-    # models. Each cell's pins go into the same pip call as the package, so the resolver keeps
-    # them or fails: a cell never tests a release it did not name.
-    name: Linux torch (${{ matrix.cell }})
+    # The training stack off a Mac, at its floor, at the top it was gated on (ci/control.txt pins
+    # the rest of that stack), and what the range resolves today (with the newest TRL). CPU only:
+    # the real blockwise engine on tiny models. Each cell's pins go into the same pip call as the
+    # package, so the resolver keeps them or fails: a cell never tests a release it did not name.
+    name: Linux torch (${{ matrix.cell }}, ${{ matrix.part }})
     runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 75 # the whole of tests/: 40 to 49 minutes on the 1.0.1 pull request
+    timeout-minutes: 75 # the whole of tests/: 40 to 52 minutes on the 1.0.2 pull request
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { cell: floor, torch: "==2.10.0", transformers: "==5.20.2" }
-          - { cell: top, torch: "==2.14.1", transformers: "==5.22.2" }
-          - { cell: today, torch: ">=2.10,<2.15", transformers: ">=5.20,<5.23", trl: "trl" }
+        cell: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["floor", "top", "today"]' || '["top"]') }}
+        part: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["all"]' || '["cli", "top level", "folders"]') }}
+    env:
+      TORCH: ${{ fromJSON('{"floor":"==2.10.0", "top":"==2.14.1", "today":">=2.10,<2.15"}')[matrix.cell] }}
+      TRANSFORMERS: ${{ fromJSON('{"floor":"==5.20.2", "top":"==5.22.2", "today":">=5.20,<5.23"}')[matrix.cell] }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,16 +83,12 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install pinned torch (CPU wheel), then Poros with the pinned transformers
         env:
-          TORCH: ${{ matrix.torch }}
-          TRANSFORMERS: ${{ matrix.transformers }}
-          TRL: ${{ matrix.trl }}
+          CONSTRAINTS: ${{ matrix.cell == 'top' && 'ci/control.txt' || '' }}
+          TRL: ${{ matrix.cell == 'today' && 'trl' || '' }}
         run: |
           python -m pip install "torch$TORCH" --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -e ".[dev]" "torch$TORCH" "transformers$TRANSFORMERS" ${TRL:+"$TRL"}
+          python -m pip install -e ".[dev]" "torch$TORCH" "transformers$TRANSFORMERS" ${TRL:+"$TRL"} ${CONSTRAINTS:+-c "$CONSTRAINTS"}
       - name: The cell runs the releases it names
-        env:
-          TORCH: ${{ matrix.torch }}
-          TRANSFORMERS: ${{ matrix.transformers }}
         run: |
           python - <<'PY'
           import os, torch, transformers
@@ -98,7 +98,17 @@ jobs:
               assert have in SpecifierSet(spec), f"{name} {have} is not {spec}"
               print(name, have)
           PY
-      - run: pytest -v -ra -m "not gpu"
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            all) paths=(tests) ;;
+            cli) paths=(tests/cli) ;;
+            "top level") paths=(tests/test_*.py) ;;
+            folders) paths=(tests --ignore=tests/cli "--ignore-glob=tests/test_*.py") ;;
+          esac
+          pytest -v -ra -m "not gpu" "${paths[@]}"
 
   mac:
     # Apple Silicon, on the Mac's exact stack from pyproject.toml.
@@ -133,6 +143,36 @@ jobs:
           python scripts/release.py verify-dist dist --expected "$version" --name "$PYPI_NAME"
           python -m twine check --strict dist/*
           bash scripts/smoke_wheel.sh dist "$version"
+
+  canary:
+    # The newest releases of Poros's upstream libraries, past pyproject.toml's ranges. Red here
+    # and green above: an upstream release broke Poros; fix it before moving a range. Green: the
+    # range's top can move once the GPU gates pass on these releases. Not part of `Check`: a new
+    # upstream release is no candidate's doing. It also holds tests/moe to skipping only its
+    # CUDA cases.
+    name: canary
+    if: github.event_name == 'workflow_dispatch'
+    continue-on-error: true # a warning about the next upstream release: never a red candidate
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 75 # the whole of tests/, then tests/moe again
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-poros
+      - name: Upgrade to the newest upstream releases
+        run: |
+          python -m pip install --upgrade torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --upgrade --upgrade-strategy eager transformers peft accelerate datasets safetensors bitsandbytes huggingface-hub
+          python -m pip list --format=freeze | grep -iE '^(torch|transformers|peft|accelerate|datasets|safetensors|bitsandbytes|huggingface-hub)=='
+      - run: pytest -v -ra -m "not gpu"
+      - name: MoE tests skip only their CUDA cases
+        shell: bash # -o pipefail: fail on pytest's status, not tee's
+        run: |
+          pytest -v -ra -m "not gpu" tests/moe | tee pytest.log
+          if grep "^SKIPPED" pytest.log | grep -v "needs CUDA"; then
+            echo "::error::MoE tests skipped for a reason other than CUDA"; exit 1
+          fi
 
   check:
     # The one required status check from this workflow.

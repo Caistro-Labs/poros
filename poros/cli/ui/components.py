@@ -5,6 +5,7 @@ Every function returns ``Line`` data; nothing here writes to a terminal.
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -60,7 +61,22 @@ MARK = [
     "██▀       ▀██",
     "██         ██",
 ]
-MARK_INLINE = "▛▜"
+# The arch in a line is drawn as an image, two cells wide (ui/logos/caistro.svg): one image
+# per place it sits, so a place drawn again replaces its own. A line printed once has its own.
+PROMPT_SLOT, HEADER_SLOT, TITLE_SLOT, RUN_SLOT = range(4)
+_printed = itertools.count(100)
+
+
+def mark(slot: Optional[int] = None) -> Line:
+    """The arch and a space where this terminal draws images; elsewhere nothing, and the words
+    close up. ``slot``: the place (above); None for a line printed once into scrollback."""
+    from poros.cli.ui import logos
+    from poros.cli.ui.style import _depth
+
+    if not logos.images() or _depth(sys.stdout) in ("none", "plain"):
+        return []
+    slot = next(_printed) if slot is None else slot
+    return logos.cells("caistro", "a", image=True, slot=slot) + [(" ", None)]
 
 
 def version() -> str:
@@ -123,7 +139,7 @@ def duration(seconds: float) -> str:
 # --------------------------------------------------------------------------
 
 
-# Set by the interactive session: the typed ``▛▜ ❯ <command>`` line already
+# Set by the interactive session: the typed ``❯ <command>`` line already
 # carries the mark, so a command's own header becomes a subtitle under it.
 in_session = False
 # The last "Continue with" a command printed in the session, when it is a
@@ -132,21 +148,23 @@ next_step: Optional[str] = None
 
 
 def welcome(cmd: str, *items: str, max_width: int = CAP) -> Line:
-    """``▛▜ poros v1.0.0 · item · item`` -- items drop from the right to fit.
+    """``poros v1.0.0 · item · item``, the arch before it where images draw -- items drop
+    from the right to fit.
 
     In the session: just the items, dim, aligned under the typed command."""
     keep = [i for i in items if i]
     if in_session:
-        while keep and 5 + len(" · ".join(keep)) > max_width:
+        pad = width(mark(PROMPT_SLOT)) + 2  # the typed command's column, after the prompt
+        while keep and pad + len(" · ".join(keep)) > max_width:
             keep.pop()
-        segs: Line = [("     ", None)] if keep else []
+        segs: Line = [(" " * pad, None)] if keep else []
         for i, it in enumerate(keep):
             if i:
                 segs.append((" · ", "rl"))
             segs.append((it, "dm"))
         return segs
     while True:
-        segs = ln(S(MARK_INLINE, "a"), S(" ", None), S(cmd, "hi"), S(f" v{version()}", "dm"))
+        segs = ln(mark(HEADER_SLOT), S(cmd, "hi"), S(f" v{version()}", "dm"))
         for it in keep:
             segs += ln(S(" · ", "rl"), S(it, "dm"))
         if width(segs) <= max_width or not keep:
@@ -430,15 +448,17 @@ def inked(line: Line) -> Line:
 
 
 def titled(line: Line) -> Line:
-    """A card's title line: the ▛▜ mark, in the accent, where the dot was."""
+    """A card's title line: the arch where the dot was, or, with no images, nothing there.
+    The aside's gap takes up the difference, so the line keeps its width."""
     if not line or line[0] != ("● ", "tx"):
         return line
+    lead = mark(TITLE_SLOT)
     rest = list(line[1:])
-    for i, (t, st) in enumerate(rest):  # the mark is a column wider: the aside's gap gives it
+    for i, (t, st) in enumerate(rest):
         if t.startswith("  ") and len(t) - len(t.lstrip(" ")) > 2:
-            rest[i] = (t[1:], st)
+            rest[i] = (t[1:] if lead else "  " + t, st)
             break
-    return [(MARK_INLINE + " ", "a"), *rest]
+    return [*lead, *rest]
 
 
 def bar(frac: float, w: int, peak: Optional[float] = None, fill_style="a") -> Line:

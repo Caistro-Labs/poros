@@ -132,17 +132,13 @@ def recipes(r: Any, w: int) -> List[Line]:
         out.append([])
         out += c.continue_with(f"train <model> --data <file> --recipe {name}", ww)
         return out
-    from poros.cli import sheets
+    from poros.cli import recipes_card, sheets
     from poros.cli.context import Context
-    from poros.cli.ui import sheet as sh
 
     listing = sheets.recipes_listing(Context())
     out.append(c.event("Recipes", None, listing.aside))
     out.append(c.rail())
-    out.append(c.rail(*sh.whole(listing.head, ww - len(c.RAIL))))
-    for item in listing.items:
-        out.append(_cut(c.rail(*item.cells), ww))
-        out += [_cut(c.rail(S("  " + text.lstrip(" ·"), "dm")), ww) for text, _ in item.detail]
+    out += [c.rail(*row) for row in recipes_card.plain_rows(Context())]  # show <id>: the rest
     out.append(c.rail())
     out.append(c.rail(S("losses".ljust(8), "dm"), S(" · ".join(r.losses), "tx")))
     out.append([])
@@ -168,7 +164,7 @@ def _certified(cert: Any) -> List[Line]:
                       "dm"))] if here.depends_on_drive else []
     free = [c.rail(S(f"  {here.free_now}", "e"))] if here.free_now else []
     if here.status == "certified":
-        out.append(c.rail(S("Certified on this machine", "a"), S(f"  {here.machine}", "dm")))
+        out.append(c.rail(S("Certified for this machine", "a"), S(f"  {here.machine}", "dm")))
         out += drive + free
     elif here.status == "same_memory_class":
         out.append(c.rail(S(f"Certified on {here.certified_on}.", "tx")))
@@ -607,7 +603,7 @@ def run_page(x: dict, f: dict, ww: int, do: str = "show",
     word = {"stop": "Stop requested"}.get(do) or _RUN_WORD.get(x["state"], x["state"]).capitalize()
     when = _when(x.get("finished_at") or x.get("created_at"))
     # the mark heads it, as on every card; the state's own color carries a failure
-    head = ln(S(c.MARK_INLINE + " ", "a"), S(word, "e" if style == "e" else "hi"),
+    head = ln(c.mark(c.RUN_SLOT), S(word, "e" if style == "e" else "hi"),
               S(f"  {x['name']}", "tx"))
     gap = ww - width(head) - len(when)
     out = [head + ([S(" " * gap + when, "rl")] if gap > 2 else [])]
@@ -817,16 +813,24 @@ def exported(r: Any, w: int) -> List[Line]:
               S(f"  run {r.run}" if r.run else "", "dm"))]
     out += c.rail_path("to", r.output, ww)
     out += rail_text(r.fidelity, w)
-    # the base it trained on, by name: the line is one to run, with nothing left to fill in
-    base = getattr(r, "base_model", None) or "<base model>"
-    serve = (f"vllm serve {r.output}" if r.format == "merged"
-             else f"vllm serve {base} --enable-lora --lora-modules run={r.output}")
     if getattr(r, "note", None):  # no serve line that would fail: what holds instead
         out += rail_text(r.note, w)
-    else:
-        out += c.rail_path("serve", serve, ww)
+    if r.serve:
+        out += serving(r.format, r.serve, r.output, ww)
     out.append([])
     return out + c.continue_with(f"runs {r.run}" if r.run else "runs", ww)
+
+
+def serving(fmt: str, serve: str, output: str, ww: int) -> List[Line]:
+    """How to serve an export: its vLLM line, and for a merged model the GGUF step that Ollama and
+    llama.cpp start from (the whole of it in `poros docs serve`)."""
+    out = c.rail_path("vllm", serve, ww)
+    if fmt == "merged":
+        out += c.rail_path("gguf", f"python llama.cpp/convert_hf_to_gguf.py {output} "
+                                   "--outtype q8_0 --outfile model.gguf", ww)
+    else:
+        out.append(c.rail(S('pass model "run" in requests', "dm")))
+    return out + [c.rail(S("Serve with Ollama, llama.cpp or vLLM: poros docs serve", "dm"))]
 
 
 def proved(r: Any, w: int) -> List[Line]:

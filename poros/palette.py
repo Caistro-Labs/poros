@@ -7,10 +7,15 @@ from __future__ import annotations
 import os
 import sys
 
+from poros import omarchy
+
+# On Omarchy, the current theme's colors by role (poros.omarchy), so the CLI matches the desktop
+THEME = omarchy.colors()
+
 # The brand accent as a Rich token. It never flips between themes, so it's a
 # plain constant -- use it anywhere a ``#FF6B35`` style is wanted (that hex
-# would otherwise render pink).
-ACCENT = "color(208)"
+# would otherwise render pink). On Omarchy, the theme's accent.
+ACCENT = THEME.get("accent", "color(208)")
 
 
 def console_color_system() -> str:

@@ -15,12 +15,11 @@ from poros.cli.ui import run_card as rc
 from poros.cli.ui.curve import Series
 from poros.cli.ui.screens import TrainState
 from poros.cli.ui.text import plain
+from poros.runs import ENDED
 
-MARK = "▛▜"
 SPARK = "▁▂▃▄▅▆▇█"
 CURVE_W = 40
 NAME_MAX = 24
-ENDED = {"succeeded": "trained", "cancelled": "stopped", "failed": "failed"}
 _BEFORE = {"failed": "failed before its first step", "cancelled": "stopped before its first step",
            "queued": "queued", "succeeded": "no step recorded"}
 
@@ -79,13 +78,13 @@ def card(st: TrainState, state: str, eta: Optional[float],
          card_gib: Optional[float]) -> List[str]:
     """Two rows: where the run is, and how its loss is going.
 
-        ▛▜ Qwen2.5-0.5B-Instruct  ━━━━━━━━━━──────  78/120  eta 23s
+        Qwen2.5-0.5B-Instruct  ━━━━━━━━━━──────  78/120  eta 23s
            loss 2.83 █▇▅▄▄▃▂▂▂▁▁▁ 1.26 · peak 5.7/24.0 GiB
 
     The first loss is the first step's; the last, where the run card's line ends.
     """
     frac = st.step / st.total if st.total else 0.0
-    top = f"{MARK} {_name(st.model)}  {_bar(frac, 16)}  {_where(st, state, eta)}"
+    top = f"{_name(st.model)}  {_bar(frac, 16)}  {_where(st, state, eta)}"
     if not st.losses:  # no step yet: why, from its state
         return [top, "   " + _BEFORE.get(state, "starting")]
     ys = _buckets(_smooth(st.losses), 12)
@@ -166,7 +165,7 @@ def frame(st: TrainState, state: str, eta: Optional[float], card_gib: Optional[f
     words, where the card says it in numbers; on ``rough`` (few held-out rows) the title gives
     no verdict, as those words say why.
 
-        ▛▜ Trained  Learned well · 120 steps · 4m 44s
+        Trained  Learned well · 120 steps · 4m 44s
            Qwen2.5-7B-Instruct
            held-out loss 2.620 to 1.910 on 40 rows, 27% lower
 
@@ -188,7 +187,7 @@ def frame(st: TrainState, state: str, eta: Optional[float], card_gib: Optional[f
     done = state in ENDED
     name = f"   {_name(st.model)}"
     if len(st.losses) < 2:  # nothing to draw yet: the card's words alone
-        return [f"{MARK} {ENDED.get(state, 'training').capitalize()}", name,
+        return [ENDED.get(state, "training").capitalize(), name,
                 "   " + _where(st, state, eta)]
     series = line(st)
     evals = [(min(step, series.total - 1), v) for step, v in st.evals]
@@ -208,7 +207,7 @@ def frame(st: TrainState, state: str, eta: Optional[float], card_gib: Optional[f
         pct = f" · {st.step / st.total:.0%}" if st.total else ""
         head = (f"Step {c.num(st.step)} of {c.num(st.total)}{pct}" if st.total
                 else f"Step {c.num(st.step)}") + (f" · eta {c.duration(eta)}" if eta else "")
-    out = [f"{MARK} {head}", name, *([f"   {learned}"] if learned else []), ""]
+    out = [head, name, *([f"   {learned}"] if learned else []), ""]
     rows = [f"   {labels.get(i, ''):>4} {lines[i]}".rstrip() for i in range(scale.rows)]
     while rows and not rows[0]:  # the card's air above and below the line, which a chat lacks
         rows.pop(0)

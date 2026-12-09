@@ -36,6 +36,8 @@ COMMANDS: dict[str, tuple[str, str, str]] = {
              "verbs"),
     "export": ("<run> [as merged|adapter]", "Turn a run into a model you can serve", "verbs"),
     "prove": ("[<model>|<receipt>]", "Train streamed and fully resident, and compare", "verbs"),
+    "chat": ("[<run>] [--compare] [--prompt TEXT]", "Talk to a run or compare with its base",
+             "verbs"),
     "docs": ("[<topic> [<words>]]", "the docs for people, from this install: no website", "verbs"),
     "init": ("[train.yaml] [-m MODEL]", "Write a ready-to-run starter config", "workflow"),
     "check": ("<model|dir|config.json>", "Is this architecture supported?", "inspect"),
@@ -274,10 +276,10 @@ def _prompt(readline_active: bool) -> str:
         return "poros > "
     # Same prompt as the raw editor. \001/\002 mark zero-width sequences so
     # readline keeps its column math right.
-    hi, dm, reset = _ui_sgr("hi"), _ui_sgr("dm"), theme.RESET
+    dm, reset = _ui_sgr("dm"), theme.RESET  # no arch: a readline prompt draws no image
     if readline_active:
-        return f"\001{hi}\002▛▜\001{reset}\002 \001{dm}\002❯\001{reset}\002 "
-    return f"{hi}▛▜{reset} {dm}❯{reset} "
+        return f"\001{dm}\002❯\001{reset}\002 "
+    return f"{dm}❯{reset} "
 
 
 def _handle_theme(rest: list[str]) -> None:

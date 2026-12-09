@@ -104,8 +104,8 @@ def experts_silu(model_config: Optional[dict], model_type: Optional[str]) -> boo
 #: (CPU). Older ones fail it: before 5.13 deepseek_v2's config has no
 #: ``num_experts``, and on 5.5 to 5.8 the expert conversion mapping has
 #: another shape. pyproject.toml's transformers bound pins the same range, and
-#: the canary leg of ``.github/workflows/compat.yml`` runs ``tests/moe`` against
-#: the newest release nightly so the newest end moves with evidence.
+#: the canary job of ``.github/workflows/tests.yml`` runs ``tests/moe`` against
+#: the newest release once per release candidate so the newest end moves with evidence.
 TRANSFORMERS_TESTED: tuple[tuple[int, int], tuple[int, int]] = ((5, 13), (5, 22))
 
 

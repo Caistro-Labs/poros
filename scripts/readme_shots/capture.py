@@ -67,13 +67,17 @@ def capture(argv: list[str], cols: int, rows: int, ink: tuple, ground: tuple,
     pid, fd = pty.fork()
     if pid == 0:
         os.execve(python, [python, "-c", code, *argv], env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * 10, rows * 20))
+    size = struct.pack("HHHH", rows, cols, cols * CELL[0], rows * CELL[1])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
     raw = b""
     start = time.monotonic()
     last = start
     pending = list(keys)
     due = None
     done = False
+    carry = b""
+    images: dict = {}  # kitty image id: where it stands and the PNG it carries
+    sending: dict = {}  # a PNG still arriving in chunks (m=1)
     while time.monotonic() - start < timeout:
         now = time.monotonic()
         if pending and due is None and now - last >= 0.05:
@@ -100,10 +104,20 @@ def capture(argv: list[str], cols: int, rows: int, ink: tuple, ground: tuple,
             reply = _answer(chunk, ink, ground)
             if reply:
                 os.write(fd, reply)
-            # pyte does not know APC (graphics probes) or OSC queries: drop them before it reads
-            clean = re.sub(rb"\x1b_[^\x1b]*\x1b\\", b"", chunk)
-            clean = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", b"", clean)
-            stream.feed(clean)
+            # pyte does not know APC (kitty images) or OSC queries: each image is kept where the
+            # cursor stood when it was placed, and both are dropped before pyte reads
+            carry += chunk
+            cut = carry.rfind(b"\x1b_")
+            if cut >= 0 and carry.find(b"\x1b\\", cut) < 0:
+                carry, rest = carry[cut:], carry[:cut]
+            else:
+                carry, rest = b"", carry
+            pos = 0
+            for m in re.finditer(rb"\x1b_G([^\x1b]*)\x1b\\", rest):
+                stream.feed(_text(rest[pos:m.start()]))
+                _image(m.group(1), screen, images, sending)
+                pos = m.end()
+            stream.feed(_text(rest[pos:]))
     if not done:
         try:
             os.kill(pid, signal.SIGTERM)
@@ -113,7 +127,56 @@ def capture(argv: list[str], cols: int, rows: int, ink: tuple, ground: tuple,
         os.waitpid(pid, 0)
     except ChildProcessError:
         pass
+    screen.images = list(images.values())
     return screen, raw
+
+
+def _text(data: bytes) -> bytes:
+    data = re.sub(rb"\x1b_[^\x1b]*\x1b\\", b"", data)
+    return re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", b"", data)
+
+
+def _image(body: bytes, screen: pyte.Screen, images: dict, sending: dict) -> None:
+    """A kitty graphics command, as Poros sends its images: ``a=T`` places a PNG (in chunks while
+    ``m=1``) at the cursor over ``c`` by ``r`` cells; ``a=d`` takes one (``d=I``) or every
+    (``d=A``) away."""
+    keys, _, payload = body.partition(b";")
+    kv = dict(p.split(b"=", 1) for p in keys.split(b",") if b"=" in p)
+    if kv.get(b"a") == b"d":
+        if kv.get(b"d") in (b"A", b"a"):
+            images.clear()
+        else:
+            images.pop(kv.get(b"i"), None)
+        return
+    if kv.get(b"a") == b"T":
+        sending.clear()
+        sending.update(id=kv.get(b"i"), row=screen.cursor.y, col=screen.cursor.x, png=b"",
+                       kv=kv)
+    if not sending:
+        return
+    sending["png"] += payload
+    if kv.get(b"m", b"0") == b"0":
+        images[sending["id"]] = _placed(sending)
+        sending.clear()
+
+
+CELL = (10, 22)  # the cell's pixels this pty reports (TIOCSWINSZ above)
+
+
+def _placed(sent: dict) -> dict:
+    """Where an image stands, in cells: its ``c`` and ``r``, else its PNG's own pixels (a width
+    alone keeps the PNG's shape), moved by the ``X``/``Y`` pixel offsets inside its cell."""
+    import base64
+
+    kv = sent["kv"]
+    png = sent["png"].decode()
+    w, h = struct.unpack(">II", base64.b64decode(png[:44])[16:24])
+    cols = float(kv[b"c"]) if b"c" in kv else w / CELL[0]
+    rows = (float(kv[b"r"]) if b"r" in kv
+            else cols * CELL[0] * h / w / CELL[1] if b"c" in kv else h / CELL[1])
+    return {"row": sent["row"] + int(kv.get(b"Y", b"0")) / CELL[1],
+            "col": sent["col"] + int(kv.get(b"X", b"0")) / CELL[0],
+            "cols": cols, "rows": rows, "z": int(kv.get(b"z", b"0")), "png": png}
 
 
 def cells(screen: pyte.Screen) -> list[list[dict]]:
@@ -154,7 +217,7 @@ def main() -> None:
                           a.python, env_extra)
     Path(a.out).write_text(json.dumps({"cols": a.cols, "rows": a.rows, "ink": ink,
                                        "ground": ground, "argv": a.argv,
-                                       "cells": cells(screen)}))
+                                       "cells": cells(screen), "images": screen.images}))
     Path(a.out).with_suffix(".raw").write_bytes(raw)
     for row in screen.display:
         print(row.rstrip())

@@ -4,32 +4,33 @@ picker, the words that end a session, and the narrow-text helpers.
 
 from __future__ import annotations
 
-import os
 import subprocess
-import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
+from poros.cli.ui import components as c
 from poros.cli.ui.text import Line, S, width
 from poros.core.env import outside_tool
 
 PICK_ROWS = 12  # the commands and the next step fit without scrolling
 
 
-PROMPT = "▛▜ ❯ "
+def prompt(busy: bool = False, slot: Optional[int] = c.PROMPT_SLOT) -> Line:
+    """The arch, where images draw, and the caret: ``❯``. ``slot=None`` for the typed line
+    as it stays in scrollback, an image of its own. While a command runs the caret rests and
+    the arch stays off: the live surface under it is erased, which an image outlives."""
+    if busy:
+        return [("❯", "rl"), (" ", None)]
+    return c.mark(slot) + [("❯", "tx"), (" ", None)]
 
 
-def prompt(busy: bool = False) -> Line:
-    """The arch mark, in the brand, and the caret: ``▛▜ ❯``. While a command
-    runs the mark breathes (the ``mark`` loader) and the caret rests."""
-    if not busy:
-        return [("▛▜", "a"), (" ", None), ("❯", "tx"), (" ", None)]
-    from poros.cli.ui import loaders
+def unprompt() -> str:
+    """The composer's arch taken off the screen as the composer goes (kitty keeps an image
+    whose cells are erased)."""
+    from poros.cli.ui import logos
 
-    still = bool(os.environ.get("POROS_NO_ANIM"))
-    mark = [("▛▜", "a")] if still else loaders.mark(int(time.monotonic() * 10))[:1]
-    return mark + [(" ", None), ("❯", "rl"), (" ", None)]
+    return logos.forget("caistro", c.PROMPT_SLOT)
 
 
 # The home list on an empty prompt: the commands, in the order of the work,
@@ -56,7 +57,8 @@ _SAYS = dict(HOME)
 MENU = tuple((n, _SAYS["/" + n]) for n in (
     "recipes", "train", "data", "eval", "models", "runs", "export", "machine", "settings",
 )) + (("prove", "see streaming change nothing, bit for bit"),
-      ("share", "your last finished run as a recipe file, to send to anyone"))
+      ("share", "your last finished run as a recipe file, to send to anyone"),
+      ("keybindings", "every key, and where it works"))
 
 
 # What a suggested next step says beside it.
@@ -69,7 +71,7 @@ NEXT = {"eval": "how the run you just trained does, beside its base",
 
 # commands that open a card (a sheet or a list) in a terminal
 # Quick cards that open over the tab you are in and make no tab of their own.
-OVER = frozenset({"settings", "theme"})
+OVER = frozenset({"settings", "theme", "keybindings", "keys"})
 
 
 def _blank(w: int) -> List[Line]:

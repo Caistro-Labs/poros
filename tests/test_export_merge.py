@@ -293,6 +293,21 @@ def test_a_truncated_adapter_is_refused_before_any_output(tmp_path):
     assert not out.exists() or not any(out.iterdir())
 
 
+def test_an_old_torchao_is_refused_with_its_fix(tmp_path, monkeypatch):
+    """Colab ships torchao 0.10, which PEFT refuses on a bf16 base: the fix, not its error."""
+    import peft
+
+    def refuses(*a, **k):
+        raise ImportError("Found an incompatible version of torchao")
+
+    base = _base(tmp_path / "base")
+    _, cfg = _peft_run(base, tmp_path / "run")
+    monkeypatch.setattr(peft, "get_peft_model", refuses)
+    with pytest.raises(PorosExportError) as e:
+        export_merged_dense(cfg, tmp_path / "run", str(tmp_path / "merged"), nf4_device="cpu")
+    assert e.value.info.remediation == "pip uninstall -y torchao"
+
+
 def test_an_adapter_for_another_base_is_refused(tmp_path):
     base = _base(tmp_path / "base")
     run = tmp_path / "run"
@@ -474,6 +489,37 @@ def test_poros_export_merges_a_dense_run_shard_by_shard(tmp_path, cpu_only):
     assert sorted(p.name for p in out.glob("*.safetensors")) == sorted(
         p.name for p in base.glob("*.safetensors"))
     assert AutoModelForCausalLM.from_pretrained(out).dtype == BF16
+
+
+@pytest.mark.cuda_host(reason="as above: a Mac's merge checks the base's recorded revision")
+def test_a_merged_export_keeps_the_tokenizer_config_transformers_4_loads(tmp_path, cpu_only):
+    """transformers 5 saves extra_special_tokens as a list and a 5-only class; transformers 4,
+    which llama.cpp's GGUF converter pins, reads them as a dict and fails. The export carries the
+    base's own tokenizer_config.json, and the tokenizer still loads as it trained."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import AutoTokenizer
+    from typer.testing import CliRunner
+
+    from poros.cli.main import app
+
+    base = _base(tmp_path / "base")
+    words = ["<unk>", "<|endoftext|>", "<|im_start|>", "<|im_end|>", "hello", "world"]
+    table = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    table.pre_tokenizer = pre_tokenizers.Whitespace()
+    table.save(str(base / "tokenizer.json"))
+    shipped = json.dumps({"tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+                          "additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    (base / "tokenizer_config.json").write_text(shipped)
+    run, out = tmp_path / "run", tmp_path / "merged"
+    _peft_run(base, run)
+    res = CliRunner().invoke(app, ["export", str(run), "-o", str(out)])
+    assert res.exit_code == 0, res.output
+    said = json.loads((out / "tokenizer_config.json").read_text())
+    assert said.pop("pad_token")  # the one change Poros makes, kept
+    assert said == json.loads(shipped)
+    list(said.get("extra_special_tokens", {}).keys())  # transformers 4's first read of it
+    text = "<|im_start|> hello world <|im_end|>"
+    assert AutoTokenizer.from_pretrained(out)(text) == AutoTokenizer.from_pretrained(base)(text)
 
 
 @pytest.mark.parametrize("given, cwd", [(".", "merged"), ("./", "merged"), ("merged", ".")])

@@ -2,7 +2,7 @@
 
 The flow, as the terminal shows it (the CLI visual design):
 
-    ▛▜ poros v1.0.0 · Qwen/Qwen2.5-72B-Instruct · RTX 4090 24.0 GB
+    poros v1.0.0 · Qwen/Qwen2.5-72B-Instruct · RTX 4090 24.0 GB
     ● Checked config  train.yaml          (+ rail: nf4 · block 4 · rank 16 · ./out)
     • Loading Qwen2.5-72B-Instruct 12s    (live)  ->  ● Loaded … 41.2s
     • Training …                          (live surface)

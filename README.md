@@ -13,9 +13,9 @@ Poros fine-tunes models that don't fit in your GPU's memory. The frozen 4-bit ba
 </picture>
 </p>
 
-- **Bigger than your GPU.** The GPU holds the adapters and one block of layers. A MoE model can keep its experts on an SSD instead of in RAM.
-- **Macs too.** Apple silicon Macs train as well: Qwen2.5-72B fits a 16 GB M4.
-- **Checks before it downloads.** `poros train` checks your data, GPU memory, RAM and disk, picks settings that fit, and stops a run that won't.
+- **Bigger than your GPU.** Train Qwen2.5-72B (41.4 GiB in 4-bit) on a 24 GB RTX 4090 at 13.5 GiB VRAM reserved, or Qwen3-30B-A3B (MoE) on an 8 GB RTX 4060 Laptop at 6.0 GiB.
+- **Apple silicon support.** Qwen2.5-72B trains on a 16 GB M4 Mac at 11.4 GiB peak unified memory, reading its layers from an external USB4 SSD. It takes 187 GB of disk and 41.0 s an update on 128-token rows.
+- **Same adapter, streamed or resident.** Streaming changes no results: on a supported family, a dense model trains to the same adapter streamed as when it fits whole on the GPU. If a run won't fit, Poros tells you in seconds before the weights download.
 
 ## Quickstart
 
@@ -27,6 +27,8 @@ poros export last --format merged
 ```
 
 Python 3.11+ · Linux with an NVIDIA GPU (Ampere or newer) · Apple silicon Mac on macOS 14+
+
+On a Mac, install uv with `curl -LsSf https://astral.sh/uv/install.sh | sh`, open a new terminal, then run `uv tool install --python 3.12 poros-train`. Macs train one row per step (SFT lr 2e-5), and models read from an SSD hold no eval rows out ([Poros on a Mac](https://github.com/Caistro-Labs/poros/blob/main/docs/mac.md)).
 
 Run `poros` on its own for the guided session.
 
@@ -73,7 +75,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an RTX 4090: 9.1 GiB VRAM reserved, 4.6 s a step.
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
-- **Qwen4-35B-A3B** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
+- **Qwen4-35B-A3B-FP8** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
 

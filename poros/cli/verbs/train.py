@@ -81,7 +81,7 @@ from pydantic import Field
 
 from poros.cli.action import Action, Draft, Source
 from poros.cli.context import Context
-from poros.cli.schemas import Choice, PlanOutput, Question, TrainOutput
+from poros.cli.schemas import Choice, PlanOutput, Question, TrainCheckOutput, TrainOutput
 from poros.cli.ui.text import Line
 from poros.cli.verbs import mac, shared
 from poros.cli.verbs import train_data as data_scan
@@ -217,25 +217,43 @@ def _number(s: Sentence, name: str) -> tuple[Optional[int], Optional[Source]]:
     return n, Source(kind="given", detail=said)
 
 
-# Config fields train sets itself: as key=value they would silently disagree
-# with the screen, the fit verdict and the command. Each has its own flag.
-OWN_FIELDS = {
-    "model_name_or_path": "the model, first",
-    "dataset": "--data <data>",
-    "max_steps": "--steps N",
-    "max_seq_length": "--seq-len N",
-    "lora_rank": "--rank N",
-    "output_dir": "--output <dir>",
-    "block_size": "--block-size N",
-}
-
-
 # What would run someone's code. A key=value can come from anywhere a line is pasted from, so only
 # a person's explicit flag grants these: --trust-remote-code on a config file, --recipe FILE.py.
 GRANTS = {
     "trust_remote_code": "poros train <config.yaml> --trust-remote-code",
     "loop": "--recipe your_loop.py",
 }
+
+
+# Other trainers' names for a setting, and how train takes it: a field's key=, or a flag. The
+# config fields train sets itself are its flags: as key=value they would disagree with the screen,
+# the fit verdict and the command.
+ALIASES = {"lr": "learning_rate=", "beta": "dpo_beta=", "batch_size": "per_device_batch_size=",
+           "grad_accum": "gradient_accumulation_steps=", "alpha": "lora_alpha=",
+           "gradient_accumulation": "gradient_accumulation_steps=", "dropout": "lora_dropout=",
+           "warmup": "warmup_steps=", "max_seq_length": "--seq-len", "lora_rank": "--rank",
+           "max_steps": "--steps", "dataset": "--data", "output_dir": "--output",
+           "block_size": "--block-size"}
+
+
+def renamed(s: Sentence, said: str) -> Optional[Refusal]:
+    """``lr=1e-6`` or ``--lr 1e-6``, a setting in another trainer's words: refused with the
+    whole command in train's (``learning_rate=1e-6``). None for a word it does not know."""
+    import dataclasses
+
+    from poros.core.config import PorosConfig
+
+    name = said.lstrip("-").replace("-", "_")
+    value = s.flags.get(said) if said.startswith("-") else s.clauses[said].value
+    how = ALIASES.get(name) or (f"{name}=" if name in PorosConfig.model_fields
+                                and name != "model_name_or_path" and name not in GRANTS else None)
+    if how is None or value is True:
+        return None
+    rest = dataclasses.replace(s, flags={k: v for k, v in s.flags.items() if k != said},
+                               clauses={k: v for k, v in s.clauses.items() if k != said})
+    real = [f"{how}{value}"] if how.endswith("=") else [how, str(value)]
+    return Refusal("E_USAGE", "Setting name", f"use {' '.join(real)} instead of {said}",
+                   fix=shlex.join(["poros", *rest.canonical(), *real]), note="same run")
 
 
 def _config_fields(s: Sentence) -> dict[str, str]:
@@ -250,13 +268,11 @@ def _config_fields(s: Sentence) -> dict[str, str]:
             raise Refusal("E_USAGE", "A flag, not a setting",
                           f"{name} runs code, so no key=value grants it",
                           context=[f"use {GRANTS[name]}"])
-        if name in OWN_FIELDS:
-            raise Refusal(
-                "E_USAGE",
-                "Say it in words",
-                f"{name} is set by train itself",
-                context=[f"use {OWN_FIELDS[name]}"],
-            )
+        if name in ALIASES:
+            raise renamed(s, name)
+        if name == "model_name_or_path":
+            raise Refusal("E_USAGE", "Say it in words", f"{name} is set by train itself",
+                          context=["use the model, first"])
         if name not in known:
             import difflib
 
@@ -928,12 +944,12 @@ def _confirm(id: str, prompt: str, flag: str, label: str, note: str = "") -> Que
     return questions.confirmation(id, prompt, flag, label, note)
 
 
-def _what_fits(a: TrainAction, ctx: Context) -> str:
-    """"; --seq-len 1024 fits" for a run its plan puts past the card (measured or estimated): the
-    longest shorter length that does (poros.preflight.command.shorter_that_fits), at the run's
-    other settings; "" where none does."""
+def _what_fits(a: TrainAction, ctx: Context) -> Optional[tuple]:
+    """For a run its plan puts past the card (measured or estimated): the longest shorter length
+    the check does not refuse (poros.preflight.command.shorter_that_fits), at the run's other
+    settings, with its plan; None where none is."""
     if a.plan is None:
-        return ""
+        return None
 
     def plan(seq: int):
         return shared.plan_for(a.model, ctx, seq_len=seq, config_json=True,
@@ -944,10 +960,7 @@ def _what_fits(a: TrainAction, ctx: Context) -> str:
         from poros.metal.table import LENGTHS
 
         floor = LENGTHS[0]
-    found = command.shorter_that_fits(a.seq_len, floor, plan)
-    from poros.cli.sheets.fit import plain
-
-    return f"; {plain(command.fits_said('--seq-len', found[0], found[1]))}" if found else ""
+    return command.shorter_that_fits(a.seq_len, floor, plan)
 
 
 def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
@@ -974,12 +987,16 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
 
     past = p is not None and (p.fits is False or (p.fits is None and not ctx.unified
                                                   and over_card(p)))
-    if p is not None and (past or p.host_fits is False) and not a.force:
-        from poros.cli.sheets.fit import host_said
+    if p is not None and p.fits is False and p.fit_basis.startswith("refused on this card: "):
+        from poros.core.card import GPU_FIX  # no bf16: no flag trains it, --force included
 
-        if p.fits is False and p.fit_basis.startswith("refused on this card: "):  # no bf16
-            said = "Not a supported GPU: " + p.fit_basis.removeprefix("refused on this card: ")
-        elif p.host_fits is False:  # host RAM first, in words; the GPU too where it is short
+        raise Refusal("E_GPU_UNSUPPORTED", "Not a supported GPU",
+                      p.fit_basis.removeprefix("refused on this card: "), context=[GPU_FIX])
+    if p is not None and (past or p.host_fits is False) and not a.force:
+        from poros.cli.sheets.fit import host_said, plain
+
+        found = None  # a shorter length the check does not refuse: offered before --force
+        if p.host_fits is False:  # host RAM first, in words; the GPU too where it is short
             said = (f"Not enough host RAM: {host_said(p, _ssd_room(a, ctx, p), _open(a, ctx, p))}"
                     + (". The GPU may not fit it either" if past else "")
                     + ". Start anyway only if you can free that memory first")
@@ -987,10 +1004,18 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
             held = ("; drop store=ram to read the frozen layers from the disk"
                     if ctx.unified and a.config.get("store") == "ram" else "")
             where = "this Mac, with every layer held from RAM" if held else "the GPU"
-            said = (f"This run may not fit {where} at these settings{_what_fits(a, ctx)}{held}. "
+            found = _what_fits(a, ctx)
+            shorter = f"; {plain(command.fits_said('--seq-len', *found))}" if found else ""
+            said = (f"This run may not fit {where} at these settings{shorter}{held}. "
                     "Start anyway to try it: it stops with an out-of-memory error if it does not "
                     "fit")
-        out.append(_confirm("wont_fit", said, "--force", "Start anyway"))
+        if found:
+            out.append(Question(id="wont_fit", prompt=said, flag="--seq-len", choices=[
+                Choice(value=str(found[0]), label=f"Train at --seq-len {found[0]}",
+                       note="truncates longer rows"),
+                Choice(value="--force", label="Start anyway")]))
+        else:
+            out.append(_confirm("wont_fit", said, "--force", "Start anyway"))
     if a.room and not a.force:
         out.append(_confirm("disk_fills", a.room, "--force", "Start anyway"))
     size = p.download.value if p is not None else None
@@ -1054,6 +1079,16 @@ def edit_questions(a: TrainAction, ctx: Context):
     from poros.cli.verbs import train_edit
 
     return train_edit.field_question(a), lambda field: train_edit.value_question(field, a, ctx)
+
+
+def checked(a: TrainAction, asks: list[Question], start: str) -> TrainCheckOutput:
+    """`train --check`: the plan's verdict and download, and what a start would ask."""
+    from poros.cli.verbs.train_run import plan_said
+
+    return TrainCheckOutput(
+        model=a.model, fits=False if any(q.id == "wont_fit" for q in asks) else a.plan.fits,
+        fit_basis=a.plan.fit_basis, download_gib=a.plan.download.value, plan=plan_said(a),
+        questions=asks, next=[] if asks else [start])
 
 
 def run(a: TrainAction, ctx: Context) -> TrainOutput:

@@ -93,6 +93,7 @@ class ExportOut(Output):
     load: Optional[str] = None  # one line of python that loads it; None where none would work
     # why there is no load line, or what is left to set: a native adapter, a local base
     note: Optional[str] = None
+    serve: Optional[str] = None  # vLLM command to serve this export; None if unsupported
     # a run trained with --unvalidated: user_asserted, and the model_type, as the run says
     support: Optional[str] = None
     model_type: Optional[str] = None
@@ -312,6 +313,16 @@ def _load_line(fmt: str, out: Path, base: str, revision: Optional[str]) -> str:
             f"{str(out)!r})")
 
 
+def serve_line(fmt: str, out: str, base: str, rank: Optional[int] = None) -> str:
+    """The vLLM command that serves an export. vLLM takes LoRA ranks up to 16 unless told, and
+    only from its own list; requests name an adapter by the name before its ``=``."""
+    if fmt == "merged":
+        return f"vllm serve {out}"
+    big = next((f" --max-lora-rank {r}" for r in (32, 64, 128, 256, 320, 512) if r >= rank), "") \
+        if rank and rank > 16 else ""
+    return f"vllm serve {base} --enable-lora{big} --lora-modules run={out}"
+
+
 # What an exported adapter names as its base when the run's base was a folder on this machine:
 # the folder's path never leaves with it (as push_to_hub refuses one), and no reader can mistake
 # this for a model id.
@@ -421,21 +432,23 @@ def run(a: ExportAction, ctx: Context) -> ExportOut:
         fidelity = "the trained adapter, merged: merging rounds the weights once to bf16"
     base, revision = _base(r)
     load: Optional[str] = _load_line(a.format, Path(os.path.abspath(out)), base, revision)
+    serve: Optional[str] = serve_line(a.format, str(out), base, (runs_report._read(
+        files / "adapter_config.json") or {}).get("r"))
     note = None
     if a.format == "adapter" and local_base(r.model):
-        base, load = LOCAL_BASE, None
+        base, load, serve = LOCAL_BASE, None, None
         note = (f"its base was a folder on this machine, written as {LOCAL_BASE}: set "
                 "base_model_name_or_path in adapter_config.json and model_name_or_path in "
                 "poros_config.json to the base's Hub id before you share it")
     elif a.format == "adapter" and native_only(out):
-        load = None
+        load = serve = None
         note = (f"this adapter is Poros's own format (adapter_weights.pt): it loads with Poros "
                 f"as a new run's start: poros.Run.create({base!r}, init_adapter={str(out)!r}), "
                 f"or init_adapter: {out} in a train config. poros export {r.id} --format merged "
                 "gives a model any server loads")
     return ExportOut(
         adapter=str(files), output=str(out), format=a.format, run=r.id, fidelity=fidelity,
-        base_model=base, base_revision=revision, load=load, note=note,
+        base_model=base, base_revision=revision, load=load, note=note, serve=serve,
         **({"support": "user_asserted", "model_type": r.unvalidated} if r.unvalidated else {}),
     )
 

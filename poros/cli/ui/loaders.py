@@ -16,7 +16,6 @@ Which loader means what -- one motion per kind of wait:
                                    fading trail (trace / swirl)
     leap    merging / exporting    three dots; the last leaps to the front
     ripple  resolving / network    a ring spreading out from a point (ripple)
-    mark    starting up            the arch mark breathing ink <-> faint
 """
 
 from __future__ import annotations
@@ -117,12 +116,6 @@ def ripple(t: int) -> Line:
     return _pad([(" ", None), (_RIPPLE[k], st)])
 
 
-def mark(t: int) -> Line:
-    """The arch mark breathing: ink, through the dim tiers, and back."""
-    v = (math.cos(t * 0.35) + 1) / 2
-    return _pad([("▛▜", ("mk", 0.25 + 0.75 * v))])
-
-
 LOADERS: Dict[str, Callable[[int], Line]] = {
     "river": river,
     "wave": wave,
@@ -130,7 +123,6 @@ LOADERS: Dict[str, Callable[[int], Line]] = {
     "trace": trace,
     "leap": leap,
     "ripple": ripple,
-    "mark": mark,
 }
 
 _STILL = {
@@ -140,7 +132,6 @@ _STILL = {
     "trace": " ⠏",
     "leap": "⡀⡀⡀",
     "ripple": " ○",
-    "mark": "▛▜",
 }
 
 
@@ -166,7 +157,6 @@ def for_label(label: str) -> str:
         (("evaluating",), "trace"),
         (("merging", "exporting"), "leap"),
         (("checking", "resolving", "fetching"), "ripple"),
-        (("starting",), "mark"),
     ):
         if lowered.startswith(words):
             return kind

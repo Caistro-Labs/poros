@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, Field, computed_field, model_serializer
 
 # The plan's models are the library's (poros.core.schemas): published here with every result's.
 from poros.core.schemas import (  # noqa: F401
@@ -84,15 +84,17 @@ class InitOutput(Output):
 
 class TrainOutput(Output):
     schema_: Literal["poros.train.v1"] = Field("poros.train.v1", alias="schema")
-    learned: Optional[str] = None  # `poros agents`: its held-out loss in words
-    output_dir: str
-    events: str
-    metrics: dict[str, Any]
-    run: Optional[str] = None  # the run id (`poros runs <id>`), for the train verb
-    command: Optional[str] = None  # its canonical command
-    next: list[str] = []  # `poros agents`: what to do with it
-    plan: Optional[dict[str, Any]] = None  # `poros agents`: what it trained at
-    from_: Optional[str] = Field(None, alias="from")  # --from: the run it started from
+    learned: Optional[str] = Field(None, description="its held-out loss in words, to tell the "
+                                   "person")
+    output_dir: str = Field(description="the adapter, its checkpoints and events.jsonl")
+    events: str = Field(description="events.jsonl: one event per line (schema events)")
+    metrics: dict[str, Any] = Field(description="the run's last figures: loss, time, memory")
+    run: Optional[str] = Field(None, description="the run id")
+    command: Optional[str] = Field(None, description="the command that trains it again")
+    next: list[str] = Field([], description="the commands to run next, in order")
+    plan: Optional[dict[str, Any]] = Field(None, description="what it trained at")
+    from_: Optional[str] = Field(None, alias="from", description="--from: the run it started "
+                                 "from")
     # --unvalidated: user_asserted, and the model_type: a family Poros has not validated
     support: Optional[str] = None
     model_type: Optional[str] = None
@@ -191,30 +193,39 @@ class JobOutput(Output):
     """A background training job (`poros train --detach`, `poros jobs ...`)."""
 
     schema_: Literal["poros.job.v1"] = Field("poros.job.v1", alias="schema")
-    job_id: str
+    job_id: str = Field(description="run id (same as run)")
     state: Literal["queued", "running", "cancelling", "succeeded", "failed", "cancelled"]
     model: str
-    name: Optional[str] = None  # the run's name, which `runs` finds it by too
+    name: Optional[str] = Field(None, description="the run's name, which finds it too")
     job_dir: str
     config: str  # the job's copy, with output_dir pointed at output_dir below
-    output_dir: str  # checkpoints, the final adapter and events.jsonl
+    output_dir: str = Field(description="checkpoints, the final adapter and events.jsonl")
     log: str
-    # the CUDA_VISIBLE_DEVICES entry the job runs on (PCI bus order); apple-<hash> on a Mac
-    gpu: str
+    gpu: str = Field(description="the CUDA_VISIBLE_DEVICES entry it runs on (PCI bus order); "
+                     "apple-<hash> on a Mac")
     attempt: int
-    queued_at: str  # this attempt's place in the queue: a continue goes to its back
-    created_at: Optional[str] = None  # when it was first queued: a continue keeps it
+    queued_at: str = Field(description="this attempt's place in the queue: a continue goes to "
+                           "its back")
+    created_at: Optional[str] = Field(None, description="when it was first queued")
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
-    result: Optional[dict[str, Any]] = None  # poros.train.v1 on success
+    result: Optional[dict[str, Any]] = Field(None, description="poros.train.v1, once it "
+                                             "succeeded")
     error: Optional[ErrorBody] = None
-    next: list[str] = []  # just queued: the command that watches it
-    plan: Optional[dict[str, Any]] = None  # `poros agents`, just queued: what it will train at
-    queued_behind: Optional[str] = None  # queued: the run it waits for on its GPU
-    from_: Optional[str] = Field(None, alias="from")  # --from: the run it started from
+    next: list[str] = Field([], description="the command that watches it")
+    plan: Optional[dict[str, Any]] = Field(None, description="what it will train at: steps, "
+                                           "length, rows, learning rate, eta_s")
+    queued_behind: Optional[str] = Field(None, description="queued: the run it waits for")
+    from_: Optional[str] = Field(None, alias="from", description="--from: the run it started "
+                                 "from")
     # --unvalidated: user_asserted, and the model_type: a family Poros has not validated
     support: Optional[str] = None
     model_type: Optional[str] = None
+
+    @computed_field(description="run id (matches other commands)")
+    @property
+    def run(self) -> str:
+        return self.job_id
 
 
 class JobsOutput(Output):
@@ -266,9 +277,51 @@ class NeedsInputOutput(Output):
     questions: list[Question]
 
 
+class TrainCheckOutput(Output):
+    """`poros agents train ... --check`: start checks without starting a run."""
+
+    schema_: Literal["poros.train_check.v1"] = Field("poros.train_check.v1", alias="schema")
+    model: str
+    fits: Optional[bool] = Field(description="GPU memory and host RAM check: false when "
+                                 "starting triggers wont_fit, null when unmeasured")
+    fit_basis: str = Field(description="evidence behind fits")
+    download_gib: Optional[float] = Field(description="GiB to download before starting; 0 "
+                                          "if cached")
+    plan: dict[str, Any] = Field(description="planned settings, matching train's plan")
+    questions: list[Question] = Field([], description="questions a start asks; each choice's "
+                                      "command starts it")
+    next: list[str] = Field([], description="start command when questions is empty")
+
+
+class SkillOutput(Output):
+    """`poros agents skill install`: the agent skill, written where agents read skills."""
+
+    schema_: Literal["poros.skill.v1"] = Field("poros.skill.v1", alias="schema")
+    wrote: list[str] = Field(description="SKILL.md paths written")
+    agents_md: str = Field(description="AGENTS.md block pointing coding agents to Poros")
+
+
 class VersionOutput(Output):
     schema_: Literal["poros.version.v1"] = Field("poros.version.v1", alias="schema")
     version: str
+    latest: Optional[str] = Field(None, description="the newest release on PyPI at the last daily "
+                                  "check; left out when unknown")
+    update_available: Optional[bool] = Field(None, description="latest is newer than version")
+
+    @model_serializer(mode="wrap")
+    def _said(self, handler):  # no return type: one would replace the fields in its JSON Schema
+        return {k: v for k, v in handler(self).items() if v is not None}  # unknown: left out
+
+
+class UpdateOutput(Output):
+    """`poros update`: the upgrade it ran, or with --check the one it would run."""
+
+    schema_: Literal["poros.update.v1"] = Field("poros.update.v1", alias="schema")
+    from_: str = Field(alias="from", description="the version installed")
+    to: str = Field(description="the newest release on PyPI")
+    command: str = Field(description="the upgrade command, for how Poros was installed")
+    ok: Optional[bool] = Field(None, description="true: Poros is at `to` (updated, or already "
+                               "there); null with --check, which changes nothing")
 
 
 class CheckpointRow(BaseModel):
@@ -323,7 +376,10 @@ OUTPUTS: dict[str, type[Output]] = {
     "job": JobOutput,
     "jobs": JobsOutput,
     "needs_input": NeedsInputOutput,
+    "train_check": TrainCheckOutput,
+    "skill": SkillOutput,
     "version": VersionOutput,
+    "update": UpdateOutput,
     "checkpoints": CheckpointsOutput,
 }
 
@@ -336,7 +392,7 @@ RESULTS: dict[str, str] = {
     "machine": "machine:MachineOutput", "models": "models:ModelsOutput",
     "data": "data:DataOutput", "export": "export:ExportOut", "recipes": "recipes:RecipesOutput",
     "arch": "arch:ArchOutput", "prove": "prove:ProveOutput",
-    "prove_gates": "prove_gates:GatesOutput", "docs": "docs:DocsOutput",
+    "prove_gates": "prove_gates:GatesOutput", "docs": "docs:DocsOutput", "chat": "chat:ChatOutput",
 }
 
 

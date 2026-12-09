@@ -2,13 +2,13 @@
 
 The whole session lives on the terminal's second screen:
 
-    ▛▜  home   train 42%   runs                  the tab row: the active tab
+     1 home   2 train 42%   3 runs               the tab row: the active tab
       ━━━━━━──────────────────────────────────   bright and underlined
                                                  the canvas: what the active
       (the start box, a card, a live run ...)    tab holds, cut to fit
                                                  the footer: the composer,
     ──────────────────────────────────────────   its picker, the statusline
-    ▛▜ ❯
+    ❯                                            the arch before it where images draw
     ──────────────────────────────────────────
     RTX 4090 24.0 GB · train.yaml · ~/support-bot
 
@@ -104,9 +104,9 @@ def size(stream=None) -> Tuple[int, int]:
 
 
 def close_hint() -> str:
-    from poros.cli.ui import components as c
+    from poros.cli.session.keymap import CLOSE_TAB, say
 
-    return f"{c.key_name('ctrl-w')} close "
+    return f"{say(CLOSE_TAB.keys)} {CLOSE_TAB.hint} "
 
 
 def tab_row(tabs: Sequence[Tab], active: int, w: int, over: Optional[Tab] = None) -> List[Line]:
@@ -341,7 +341,7 @@ def retell(command: Optional[str]) -> None:
     elif 0 <= t.echo < len(t.lines):
         from poros.cli.session.parts import prompt
 
-        t.lines[t.echo] = prompt() + [(command, "hi")]
+        t.lines[t.echo] = prompt(slot=None) + [(command, "hi")]
         t.title = command.lstrip("/").split()[0] if command.strip() else t.title
 
 

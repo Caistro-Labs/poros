@@ -21,8 +21,8 @@ from poros.cli.words.grammar import Sentence
 from poros.core.env import under_agent
 from poros.core.errors import EXIT_CODES
 
-# Override flags: a confirmation's one choice adds one of these; no other
-# answer may add any of them (section 6).
+# Override flags: only an answer that is one of these adds it (a confirmation's one choice, or
+# --force beside a shorter length); no other answer may add any of them (section 6).
 OVERRIDES = frozenset(
     {
         "--download",
@@ -61,15 +61,15 @@ ALL = "all"  # the question that answers every confirmation of a result in one c
 
 def commands_for(q: Question, sentence: Sentence) -> Question:
     """Fill each choice's ``command``: the sentence, in canonical form, with
-    that answer applied. Enforces the safety rule: only a confirmation adds
-    an override flag, exactly one, never pre-selected."""
+    that answer applied. Enforces the safety rule: an answer adds an override
+    flag only when it is that flag, one, never pre-selected."""
     if q.confirm and (
         q.default is not None or len(q.choices) != 1 or q.choices[0].value not in OVERRIDES
     ):
         raise RuntimeError("a confirmation has one choice, an override flag, and no default")
 
     def cmd(choice: Choice) -> list[str]:
-        if q.confirm:
+        if q.confirm or choice.value in OVERRIDES:  # an override answer adds itself
             tokens = sentence.canonical(set_flags={choice.value: None})
         elif q.flag == "subject":
             tokens = sentence.canonical(subject=[choice.value])
@@ -84,7 +84,7 @@ def commands_for(q: Question, sentence: Sentence) -> Question:
     for c in q.choices:
         tokens = shlex.split(c.command)[1:] if c.command else cmd(c)
         added = (_flag_names(tokens) - had) & OVERRIDES
-        if added and not (q.confirm and added == {c.value}):
+        if added and (added != {c.value} or q.default == c.value):
             raise RuntimeError(f"answer {c.value!r} would add {sorted(added)}")
         c.command = shlex.join(["poros", *tokens])
     return q

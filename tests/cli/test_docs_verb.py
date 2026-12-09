@@ -33,7 +33,7 @@ def test_the_docs_ship_in_the_package_and_internal_ones_do_not():
     data = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["setuptools"]
     assert "docs/*.md" in data["package-data"]["poros"]  # top level only: no subfolder ships
     names = set(docs._files())
-    assert {p.stem for p in (REPO / "docs").glob("*.md")} | {"guide"} == names
+    assert {p.stem for p in (REPO / "docs").glob("*.md")} | {"guide", "reference"} == names
     assert not any("internal" in n for n in names)
 
 

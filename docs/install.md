@@ -7,7 +7,20 @@ pip install poros-train
 poros machine
 ```
 
-On a Mac, whose stock Python may be older than 3.11, see [Poros on a Mac](mac.md#install-and-train).
+On a Mac, install with uv instead of pip. uv brings its own Python 3.12:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh    # or: brew install uv
+```
+
+Open a new terminal, then:
+
+```bash
+uv tool install --python 3.12 poros-train
+poros machine
+```
+
+If the shell says `command not found: poros`, run `uv tool update-shell` and open a new terminal.
 
 ## Requirements
 
@@ -34,6 +47,13 @@ On Linux, it takes the releases Poros is tested on: torch 2.10 to 2.14, transfor
 5.22, peft 0.19 to 0.20, bitsandbytes 0.43 to 0.50, accelerate 0.34 to 1.15, datasets 4.0 to 5.1,
 safetensors 0.4 to 0.8. A Mac installs one exact set ([Poros on a Mac](mac.md#install-and-train)).
 
+## If the install fails
+
+- `zsh: command not found: pip`: macOS has no `pip` command. Use the Mac steps above.
+- `error: externally-managed-environment`: this Python (Homebrew's or a Linux distribution's) blocks pip installs outside a virtual environment. On a Mac, use the steps above. On Linux, create a virtual environment with `python3 -m venv .venv && source .venv/bin/activate`, then run `pip install poros-train`.
+- `ERROR: No matching distribution found for poros-train`: this pip belongs to a Python older than 3.11, such as macOS's Python 3.9 (`pip3 --version` shows which). On a Mac, use the steps above; on Linux, use Python 3.11 or newer.
+- `No matching distribution found for torch==2.15.0`, or from uv `torch{sys_platform == 'darwin'}==2.15.0 has no wheels with a matching platform tag`: this Mac is an Intel Mac or runs macOS 13 or older. Poros needs Apple silicon and macOS 14 or later.
+
 ## Check your machine
 
 ```bash
@@ -46,6 +66,21 @@ poros recipes                              # the certified runs, and the machine
 anything downloads, says whether the machine is ready to train, and prints the next command.
 [Exit codes](cli.md#json-output-and-exit-codes) lists when it exits
 non-zero.
+
+## Updating
+
+```bash
+poros update            # asks, then runs the upgrade for how Poros was installed
+poros update --check    # the installed and latest versions, and the command; changes nothing
+```
+
+`poros update` runs `uv tool upgrade poros-train` for a uv tool install, `pipx upgrade
+poros-train` for pipx, and `pip install -U poros-train` otherwise. While a run is going, it
+refuses: update once the run ends.
+
+Once a day Poros asks PyPI for the latest release in the background and, when there is a newer
+one, says so in one line after a command. `POROS_NO_UPDATE_CHECK=1` turns that off; so do CI
+and `HF_HUB_OFFLINE=1`.
 
 ## From source
 
