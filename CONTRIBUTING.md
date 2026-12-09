@@ -23,6 +23,7 @@ the approach.
 - Real-hardware changes include `poros machine` output and run logs (we may not own the hardware).
 - Contributions are under the project's license, Apache-2.0.
 - CI runs for outside contributors start once a maintainer approves them.
+- Target `main`; `nightly` is rewritten from our source tree each release and can't take PRs.
 
 ## How a pull request lands
 

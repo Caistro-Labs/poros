@@ -195,6 +195,19 @@ def test_the_header_carries_the_arch_as_an_image_two_cells_wide(monkeypatch):
     assert "\x1b_Ga=T" in render([line], Palette("truecolor", True))
 
 
+def test_each_card_title_keeps_its_own_arch(monkeypatch):
+    """Two cards in the scrollback: the second title's image must not replace the first's
+    (kitty takes an id sent again off the screen), and a card redrawn keeps its own place."""
+    _images(monkeypatch, True)
+
+    def slot(line):
+        return next(t for t, st in c.titled(line) if st == "raw").rsplit(":", 1)[1]
+
+    first, second = c.event("Machine"), c.event("Models", "3 fit")
+    assert slot(first) != slot(second)
+    assert slot(first) == slot(c.event("Machine", "refreshed"))  # the same card, drawn again
+
+
 def test_the_arch_is_drawn_in_whole_pixels():
     """Two cells of 8 by 17 at twice their pixels (32 by 34): the 13 by 10 arch at 2x, solid
     pixels on even offsets, so a 1x screen showing it at half size keeps every edge sharp."""

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poros-train"
-version = "1.0.3"
+version = "1.0.3.1"
 description = "Fine-tune models bigger than your GPU: Poros streams the frozen 4-bit base through the GPU instead of holding it there."
 readme = "README.md"
 authors = [{ name = "Jeffrey Tigres", email = "contact@caistrolabs.com" }]

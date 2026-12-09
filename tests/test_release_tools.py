@@ -69,6 +69,15 @@ def test_version_refuses_one_that_is_not_semver(tmp_path):
     assert out.returncode == 1 and "MAJOR.MINOR.PATCH" in out.stderr
 
 
+def test_version_takes_a_fix_release_and_bumps_past_it(tmp_path):
+    tree = _project(tmp_path, pyproject="1.0.3.1", init="1.0.3.1", citation="1.0.3.1")
+    assert _release(tree, "version").stdout.strip() == "1.0.3.1"
+    assert "1.0.3.1 -> 1.0.4" in _release(tree, "bump", "patch").stdout
+    for bad in ("1.0.3.0", "1.0.3.1.1"):
+        tree = _project(tmp_path / bad, pyproject=bad, init=bad, citation=bad)
+        assert _release(tree, "version").returncode == 1
+
+
 @pytest.mark.parametrize(("part", "new"), [("patch", "1.0.1"), ("minor", "1.1.0"),
                                            ("major", "2.0.0")])
 def test_bump_writes_the_next_version_to_each_file(tmp_path, part, new):

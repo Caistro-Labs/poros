@@ -213,3 +213,19 @@ def test_install_on_omarchy_3_prints_the_waybar_module(home):  # no omarchy-shel
     module = json.loads(line.split(":", 1)[1].strip().rstrip(","))
     assert module == {"exec": "poros omarchy bar", "return-type": "json", "interval": 10,
                       "on-click": "omarchy-launch-tui poros runs"}
+
+
+def test_start_runs_the_forms_own_command_with_only_confirmation_flags():
+    """The panel's Start never hands Poros' answer to a shell: it runs the form's own
+    `poros agents train` argv, adding only flags of confirmations clicked through one by one."""
+    from poros.cli.questions import OVERRIDES
+
+    widget = (FILES / "Poros.qml").read_text()
+    start = widget[widget.index("function start()"):widget.index("function stop(")]
+    assert "sh" not in re.findall(r'"([^"]+)"', start) and "verdict.command]" not in start
+    assert "starting.command = trainArgs().concat(verdict.flags)" in start
+    allowed = set(re.findall(r'"(-[^"]+)"', widget[widget.index("property var confirms"):]
+                             .split("]", 1)[0]))
+    assert allowed == OVERRIDES - {"--detach", "-d", "--overwrite", "--trust-remote-code"}
+    # each confirmation is shown and clicked on its own, never the combined "all" answer
+    assert 'q.id !== "all"' in widget and "agreed.concat([verdict.id])" in start

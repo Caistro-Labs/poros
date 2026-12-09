@@ -330,11 +330,11 @@ def test_pty_menu_tab_completes_and_dispatches():
 )
 def test_pty_menu_arrow_navigation_runs_selected_command():
     """Down-arrow moves the selection; Enter runs the highlighted command."""
-    # Bare '/', Down once to move off the first row, Enter runs whatever is
-    # selected. We only assert the shell stays healthy and exits cleanly -- the
-    # navigation must not traceback or hang.
-    rc, text = _drive_pty(b"/\x1b[B\x1b[B\x1b\n/quit\n")
+    # Bare '/', Down seven times to /machine, Enter runs it in a tab of its own. (Esc and Enter in
+    # one write read as alt+enter, a command in a new tab: the old script ran /data that way.)
+    rc, text = _drive_pty(b"/" + b"\x1b[B" * 7 + b"\n/quit\n")
     assert rc == 0, text
+    assert "2 machine" in re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text), text  # its tab opened
     assert "bye." in text, text
     assert "Traceback" not in text, text[text.find("Traceback"):]  # the whole traceback
 
