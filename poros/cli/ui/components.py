@@ -10,7 +10,7 @@ import math
 import os
 import re
 import sys
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from poros.cli.ui.text import Line, S, ln, merge, width
 
@@ -62,9 +62,12 @@ MARK = [
     "██         ██",
 ]
 # The arch in a line is drawn as an image, two cells wide (ui/logos/caistro.svg): one image
-# per place it sits, so a place drawn again replaces its own. A line printed once has its own.
-PROMPT_SLOT, HEADER_SLOT, TITLE_SLOT, RUN_SLOT = range(4)
+# per place it sits, so a place drawn again replaces its own. A line printed once has its own,
+# and each card title its own, kept by the title's word: a card redrawn keeps its place, and
+# the card before it in the scrollback keeps its arch.
+PROMPT_SLOT, HEADER_SLOT, RUN_SLOT = range(3)
 _printed = itertools.count(100)
+_titles: Dict[str, int] = {}
 
 
 def mark(slot: Optional[int] = None) -> Line:
@@ -452,7 +455,7 @@ def titled(line: Line) -> Line:
     The aside's gap takes up the difference, so the line keeps its width."""
     if not line or line[0] != ("● ", "tx"):
         return line
-    lead = mark(TITLE_SLOT)
+    lead = mark(_titles.setdefault(line[1][0] if len(line) > 1 else "", next(_printed)))
     rest = list(line[1:])
     for i, (t, st) in enumerate(rest):
         if t.startswith("  ") and len(t) - len(t.lstrip(" ")) > 2:

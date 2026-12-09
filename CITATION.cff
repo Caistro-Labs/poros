@@ -13,7 +13,7 @@ authors:
   - given-names: Jeffrey
     family-names: Tigres
     affiliation: "Caistro Labs"
-version: 1.0.3
+version: 1.0.3.1
 license: Apache-2.0
 repository-code: "https://github.com/Caistro-Labs/poros"
 keywords:

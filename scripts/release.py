@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Release helper for Poros. Versions are semver, MAJOR.MINOR.PATCH, and a release's tag is
-v<version>.
+"""Release helper for Poros. Versions are MAJOR.MINOR.PATCH, or .N after it for a fix to that
+release, and a release's tag is v<version>.
 
   python scripts/release.py version                         print the version, or fail if the
                                                             files that hold it disagree
@@ -44,7 +44,7 @@ CELLS = ROOT / "poros" / "plan" / "cells.json"
 SHAPES = ROOT / "poros" / "plan" / "shapes.json"
 PENDING = "PENDING"
 
-SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(\.[1-9]\d*)?$")
 # The line in each file that holds the version, written back by `bump`.
 LINES = {
     PYPROJECT: re.compile(r'^version = "(?P<v>[^"]+)"$', re.MULTILINE),
@@ -89,12 +89,12 @@ def current_version() -> str:
         fail("the version differs between files: "
              + ", ".join(f"{k} {v}" for k, v in found.items()))
     if not SEMVER.match(version):
-        fail(f"{version} is not MAJOR.MINOR.PATCH")
+        fail(f"{version} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH.N")
     return version
 
 
 def next_version(current: str, part: str) -> str:
-    major, minor, patch = (int(x) for x in current.split("."))
+    major, minor, patch = (int(x) for x in current.split(".")[:3])
     if part == "major":
         return f"{major + 1}.0.0"
     if part == "minor":

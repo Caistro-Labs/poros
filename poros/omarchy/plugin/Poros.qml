@@ -20,6 +20,7 @@ Panel {
   property var models: []  // poros agents model list: those certified here, then on disk, first
   property var files: []  // the newest .jsonl files in the home folder
   property var check: null  // poros agents train ... --check, for the form below
+  property var agreed: []  // the confirmations said yes to so far (their ids), one click each
   property var fits: ({})  // model -> what its last check said, for the list
   property string model: ""
   property string dataPath: ""
@@ -79,6 +80,7 @@ Panel {
   function recheck() {
     check = null
     started = ""
+    agreed = []
     if (opened && model !== "" && dataPath !== "") checkSoon.restart()
   }
   onModelChanged: recheck()
@@ -103,29 +105,48 @@ Panel {
     sweeping.running = true
   }
 
-  // What the check says, and the command its answer runs: a question's own (the one that
-  // answers them all, when there are several), else the start it gives; none when it cannot fit
+  // What the check says, and what Start does: each confirmation in turn, its own prompt and its
+  // own click (never the combined "all"), the last one starting the run; none when it cannot fit
+  readonly property var confirms: ["--download", "--yes", "-y", "--force", "--allow-unvalidated",
+                                   "--unvalidated"]
   readonly property var verdict: {
     if (!check) return { busy: checking.running, text: checking.running ? "Checking" : "", command: "" }
     if (check.error) return { text: check.error.message, command: "", refused: true }
-    var asks = check.questions || []
+    var asks = (check.questions || []).filter(function(q) { return q.id !== "all" })
     var big = asks.filter(function(q) { return q.id === "wont_fit" })[0]
     if (big || check.fits === false)
       return { text: "Won't fit here", detail: big ? big.prompt.split(/[.:]/)[0] : check.fit_basis, command: "", refused: true }
-    var ask = asks.filter(function(q) { return q.id === "all" })[0] || asks[0]
+    var own = asks.filter(function(q) {
+      return q.choices.length === 1 && confirms.indexOf(q.choices[0].value) >= 0
+    })
+    var other = asks.filter(function(q) {  // a yes this panel does not give: the terminal's
+      return q.choices.length === 1 && /^-/.test(q.choices[0].value) && own.indexOf(q) < 0
+    })[0] || (own.length ? null : asks[0])
+    if (other)
+      return { text: other.prompt, detail: "Answer it in a terminal: poros train", command: "", refused: true }
+    var left = own.filter(function(q) { return agreed.indexOf(q.id) < 0 })
+    var ask = left[0]
     var plan = check.plan || {}
     return {
       text: ask ? ask.prompt : (check.fits ? "Fits this GPU" : "Should fit, not measured here"),
-      detail: plan.steps + " steps · " + plan.seq_len + " tokens · " + plan.rows + " rows",
+      detail: (own.length > 1 && ask ? (own.length - left.length + 1) + " of " + own.length + " · " : "")
+              + plan.steps + " steps · " + plan.seq_len + " tokens · " + plan.rows + " rows",
       steps: plan.steps,
       button: ask ? ask.choices[0].label : "Start",
-      command: ask ? ask.choices[0].command : (check.next || [])[0] || ""
+      command: "start",
+      id: ask ? ask.id : "",
+      last: left.length <= 1,
+      flags: own.map(function(q) { return q.choices[0].value })
+                .filter(function(f, i, all) { return all.indexOf(f) === i })
     }
   }
 
+  // Start runs this form's own train command, never a command string, with only the flags of the
+  // confirmations clicked through, each its own argument
   function start() {
-    if (!verdict.command || starting.running) return
-    starting.command = ["sh", "-c", verdict.command]
+    if (verdict.command === "" || starting.running) return
+    if (!verdict.last) { agreed = agreed.concat([verdict.id]); return }
+    starting.command = trainArgs().concat(verdict.flags)
     starting.running = true
   }
   function stop(id) {
@@ -222,9 +243,6 @@ Panel {
   }
   Process {
     id: starting
-    // the command Poros gave, whole; its `poros` is this one
-    environment: ({ PATH: (root.poros.indexOf("/") < 0 ? "" : root.poros.replace(/\/[^\/]*$/, "") + ":")
-                          + Quickshell.env("PATH") })
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {

@@ -5,7 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.3] - 2026-12-08
+## [1.0.3.1] - 2026-12-09
+
+Poros 1.0.3.1 fixes command handling in the Omarchy panel, missing card marks in inline sessions,
+and the pull-request base branch note.
+
+### Fixed
+- Omarchy panel: Start now runs `poros agents train` directly with model, data file, and steps as
+  separate arguments instead of passing a check-answer string to `sh -c`, adding nothing beyond
+  Poros's confirmation flags (such as `--download` or `--force`); any other answer is not
+  started, and the panel tells you to run it in a terminal.
+- In inline interactive sessions (without full-screen tabs), opening a second card blanked the
+  Caistro arch on earlier cards when kitty replaced the shared image. Each card title now keeps
+  its own arch, while a live card redrawn in place still reuses its own.
+- `CONTRIBUTING.md` now notes that pull requests should target `main`.
+
+## [1.0.3] - 2026-12-09
 
 Poros 1.0.3 shrinks the agent guide, connects exports to serving tools and `poros chat`, polishes
 CLI refusals and progress output, and adds Colab notebooks and Omarchy desktop integration.

@@ -484,8 +484,7 @@ Column {
     Gap { height: Style.space(20) }
     Figure {
       width: sheet.width
-      wrapMode: Text.WordWrap
-      maximumLineCount: 3
+      wrapMode: Text.WordWrap  // never cut: a confirmation's prompt is shown whole before its yes
       text: sheet.host.started || sheet.host.verdict.text || " "
       color: sheet.host.started || sheet.host.verdict.refused ? sheet.host.urgent
              : sheet.host.verdict.busy ? sheet.host.dim : sheet.host.ink
