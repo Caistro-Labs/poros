@@ -28,10 +28,14 @@ Type=Application
 Name=Poros
 Comment=Fine-tune models bigger than your GPU
 Exec={poros}
-Icon=utilities-terminal
+Icon={icon}
 Terminal=true
 Categories=Development;
 """
+# the launcher's icon: the Caistro arch (the CLI's own 13 by 10 grid) in Poros orange
+ICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">'
+        '<path fill="#FF6B35" fill-rule="evenodd" transform="translate(1.5 3)" '
+        'd="M0 0H6V5H5V6H3V7H2V10H0Z M7 0H13V10H11V7H10V6H8V5H7Z"/></svg>\n')
 MANIFEST = {"schemaVersion": 1, "id": PLUGIN, "name": "Poros", "version": __version__,
             "author": "Caistro Labs", "license": "Apache-2.0",
             "description": "Start, watch and stop Poros runs from the bar",
@@ -117,7 +121,9 @@ def install() -> None:
     said = Path(sys.argv[0])  # this poros, by its path: an older one can be first on PATH
     poros = str(said.absolute()) if said.name == "poros" else "poros"
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    files = {data / "applications" / "poros.desktop": DESKTOP.format(poros=poros)}
+    icon = data / "icons" / "hicolor" / "scalable" / "apps" / "poros.svg"
+    files = {icon: ICON,
+             data / "applications" / "poros.desktop": DESKTOP.format(poros=poros, icon=icon)}
     omarchy_4 = shutil.which("omarchy-shell")  # its bar takes widget plugins; Omarchy 3's is Waybar
     if omarchy_4:
         plugin = Path.home() / ".config" / "omarchy" / "plugins" / PLUGIN

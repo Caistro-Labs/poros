@@ -260,7 +260,7 @@ Panel {
       y: Math.round((parent.height - height) / 2)
       spacing: Style.space(8)
 
-      Mark { anchors.verticalCenter: parent.verticalCenter; color: root.brand }
+      Mark { y: Math.round((parent.height - height) / 2); color: root.brand }  // whole pixels: crisp
       Text {
         id: label
         anchors.verticalCenter: parent.verticalCenter

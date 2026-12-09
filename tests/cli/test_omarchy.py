@@ -180,6 +180,8 @@ def test_install_writes_the_launcher_and_omarchy_4s_plugin(home, monkeypatch):
     assert f"omarchy plugin enable {PLUGIN} --section right" in out.output
     desktop = (home / ".local/share/applications/poros.desktop").read_text()
     assert f"Exec={home}/venv/bin/poros\n" in desktop and "Terminal=true\n" in desktop
+    icon = home / ".local/share/icons/hicolor/scalable/apps/poros.svg"
+    assert f"Icon={icon}\n" in desktop and "M0 0H6V5" in icon.read_text()  # the arch
     plugin = home / ".config/omarchy/plugins" / PLUGIN
     manifest = json.loads((plugin / "manifest.json").read_text())
     # what omarchy-plugin-validate and the shell's registry hold a manifest to

@@ -139,13 +139,14 @@ Column {
     height: name.implicitHeight
 
     Mark {
-      px: 1
+      id: arch
+      px: name.font.pixelSize * 0.722 / 10  // as tall as the capitals of "Poros" (Geist Pixel)
       color: sheet.host.brand
-      y: Math.round(name.y + name.baselineOffset - height)
+      y: name.y + name.baselineOffset - height
     }
     Text {
       id: name
-      x: Style.space(20)
+      x: Math.round(arch.width + Style.space(8))
       text: "Poros"
       color: sheet.host.ink
       font.family: sheet.host.pixel
