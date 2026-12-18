@@ -95,9 +95,13 @@ def _run(said: str, whole: bool = False) -> runs.Run:
     """A run by the forms `run` takes. ``whole``: its whole id alone, for what deletes."""
     every = runs.all_runs()
     ids = [r.id for r in every]
-    found = said if whole else run_words.resolve(said, ids, newest=ids[0] if ids else None,
-                                                 names=[(r.name, r.id) for r in every])
+    meant = run_words.resolve(said, ids, newest=ids[0] if ids else None,
+                              names=[(r.name, r.id) for r in every])
+    found = said if whole else meant
     hit = next((r for r in every if r.id == found), None)
+    if hit is None and whole and not isinstance(meant, run_words.RunMiss):
+        raise Refusal("E_NOT_FOUND", "Its whole id", f"a delete names a run by its whole id, and "
+                      f"{said} is run {meant}: name {meant}", context=["nothing was deleted"])
     if hit is None:
         why = found.reason if isinstance(found, run_words.RunMiss) else runs.miss(said)
         raise Refusal("E_NOT_FOUND", "No such run", why, fix="poros runs", note="lists them")

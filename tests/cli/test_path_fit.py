@@ -363,3 +363,51 @@ def test_the_warmup_reads_as_the_run_takes_it(receipts):
     assert _row(sheet, "warmup_steps=").shown == "4 (of 100)"
     long = Sheet(sheets.train_form(parse(CARD_SAYS + " --steps 2000"), _ctx(receipts)))
     assert next(o for o in _row(long, "more").options() if o.value == "warmup_steps=").now == "100"
+
+
+def test_the_plan_keys_carry_the_ring_the_experts_format_and_the_precision():
+    """The card's plan reads --sss-ram (the SSD store's ring in host RAM), Inkling 2 Mini's
+    moe_expert_format and precision (its optimizer state in host RAM): kept as given."""
+    said = {"sss_ram": 8 << 30, "moe_expert_format": "nf4", "precision": "fast", "data": "x"}
+    assert shared._plan_keys(said) == {k: said[k] for k in ("sss_ram", "moe_expert_format",
+                                                           "precision")}
+
+
+def test_check_refuses_what_the_start_refuses(tmp_path, monkeypatch):
+    """`train --check` meets the start's own refusals: a looped decoder's targets, a dense SSD
+    run's standard loader, what a Mac cannot honour; and under `poros agents` (which detaches
+    the start unless told --wait) an --output."""
+    import types
+
+    from poros.cli import contract
+    from poros.cli.verbs import train, train_run
+    from poros.core.errors import PorosConfigError
+    from poros.core.refusal import Refusal
+
+    mac = Context(cwd=tmp_path, fixed_gpu=PlanGpu(name="Apple M4", total_gib=16.0,
+                                                  free_gib=None, source="spec", unified=True),
+                  fixed_cached=frozenset())
+
+    def refused(ctx, entry, model_type, **cfg):
+        monkeypatch.setattr(train_run, "config_dict", lambda a, out: {
+            "model_name_or_path": "m", "dataset": "d.jsonl", **cfg})
+        a = types.SimpleNamespace(plan=types.SimpleNamespace(entry=entry, model_type=model_type))
+        with pytest.raises(PorosConfigError) as raised:
+            train._start_refusal(a, ctx)
+        return str(raised.value)
+
+    cuda = _ctx(tmp_path)
+    assert "takes no lora_target_modules" in refused(cuda, "moe", "inkling2_loop_text",
+                                                     lora_target_modules="experts")
+    assert "nf4_load_strategy: gpu" in refused(cuda, "dense", "qwen2", store="ssd",
+                                               store_path=str(tmp_path), nf4_load_strategy="gpu")
+    assert "This Mac cannot honour precision='fast'" in refused(mac, "dense", "qwen2",
+                                                                precision="fast")
+    monkeypatch.setenv("POROS_AGENT", "1")
+    monkeypatch.delenv("POROS_DEV_SIMULATE", raising=False)
+    (tmp_path / "notes.jsonl").write_text('{"text": "hello"}\n' * 40)
+    words = ["train", "Qwen/Qwen2.5-7B", "--data", "notes.jsonl", "--output", "x", "--check"]
+    with pytest.raises(Refusal, match="a run that returns at once trains in its own folder"):
+        train.resolve(parse(words), cuda)
+    monkeypatch.setattr(contract, "_waiting", True)  # --wait: the start trains into that folder
+    train.resolve(parse(words), cuda)

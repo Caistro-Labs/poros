@@ -91,3 +91,7 @@ by `poros models` in Poros' own colors. Their license ships beside them
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+The F5-TTS 1.2.0 model components under poros/diffusion/f5 are adapted from
+https://github.com/SWivid/F5-TTS. Copyright (c) 2024 Yushen CHEN.
+The included MIT license applies to those components.

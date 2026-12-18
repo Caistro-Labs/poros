@@ -383,9 +383,12 @@ class TrainResult:
 
 
 def _done_card(r: TrainResult, wc: int, t: float, painter: Any) -> List[Line]:
-    series = r.series or Series(len(r.losses)).extend(r.losses)
     every = r.every if r.series is not None else 1  # the live line has a point a step
     per = 1 if r.series is not None else max(1, r.every)  # else a point is ``every`` steps
+    # a resumed run with no live line: its points stand after the steps before it, as the live
+    # card draws them, so the axis counts the run's own steps
+    lead = 0 if r.series is not None else r.offset // per
+    series = r.series or Series(lead + len(r.losses)).extend(r.losses)
     evals = _clamped([(step // per, v) for step, v in (
         r.evals or ([(0, r.eval_start), (r.steps, r.eval_end)]
                     if r.eval_start is not None and r.eval_end is not None else []))],
@@ -404,7 +407,8 @@ def _done_card(r: TrainResult, wc: int, t: float, painter: Any) -> List[Line]:
     rows = rc.curve_rows(_room()) or rc.SHORT
     painter = painter if len(series.line) >= 2 else None  # one point: the cells' dot
     k = rc.Card(series=series, last=series.total - 1 if r.series is None else
-                min(r.steps, series.total) - 1, rows=rows, offset=r.offset, evals=evals,
+                min(r.steps, series.total) - 1, rows=rows,
+                offset=r.offset if r.series is not None else lead, evals=evals,
                 spikes=sorted((j + 1) * every - 1 for j in c.spikes(r.losses)),
                 first=r.first_loss if r.first_loss is not None else
                 r.losses[0] if r.losses else None,

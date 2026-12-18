@@ -580,9 +580,10 @@ class _Checkpointing(_TrainerState):
     def keep_recorded_compute(self, ckpt: "str | Path", *, resume: bool) -> None:
         """What the run at ``ckpt`` computed with, for a resume or an eval of it: its attention
         kernel (a dense model; a Mac's long-row paths), its soft-capped head's loss,
-        poros.Run's head and its Gated DeltaNet mode, read once from its poros_config.json
-        (poros.train.compute: ``keep_checkpoint_attention``, ``keep_checkpoint_head_loss``,
-        ``keep_checkpoint_run_head``, ``keep_checkpoint_linear_attention``). A looped decoder's
+        poros.Run's head, its Gated DeltaNet mode and its precision, read once from its
+        poros_config.json (poros.train.compute: ``keep_checkpoint_attention``,
+        ``keep_checkpoint_head_loss``, ``keep_checkpoint_run_head``,
+        ``keep_checkpoint_linear_attention``, ``keep_checkpoint_precision``). A looped decoder's
         expert compute is restored beside it, in ``load_checkpoint``.
         Called by ``load_checkpoint``, and by ``poros eval`` before it scores the base."""
         try:
@@ -603,6 +604,7 @@ class _Checkpointing(_TrainerState):
         if getattr(self, "block_manager", None) is not None:
             # and the Gated DeltaNet mode it took, from the same read
             compute.keep_checkpoint_linear_attention(saved, resume=bool(resume))
+        compute.keep_checkpoint_precision(saved)  # after the mode, which decides what takes it
 
     def load_checkpoint(
         self,
@@ -801,6 +803,7 @@ class _Checkpointing(_TrainerState):
         if load_optimizer and load_rng:  # a resume continues the run the checkpoint was
             self._run_id, self._run_parent = checkpoints.lineage_of(
                 ckpt, Path(self.config.output_dir), self._run_id)
+            self._resumed = True
         writer = getattr(self, "_event_writer", None)
         if load_optimizer and load_rng and writer is not None:
             # events.jsonl stays append-only (a tail keeps its place): the marker supersedes the

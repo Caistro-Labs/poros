@@ -1,6 +1,7 @@
 """train: fine-tune a model on your data.
 
     poros train qwen2.5-7b-instruct --data chats.jsonl
+    poros media                # speech, music, images and video: poros media's own picker
     poros train --from last --data prefs.jsonl
     poros train Qwen/Qwen2.5-7B-Instruct --data ./data/ --steps 300 --seq-len 1024
 
@@ -11,16 +12,18 @@ Flags:
     --seq-len N       tokens per row (default: the length that holds 95% of your rows whole,
                       or a shorter one where the check refuses that one)
     --rank N          LoRA rank (default 16, as the recipes train)
-    --block-size N    layers resident at once (default 4, as the recipes train)
+    --block-size N    layers resident at once (default 1 on Mac, 1 or 4 on NVIDIA GPUs)
     --recipe NAME     sft, dpo, ipo, kto, orpo, simpo, auto or your loop.py (default: by the data)
     --from RUN        start from that run's adapter: DPO after SFT (an id or last), or
                       from one checkpoint of it: poros://<run>/weights/<step>, or best
     --eval FILE       held-out rows, the data's shape: scored before training, at each
                       checkpoint and after (default: chats and pairs hold 5% out; text
                       rows train every row and hold none out, unless --recipe sft)
-    --store WHERE     a MoE model's experts: ram (default, fastest), or ssd to
-                      stream them from a .sss file in ~/.poros/sss (or a folder
-                      you name: --store /mnt/nvme) and use a few GiB of RAM
+    --store WHERE     the frozen weights (a MoE model's experts, a dense model's
+                      layers): ram (default, fastest), or ssd to stream them from
+                      a .sss file in ~/.poros/sss (or a folder you name: --store
+                      /mnt/nvme) and use a few GiB of RAM. The file is written
+                      once, about 0.52 GB per billion weights, and reused
     --name NAME       the run's name (default: model, data and date)
     --output DIR      where the adapter goes (default: the run's own folder); not
                       for a run in the background, which keeps its own
@@ -39,10 +42,12 @@ Flags:
                       path=NAME picks how a CUDA run trains a step, with the same
                       result each way: efficient (default) takes less VRAM than fast;
                       fast is the fastest; sequential is slower and can peak lower;
-                      with --store ssd, fast+cache is the fastest. With
-                      linear_attention=kernel, sequential can give a different
-                      result from efficient or fast. Inkling 2 Mini always trains on
-                      sequential. poros recipes shows what each certified run measured.
+                      with --store ssd, fast+cache is the fastest. On dense Qwen3.5,
+                      3.6, and 3.8 models, the default linear-attention kernel can
+                      give a different result on sequential than on efficient or fast
+                      (set linear_attention=reference to keep every path equal).
+                      Inkling 2 Mini always trains on sequential. poros recipes shows
+                      what each certified run measured.
                       eval_checkpoints=false skips the held-out score at each
                       checkpoint; eval_steps=N scores every N steps (default 500).
 
@@ -51,15 +56,16 @@ With a config file:
     --resume-from DIR|latest      continue from a checkpoint folder, or the newest one in
                                   the config's output_dir, bit for bit
     --steps N, --seq-len N        override max_steps, max_seq_length
-    --block-size N, --store W     override block_size, the expert store (--sss-ram too)
+    --block-size N, --store W     override block_size, the weights' store (--sss-ram too)
     --path NAME                   override path: efficient, fast, or sequential
     --output-dir DIR              override output_dir
     --force                       train even where the check refuses the run
     --trust-remote-code           for a base model that ships its own code
     --detach, --yes, --unvalidated  as above
 
-Every recipe trains at the settings Poros's certified runs use (NF4, 4 layers
-on the GPU at once, steps of 8 rows, rank 16, alpha 32, no dropout); SFT at lr
+Every recipe trains at the settings Poros's certified runs use (NF4, steps of
+8 rows, rank 16, alpha 32, no dropout). Dense models hold 4 layers on the GPU
+at once (1 on a Mac or Qwen3.5, 3.6, and 3.8 up to 2,048 tokens). SFT runs at lr
 2e-4 for 2 epochs, DPO at lr 5e-6 for 1. What is not
 said is inferred or defaulted, and every value shows where it came from.
 In a terminal the run is shown first: Start, Change a setting, or Cancel.
@@ -293,7 +299,7 @@ RECIPES = ("auto", "sft", "dpo", "ipo", "kto", "orpo", "simpo")
 
 
 def sss_dir() -> Path:
-    """Where ``--store ssd`` keeps a model's .sss expert file unless told."""
+    """Where ``--store ssd`` keeps a model's .sss file unless told."""
     from poros.cli.context import home
 
     return home() / "sss"
@@ -489,6 +495,10 @@ def _inherit(a: "TrainAction", parent, rank: Optional[int]) -> None:
     if was:
         a.rank = was
         a.provenance["rank"] = Source(kind="inferred", detail=f"from run {parent.id}")
+    if saved.get("lora_target_modules") is None:  # a MoE run from before 1.0.5: its experts alone
+        from poros.moe.legacy import recorded_targets
+
+        saved["lora_target_modules"] = recorded_targets(None, parent.output_dir)
     for key in ("lora_alpha", "lora_target_modules"):
         if saved.get(key) is not None and key not in a.config:
             a.config[key] = saved[key]
@@ -629,9 +639,12 @@ def resolve(s: Sentence, ctx: Context) -> Draft[TrainAction]:
             "--gpu plans for another card; train always runs on this machine's GPU",
             context=["poros recipes lists the machines each certified run used"],
         )
-    if a.detach and a.output:
-        from poros.core.env import under_agent
+    from poros.cli import contract
+    from poros.core.env import under_agent
 
+    # `poros agents train --check`: the start it offers detaches (no --wait)
+    if (a.detach or (s.flags.get("--check") and under_agent() and not contract._waiting
+                     and not simulate.enabled())) and a.output:
         # what to drop, as it was said: --output or output=. `poros agents train` detaches
         # unless it is told --wait, so there --detach is a word the caller never wrote
         said = "output=" if "output" in s.clauses and "--output" not in s.flags else "--output"
@@ -785,6 +798,11 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
     # the run's settings its plan reads (shared.PLAN_KEYS): yours, else the recipe's
     said = a.plan_said = {**{k: preset[k] for k in shared.PLAN_KEYS if k in preset}, **a.config,
                           **({"block_size": a.block_size} if a.block_size else {})}
+    if (not ctx.unified and not a.block_size and "block_size" not in a.config
+            and _graphed_here(a, said, choice)):  # the block the run's check takes
+        from poros.preflight.fit import GRAPHED_BLOCK
+
+        said["block_size"] = GRAPHED_BLOCK
 
     def plan(seq_len: int) -> PlanOutput:
         p = shared.plan_for(a.model, ctx, seq_len=seq_len, download=True, path_settings=said,
@@ -798,10 +816,11 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
         return p if took is p else took.model_copy(update={"download": p.download})
 
     a.plan = plan(a.seq_len)
-    if a.config.get("store", "ram") != "ram" and a.plan.entry != "moe" and not ctx.unified:
-        raise Refusal("E_USAGE", "RAM only", f"{a.model.split('/')[-1]} is a dense model; "
-                      "only MoE experts stream from an SSD",
-                      context=["drop --store: dense models train from RAM"])
+    if a.config.get("store", "ram") not in ("ram", "ssd") and a.plan.entry != "moe" \
+            and not ctx.unified:
+        raise Refusal("E_USAGE", "RAM or SSD", f"{a.model.split('/')[-1]} is a dense model; "
+                      "a plugin store holds MoE experts only",
+                      context=["--store ram (the default) or --store ssd"])
     # not ``said``: plan() above reads that name (the plan's settings) when fitted_length calls it
     length_from = a.provenance.get("seq_len")
     if a.plan.fits is False and (length_from is None or length_from.kind != "given"):
@@ -813,35 +832,42 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
             a.provenance["seq_len"] = Source(
                 kind="inferred",
                 detail="the longest the check does not refuse on this GPU; longer rows are cut")
-    if a.plan.entry == "moe":  # what the MoE path refuses, refused here in its own words
-        _moe_refusal(a, ctx)
+    _start_refusal(a, ctx)  # what the start refuses in the config, here in its own words
     from poros.cli.sheets.fit import certified_run, run_settings
 
     a.certified = certified_run(a.model, run_settings(a), ctx, (a.recipe or "").lower())
     return a
 
 
-def _moe_refusal(a: TrainAction, ctx: Context) -> None:
-    """A setting the MoE path refuses at its load (poros.preflight.start.moe_settings_refusal:
-    a block_size, a LoRA bias, ...), raised before the card, in that refusal's words."""
+def _start_refusal(a: TrainAction, ctx: Context) -> None:
+    """A setting the start refuses (what a Mac cannot honour, poros.metal.validate; the MoE
+    path's, poros.preflight.start.moe_settings_refusal: a block_size, a LoRA bias, ...; a dense
+    SSD run's loader), raised before the card and by --check, in that refusal's words."""
     from poros.cli.verbs.train_run import config_dict
     from poros.core.config import PorosConfig
-    from poros.preflight.start import moe_settings_refusal
+    from poros.preflight.start import moe_settings_refusal, ssd_loader_refusal
 
     try:
         cfg = PorosConfig(**config_dict(a, str(ctx.cwd / "out")))
     except Exception:  # the run's own config check says what is wrong with it
         return
-    err = moe_settings_refusal(cfg, ctx.unified)
+    if ctx.unified:
+        from poros import metal
+
+        metal.validate(cfg)
+    err = (moe_settings_refusal(cfg, ctx.unified, a.plan.model_type) if a.plan.entry == "moe"
+           else ssd_loader_refusal(cfg, ctx.unified))
     if err is not None:
         raise err
 
 
 def _ssd_room(a: TrainAction, ctx: Context, p: PlanOutput) -> Optional[float]:
-    """For a MoE run on the RAM store short of host RAM: the SSD store's peak host RAM where the
-    check passes it there (as poros.preflight.fit.ssd_alternative asks), else None: what lets
-    the refusal's words offer the SSD store only where it helps."""
-    if p.entry != "moe" or a.config.get("store", "ram") != "ram" or p.host_fits is not False:
+    """For a run on the RAM store short of host RAM (a MoE model, or a dense one on CUDA): the
+    SSD store's peak host RAM where the check passes it there (as
+    poros.preflight.fit.ssd_alternative asks), else None: what lets the refusal's words offer
+    the SSD store only where it helps."""
+    if p.entry not in ("moe", "dense") or a.config.get("store", "ram") != "ram" \
+            or p.host_fits is not False or ctx.unified:
         return None
     try:
         q = shared.plan_for(a.model, ctx, seq_len=a.seq_len, rank=a.rank, store="ssd",
@@ -963,6 +989,49 @@ def _what_fits(a: TrainAction, ctx: Context) -> Optional[tuple]:
     return command.shorter_that_fits(a.seq_len, floor, plan)
 
 
+def _other_settings(a: TrainAction, ctx: Context) -> list[str]:
+    """For a run its plan puts past the card: each change of one setting the check does not
+    refuse (command.runs_unasked), at the run's other settings, as the command line says it: on
+    a CUDA card the sequential path where a run set another and a smaller block where the run
+    keeps its block, then a shorter length (_what_fits). Offered before --force."""
+    if a.plan is None:
+        return []
+    said = dict(a.plan_said or a.config)
+    out: list[str] = []
+
+    def passes(**change: Any) -> bool:
+        try:
+            q = shared.plan_for(a.model, ctx, seq_len=a.seq_len, config_json=True,
+                                path_settings={**said, **change}, **(a.plan_kw or {}))
+        except Exception:  # advice only: never the reason a card fails
+            return False
+        return command.runs_unasked(q)
+
+    if (not ctx.unified and a.config.get("path") not in (None, "", "sequential")
+            and passes(path="sequential")):
+        out.append("path=sequential")
+    block = said.get("block_size")
+    if not ctx.unified and a.plan.entry == "dense" and isinstance(block, int):
+        out += [f"--block-size {b}" for b in (2, 1) if b < block and passes(block_size=b)][:1]
+    found = _what_fits(a, ctx)
+    return out + ([f"--seq-len {found[0]}"] if found else [])
+
+
+def _graphed_here(a: TrainAction, said: dict, choice: Any) -> bool:
+    """Whether the run's check gives this model GRAPHED_BLOCK (poros.preflight.fit.graphed_block):
+    a dense Qwen3.5's chat or SFT rows on a CUDA GPU, block_size left to Poros."""
+    from poros.plan.configs import read_model_config
+    from poros.preflight.fit import graphed_applies
+    from poros.recipes import PAIRS
+
+    try:
+        mc = read_model_config(a.model)
+    except Exception:  # noqa: BLE001 -- no config.json here: the recipe's block stands
+        return False
+    return graphed_applies({**said, "max_seq_length": a.seq_len}, mc,
+                           rows=getattr(choice, "name", None) not in (*PAIRS, "classic"))
+
+
 def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
     if mac.mac_row(a.model, ctx) and a.disk is None:
         return [mac.store_question(a.model)]
@@ -993,7 +1062,7 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
         raise Refusal("E_GPU_UNSUPPORTED", "Not a supported GPU",
                       p.fit_basis.removeprefix("refused on this card: "), context=[GPU_FIX])
     if p is not None and (past or p.host_fits is False) and not a.force:
-        from poros.cli.sheets.fit import host_said, plain
+        from poros.cli.sheets.fit import host_said
 
         found = None  # a shorter length the check does not refuse: offered before --force
         if p.host_fits is False:  # host RAM first, in words; the GPU too where it is short
@@ -1004,15 +1073,21 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
             held = ("; drop store=ram to read the frozen layers from the disk"
                     if ctx.unified and a.config.get("store") == "ram" else "")
             where = "this Mac, with every layer held from RAM" if held else "the GPU"
-            found = _what_fits(a, ctx)
-            shorter = f"; {plain(command.fits_said('--seq-len', *found))}" if found else ""
+            found = _other_settings(a, ctx)
+            shorter = "".join(f"; {x} is not refused" for x in found)
             said = (f"This run may not fit {where} at these settings{shorter}{held}. "
                     "Start anyway to try it: it stops with an out-of-memory error if it does not "
                     "fit")
-        if found:
+        if found and found[0].startswith("--seq-len"):  # a shorter length alone, as it was
             out.append(Question(id="wont_fit", prompt=said, flag="--seq-len", choices=[
-                Choice(value=str(found[0]), label=f"Train at --seq-len {found[0]}",
+                Choice(value=found[0].split()[1], label=f"Train at {found[0]}",
                        note="truncates longer rows"),
+                Choice(value="--force", label="Start anyway")]))
+        elif found:  # each answer a whole setting (questions.commands_for), --force last
+            out.append(Question(id="wont_fit", prompt=said, flag="", choices=[
+                *(Choice(value=x, label=f"Train with {x}",
+                         note="truncates longer rows" if x.startswith("--seq-len") else "")
+                  for x in found),
                 Choice(value="--force", label="Start anyway")]))
         else:
             out.append(_confirm("wont_fit", said, "--force", "Start anyway"))
@@ -1085,9 +1160,12 @@ def checked(a: TrainAction, asks: list[Question], start: str) -> TrainCheckOutpu
     """`train --check`: the plan's verdict and download, and what a start would ask."""
     from poros.cli.verbs.train_run import plan_said
 
+    p = a.plan
+    # the verdict and its reason say one thing: a run short of host RAM says so first
+    basis = "; ".join([p.host_fit_basis, p.fit_basis]) if p.host_fits is False else p.fit_basis
     return TrainCheckOutput(
-        model=a.model, fits=False if any(q.id == "wont_fit" for q in asks) else a.plan.fits,
-        fit_basis=a.plan.fit_basis, download_gib=a.plan.download.value, plan=plan_said(a),
+        model=a.model, fits=False if any(q.id == "wont_fit" for q in asks) else p.fits,
+        fit_basis=basis, download_gib=p.download.value, plan=plan_said(a),
         questions=asks, next=[] if asks else [start])
 
 

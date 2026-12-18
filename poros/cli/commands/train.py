@@ -38,13 +38,13 @@ def _starter_config_yaml(model: str, dataset: str, output: str) -> str:
         knobs = "# lora_rank: 16           # higher = more adapter capacity, more memory\n"
     else:
         intro = """\
-# Everything omitted uses the validated defaults (NF4, rank-16 LoRA,
-# block size 4). Full reference: poros schema config"""
+# Everything omitted uses the validated defaults (NF4, rank-16 LoRA, automatic
+# block size: 1 on Mac, 1 or 4 on NVIDIA). Full reference: poros schema config"""
         source = "an HF Hub id or a local model directory"
         knobs = """\
 # max_seq_length: 1024    # tokens per training example
 # lora_rank: 16           # higher = more adapter capacity, more VRAM
-# block_size: 4           # lower = less VRAM, slower steps
+# block_size: 4           # omit for auto (1 or 4); lower saves VRAM where 4 is default
 # save_steps: 50          # write checkpoint-<step> dirs during training;
 #                         # resume later with: poros train ... --resume-from latest
 # path: fast              # CUDA: fastest, more VRAM (default efficient: less VRAM than
@@ -159,10 +159,10 @@ def init(
     out(lines)
 
 
-_STORE_HELP = ("Where MoE experts live: 'ram' (default), 'ssd:/path' (a .sss file on a "
-               "local SSD, written on the first run and reused; it does not change what "
-               "training computes), or "
-               "a store an installed plugin package provides: 'name' or 'name:/path'.")
+_STORE_HELP = ("Where the frozen weights live (a MoE model's experts, a dense model's layers): "
+               "'ram' (default), 'ssd:/path' (a .sss file on a local SSD, written on the first "
+               "run and reused; it does not change what training computes), or a MoE expert "
+               "store an installed plugin package provides: 'name' or 'name:/path'.")
 
 
 def _resolve_resume_from(resume_from: str, output_dir: str) -> Path:
@@ -768,6 +768,8 @@ def decided_back(cfg: "PorosConfig", at: "PorosConfig") -> None:
     for name in PLACEMENT_FIELDS:
         if getattr(cfg, name) != getattr(at, name):
             setattr(cfg, name, getattr(at, name))
+    if at.block_size_reason and not cfg.block_size_reason:  # a block the check chose, and why
+        cfg.block_size_reason = at.block_size_reason
     placed = set(PLACEMENT_FIELDS)
     cfg.__pydantic_fields_set__ = ((set(cfg.model_fields_set) - placed)
                                    | (set(at.model_fields_set) & placed))
@@ -898,7 +900,7 @@ COVERAGE_WITNESS = ("the fetched tokenizer no longer confirms that dataset rows 
 #: A measured placement the gate granted,
 #: dropped at the run's own load because the compute is not the measured runs'.
 COVERAGE_DROPPED = ("before loading weights, {why}, so no measured run covers this compute; "
-                    "placement was recomputed using the 1.0.0 placement and estimate where they "
+                    "placement was recomputed using the default placement and estimate where they "
                     "are more conservative")
 
 

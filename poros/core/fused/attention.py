@@ -137,6 +137,40 @@ def attention_forward(module: torch.nn.Module, query: torch.Tensor, key: torch.T
     return sdpa_efficient(query, key, value, scaling).contiguous(), None
 
 
+FP32_NAME = "poros_sdpa_fp32"
+
+
+def fp32_attention_forward(module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor,
+                           value: torch.Tensor, attention_mask: Any, dropout: float = 0.0,
+                           scaling: float | None = None, is_causal: bool | None = None,
+                           **kwargs: Any) -> tuple[torch.Tensor, None]:
+    """transformers' attention-function signature: a causal unmasked fp32 call through
+    ``poros.core.fused.attn32`` (fp32 accuracy from fp16 split products on the tensor cores,
+    deterministic, the GQA groups taken by the kernel); any other call through transformers'
+    SDPA function. Dense Qwen3.5's full attention takes it (``fused._attn32_forward``)."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+
+    from poros.core.fused import attn32
+
+    causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
+    if (causal and query.dtype == torch.float32 and not torch.is_autocast_enabled()
+            and sdpa_usable(query, key, value, attention_mask, dropout, kwargs)
+            and kwargs.get("cache") is None and attn32.supported(query, key, value)):
+        scale = scaling if scaling is not None else query.shape[-1] ** -0.5
+        return attn32.attention(query, key, value, float(scale),
+                                products=attn32.PRODUCTS[0]), None
+    return sdpa_attention_forward(module, query, key, value, attention_mask, dropout=dropout,
+                                  scaling=scaling, is_causal=is_causal, **kwargs)
+
+
+def register_fp32() -> None:
+    from transformers import AttentionInterface
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, AttentionMaskInterface
+
+    AttentionInterface.register(FP32_NAME, fp32_attention_forward)
+    AttentionMaskInterface.register(FP32_NAME, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
+
+
 LONG_NAME = "poros_sdpa_long"
 # What a call may carry that the kernel does not compute (an attention soft cap, sinks): such a
 # call keeps transformers' SDPA function. A model's calls carry them or not by its config, the

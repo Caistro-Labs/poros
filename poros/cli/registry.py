@@ -62,6 +62,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("docs", verb=V + "docs", typer=True, agent=True,
             about="The docs, offline, from this install."),
     # the config-file forms and the advanced tools (Typer's)
+    Command("media", typer=True, typer_first=True, agent=True, shell=True,
+            about="Train and sample voice, music, sound, image and video models."),
     Command("report", typer=True, typer_first=True, section="verbs", shell=True),
     Command("init", typer=True, typer_first=True, section="advanced", shell=True),
     Command("check", typer=True, typer_first=True, section="advanced", shell=True),

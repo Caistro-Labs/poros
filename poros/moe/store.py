@@ -414,6 +414,14 @@ class _ExpertDequantCache:
             return
         self._layer, self._store, self._whole = None, {}, {}
 
+    def _spill(self) -> None:
+        """Each batched decode's experts filed one by one, for a call with other experts. Done
+        only when such a call comes: a layer whose calls all ask the same experts (Qwen4's fused
+        compute asks all 256) never splits its decodes, 256 views each."""
+        for (keys, name), out in self._whole.items():
+            for k, w in zip(keys, out):
+                self._store.setdefault((k, name), w)
+
     @contextlib.contextmanager
     def held(self):
         """On, and kept through every ``clear`` until the end: a looped decoder's update run
@@ -438,13 +446,12 @@ class _ExpertDequantCache:
         if whole is not None:
             self.hits += len(keys)
             return whole
+        self._spill()
         missing = [i for i, k in enumerate(keys) if (k, tensor_name) not in self._store]
         self.misses += len(missing)
         self.hits += len(keys) - len(missing)
         if len(missing) == len(keys):  # nothing cached: the batched call itself
             out = decode_experts(block, keys, tensor_name)
-            for k, w in zip(keys, out):
-                self._store[(k, tensor_name)] = w
             self._whole[(tuple(keys), tensor_name)] = out
             return out
         if missing:

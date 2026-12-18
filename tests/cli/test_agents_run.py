@@ -577,7 +577,9 @@ def test_the_guide_says_what_a_mac_does_and_one_rule_per_platform():
     assert "`E_OOM`" in mac and "`load` line" in mac and "full precision" in mac
     # when a checkpoint is saved: its save steps (a Mac's from its table), a stop, the end
     assert "every `save_steps` steps" in guide and "Mac table sets it" in guide
-    assert "when it is stopped" in guide and "at its end" in guide
+    flat = " ".join(guide.split())
+    assert "when stopped with `poros runs stop`" in flat and "at its end" in flat
+    assert "Ctrl-C stops at once and saves no checkpoint" in flat
     sentences = re.split(r"(?<=[.)])\s", " ".join(guide.split()))
     for said in (s for s in sentences if "2e-4" in s or "x 8 accumulated" in s):
         assert "CUDA" in said, said  # each rate and batch names the platform it is for

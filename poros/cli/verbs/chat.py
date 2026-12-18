@@ -93,8 +93,11 @@ def _weights(trainer: Any) -> list:
 
 
 def _put(trainer: Any, weights: list) -> None:
-    for p, w in zip((p for p in trainer.model.parameters() if p.requires_grad), weights):
-        p.data.copy_(w)
+    import torch
+
+    with torch.no_grad():  # a tracked write: the layer adapters' bf16 copies refresh from it
+        for p, w in zip((p for p in trainer.model.parameters() if p.requires_grad), weights):
+            p.copy_(w)
 
 
 def run(a: ChatAction, ctx: Context) -> ChatOutput:

@@ -168,10 +168,7 @@ def cli() -> None:
     from poros.core.env import safe_path
 
     os.environ["PATH"] = safe_path()  # before anything here or in a library spawns a tool by name
-    click_mod = _click_module()
-    from rich.markup import escape
-    from typer.main import get_command
-
+    from poros.cli.media import outer_args
     from poros.core.env import quiet_hub_notice
     from poros.runs import make_home
 
@@ -189,7 +186,9 @@ def cli() -> None:
     while lead < len(argv) and argv[lead] == "--json":
         lead += 1
     if lead and lead < len(argv) and argv[lead] not in ("--help", "-h"):
-        argv = argv[lead:] + ["--json"]  # `poros --json train run.yaml`: --json is per command
+        args = argv[lead:]
+        split = len(outer_args(args))
+        argv = [*args[:split], "--json", *args[split:]]
     elif lead:  # bare `poros --json`: JSON mode for the "no command" error
         os.environ["POROS_OUTPUT"] = "json"
         argv = argv[lead:]
@@ -201,8 +200,8 @@ def cli() -> None:
         argv = agent_commands.enter(argv[1:])
     sys.argv[1:] = argv
     contract.invoked(argv)
-    json_requested = "--json" in argv or contract.json_mode()
-    if json_requested and not {"--help", "--version", "-V"} & set(argv):
+    json_requested = "--json" in outer_args(argv) or contract.json_mode()
+    if json_requested and not {"--help", "--version", "-V"} & set(outer_args(argv)):
         contract.isolate_stdout()
 
     # The verbs first (`poros models`, `poros train Qwen2.5-7B-Instruct --data
@@ -218,15 +217,24 @@ def cli() -> None:
     if code is not None:
         raise SystemExit(code)
 
+    raise SystemExit(run_typer(argv, json_requested))
+
+
+def run_typer(argv: list[str], json_requested: bool) -> int:
+    """Run a config or advanced command with the same exit codes from every entry point."""
+    from rich.markup import escape
+    from typer.main import get_command
+
+    click_mod = _click_module()
     cmd = get_command(app)
     _plain_help(cmd)
     try:
         # Non-standalone click RETURNS a typer.Exit's code instead of
         # raising -- losing it exits 0 on every failure path, which breaks
         # the exit-code contract agents script against.
-        rv = cmd.main(prog_name="poros", standalone_mode=False)
+        rv = cmd.main(args=argv, prog_name="poros", standalone_mode=False)
     except typer.Exit as e:
-        raise SystemExit(e.exit_code)
+        return e.exit_code
     except (typer.Abort, KeyboardInterrupt):
         if json_requested:
             contract.emit_error("E_INTERRUPTED", "interrupted")
@@ -234,7 +242,7 @@ def cli() -> None:
             from poros.cli import views
 
             _ui()[0].print(views.note("Aborted"))
-        raise SystemExit(EXIT_CODES["E_INTERRUPTED"])
+        return EXIT_CODES["E_INTERRUPTED"]
     except click_mod.exceptions.UsageError as exc:
         if json_requested:
             path = exc.ctx.command_path if getattr(exc, "ctx", None) is not None else "poros"
@@ -245,23 +253,23 @@ def cli() -> None:
                                 hint=f"{path} --help" if unknown else gone[0] if gone else "")
         else:
             _render_usage_error(exc)
-        raise SystemExit(2)
+        return 2
     except click_mod.ClickException as exc:
         exc.show()
-        raise SystemExit(exc.exit_code)
+        return exc.exit_code
     except Exception as exc:  # as a verb's: its own code and sentence, a bug's report for a bug
         from poros.cli.errors import _friendly_error
 
         try:
             _friendly_error(exc)
         except typer.Exit as e:
-            raise SystemExit(e.exit_code)
+            return e.exit_code
     else:
         code = rv if isinstance(rv, int) else 0
         if code == EXIT_CODES["E_INTERRUPTED"] and json_requested:
             # typer turns Ctrl-C into Exit(130), which click returns.
             contract.emit_error("E_INTERRUPTED", "interrupted")
-        raise SystemExit(code)
+        return code
 
 
 # ---------------------------------------------------------------------------

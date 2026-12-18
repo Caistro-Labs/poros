@@ -14,7 +14,6 @@ import json
 import os
 import shlex
 import signal
-import sys
 from typing import Callable, Optional, Sequence, Union
 
 from poros import __version__, runs
@@ -27,7 +26,7 @@ from poros.core.refusal import Refusal
 
 _SHORT = {"-y": "--yes", "-o": "--output"}
 # Flags whose value is anyone's words: what follows is the value, whatever it says (`--name -h`).
-_TEXT = ("--name", "--data", "--output", "-o", "--eval", "--recipe")
+_TEXT = ("--prompt", "--name", "--data", "--output", "-o", "--eval", "--recipe")
 
 
 def _attached(argv: Sequence[str]) -> list[str]:
@@ -93,17 +92,19 @@ def _version(rest: Sequence[str]) -> int:
 
 
 def _update(rest: Sequence[str]) -> int:
-    _, said = _read(rest, switches=("--yes",), most=0)
+    _, said = _read(rest, switches=("--yes", "--check"), most=0)
     from poros.cli.commands import update
 
-    return _show(update.run(yes="--yes" in said), update.view)
+    return _show(update.run(yes="--yes" in said, check="--check" in said), update.view)
 
 
 def _model_list(rest: Sequence[str]) -> int:
-    words, _ = _read(rest, most=1)
     from poros.cli.context import Context
     from poros.cli.verbs import models
 
+    words, _ = _read(rest, most=1)
+    if words == ["llm"]:
+        words = []
     out = models.run(models.ModelsAction(), Context())
     if words:
         out.models = [m for m in out.models if words[0].lower() in m.id.lower()]
@@ -242,8 +243,27 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
     "version": ("", "Poros's version", _version),
     "machine": ("", "whether this machine is ready to train: GPU, driver, RAM, disk, stack",
                 "machine"),
-    "model list": ("[SUBSTRING]", "the catalog, with the recipes certified for each here",
+    "model list": ("[llm|SUBSTRING]", "model catalog and available recipes",
                    _model_list),
+    "media models": ("[audio|visual] [MODEL]", "media models: what each trains on, how to run it",
+                     "media models"),
+    "media repair": ("<SAMPLE> --criteria RULE.json [--retry RENDER.json -o NEW_FILE] [--yes]",
+                     "score a sample and verify an optional retry", "media repair"),
+    "media train": ("<MODEL|voice|music|audio|image|video> --data FILE -o DIR | <RECIPE.yaml>"
+                    " [--settings FILE.json] [--placement auto|resident|stream|ssd]"
+                    " [--keep-blocks N|auto] [--prefetch N] [--vram-budget GIB]"
+                    " [--runs A.yaml B.yaml ...] [--check] [--yes]"
+                    " [--local-model DIR] [--steps N] [--device cpu|cuda]",
+                    "train a speech, music, sound, image or video adapter; --yes installs what "
+                    "the first run needs and downloads the model", "media train"),
+    "media lab": ("list | run FAMILY STAGE [--yes] -- RUNNER_ARGS",
+                  "list or exercise experimental media recipes", "media lab"),
+    "media sample": ("<RUN> --prompt TEXT -o FILE [--seed N] [--steps N] [--device cpu|cuda]"
+                     " [--base] [--reference-audio WAV] [--reference-text TEXT]"
+                     " [--first-frame IMAGE] [--direction TEXT] [--yes]",
+                     "render WAV, PNG or MP4 with a saved adapter", "media sample"),
+    "media transcribe": ("<RUN> <AUDIO|ROWS.jsonl> [-o FILE] [--base] [--yes]",
+                         "transcribe speech, or score word error rate", "media transcribe"),
     "data": ("<PATH> [--convert] [--fix [-o FILE]]",
              "what a file trains; --convert writes csv as chats, --fix a clean copy", "data"),
     "train": ("<MODEL> --data <DATA> [--wait|--check]",
@@ -282,7 +302,8 @@ COMMANDS: dict[str, tuple[str, str, Union[str, Callable[[Sequence[str]], int]]]]
     "schema": ("[NAME]", "a result's JSON Schema, or events.jsonl's; alone, the names", _schema),
     "skill install": ("[--overwrite]", "write skill to ~/.claude/skills and ~/.agents/skills",
                       _skill_install),
-    "update": ("[--yes]", "update Poros to the latest release; asks unless --yes",
+    "update": ("[--yes|--check]", "update Poros to the latest release; asks unless --yes; "
+               "--check changes nothing",
                _update),
 }
 # What a verb's page says that means nothing under this command: its flags, and whole lines.
@@ -307,7 +328,10 @@ def _page(verb: str, doc: str) -> str:
         elif not going or said.startswith("--") or not line.startswith("     "):
             going = False
             kept.append(line)
-    return contract.as_agent_page("\n".join(kept).replace("with --live: ", "")).strip()
+    page = contract.as_agent_page("\n".join(kept).replace("with --live: ", "")).splitlines()
+    # `poros machine` and `poros machine --json` are one line here: said once
+    return "\n".join(x for i, x in enumerate(page) if not (i and x.strip() and x == page[i - 1])
+                     ).strip()
 
 
 def _help(words: Sequence[str]) -> str:
@@ -318,14 +342,15 @@ def _help(words: Sequence[str]) -> str:
     hits = hits or list(COMMANDS)
     lines = [f"poros agents {k} {COMMANDS[k][0]}".rstrip() + f"\n    {COMMANDS[k][1]}"
              for k in hits]
-    lines.append("\nOn every command: -f, --format [table|json]  (json without a terminal) and "
+    lines.append("\nOn every command: -f, --format [table|json]  (json unless table) and "
                  "-h, --help.")
     how = COMMANDS[hits[0]][2] if len(hits) == 1 else None
     if isinstance(how, str):
         from poros.cli.app import BUILT
 
         verb = how.split()[0]
-        lines.append("\n" + _page(verb, importlib.import_module(BUILT[verb]).__doc__ or ""))
+        if verb in BUILT:
+            lines.append("\n" + _page(verb, importlib.import_module(BUILT[verb]).__doc__ or ""))
     return "\n".join(lines)
 
 
@@ -360,7 +385,9 @@ _SAME = {"run": {"status": "info", "show": "info", "get": "info", "start": "cont
 _REMOVED = {"fit": ("poros agents recipes",
                     "the runs measured on the release, machine by machine")}
 # What changes something: never offered as the closest spelling of another word.
-_CHANGES = {"train", "run stop", "run continue", "run report", "checkpoint download",
+_CHANGES = {"media repair", "media lab", "media train", "media sample", "media transcribe",
+            "train",
+            "run stop", "run continue", "run report", "checkpoint download",
             "checkpoint delete", "export", "recipes", "prove", "skill install", "update"}
 
 
@@ -421,6 +448,14 @@ def _verb(name: str, verb: str, rest: list[str], json_out: bool) -> list[str]:
     """argv for `poros`: this command as its verb, in the form an agent's shell wants."""
     from poros.cli.ui import simulate
 
+    if name == "train" and rest[:1] == ["llm"]:
+        rest = rest[1:]
+    if name == "media lab":
+        # Keep the lab output flag on the Poros side of the child argument boundary.
+        split = rest.index("--") if "--" in rest else len(rest)
+        return [*verb.split(), *rest[:split], *(["--json"] if json_out else []), *rest[split:]]
+    if name.startswith("media "):  # first: a last flag left without its value is no --json's
+        return [*verb.split(), *(["--json"] if json_out else []), *rest]
     _once(name, verb, rest)
     if name == "run info" and not any(not r.startswith("-") for r in rest):
         raise Refusal("E_USAGE", "Which run", "it takes a run id", fix="poros runs",
@@ -430,6 +465,26 @@ def _verb(name: str, verb: str, rest: list[str], json_out: bool) -> list[str]:
     if name == "export" and "--format" not in rest:
         rest = [r for r in rest if r != "--merged"] + [
             "--format", "merged" if "--merged" in rest else "adapter"]
+    files = [r for r in rest if r.lower().endswith((".yaml", ".yml"))]
+    if name == "train" and files and "--check" in rest:
+        from pathlib import Path
+
+        import yaml
+
+        try:
+            said = yaml.safe_load(Path(files[0]).read_text())
+        except (OSError, ValueError, yaml.YAMLError):
+            said = None
+        said = said if isinstance(said, dict) else {}
+        words = [str(said.get("model_name_or_path") or "<model>"), "--data",
+                 str(said.get("dataset") or "<file>")]
+        raise Refusal("E_USAGE", "No --check for a config file",
+                      f"train {files[0]} checks the run itself before anything downloads, and "
+                      "stops there if this machine cannot train it; --check is for the "
+                      "model-and-data form",
+                      context=["its settings as key=value, e.g. learning_rate=1e-4"],
+                      fix=shlex.join(["poros", "agents", "train", *words, "--check"]),
+                      note="checks a run without starting it")
     if name in ("train", "run continue"):
         if "--wait" in rest:
             rest = [r for r in rest if r != "--wait"]
@@ -444,7 +499,7 @@ def _interrupted(*_) -> None:
 
 
 def enter(argv: Sequence[str]) -> list[str]:
-    """Sets the switch, and the format: json without a terminal, as an agent's shell has none.
+    """Sets the switch, and the format: json unless -f table, in a terminal too.
     Hands back the argv for a verb. Its own commands, and help, end here."""
     from poros.cli.app import guarded
 
@@ -453,6 +508,12 @@ def enter(argv: Sequence[str]) -> list[str]:
     # As ctrl-c: a run stops at once, saves nothing and exits E_INTERRUPTED (`poros runs stop`
     # is the one that saves a checkpoint first).
     signal.signal(signal.SIGTERM, _interrupted)
+    forwarded = []
+    if "--" in argv:
+        split = argv.index("--")
+        _, command = _format(_attached(argv[:split]))
+        if command[:3] == ["media", "lab", "run"]:
+            argv, forwarded = argv[:split], list(argv[split:])
     fmt, argv = _format(_attached(argv))
     if "-h" in argv or "--help" in argv:
         print(_help([a for a in argv if not a.startswith("-")][:2]))
@@ -461,14 +522,14 @@ def enter(argv: Sequence[str]) -> list[str]:
         return ["agents"]  # the guide
     if fmt == "table":
         os.environ.pop("POROS_OUTPUT", None)
-    json_out = fmt == "json" or (fmt is None and (contract.json_mode() or not sys.stdout.isatty()))
+    json_out = fmt != "table"  # an agent's tool may run it in a terminal: json there too
     if json_out:
         contract.force_json()
         contract.isolate_stdout()
     handed: list[str] = []
 
     def work() -> int:
-        name, rest = _command(argv)
+        name, rest = _command([*argv, *forwarded])
         how = COMMANDS[name][2]
         if isinstance(how, str):
             handed.extend(_verb(name, how, rest, json_out))

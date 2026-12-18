@@ -43,6 +43,8 @@ and a machine with no CUDA GPU with `E_NO_CUDA`.
 | `pip install poros-train` | Poros and everything it trains with: torch, transformers, peft, and bitsandbytes off a Mac |
 | `pip install "poros-train[bench]"` | the benchmark harness as well (matplotlib) |
 
+Speech, music, image and video training need no other install. The first `poros media` run asks once, then installs its packages into the same environment ([Media](media.md#install)).
+
 On Linux, it takes the releases Poros is tested on: torch 2.10 to 2.14, transformers 5.20 to
 5.22, peft 0.19 to 0.20, bitsandbytes 0.43 to 0.50, accelerate 0.34 to 1.15, datasets 4.0 to 5.1,
 safetensors 0.4 to 0.8. A Mac installs one exact set ([Poros on a Mac](mac.md#install-and-train)).

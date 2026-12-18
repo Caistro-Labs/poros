@@ -60,6 +60,7 @@ class DeviceHead:
         self.upload_pending: Any = None
         self._stream: Optional[torch.cuda.Stream] = None
         self._bf16_exact: Optional[bool] = None
+        self._f16: Optional[bool] = None  # head16 takes the table (decided once: ``head16``)
         self._uploads = 0  # begin_upload calls so far
         self._pinned: Optional[List[Tuple[int, int, torch.Tensor]]] = None  # decided once
         #: the offloaded head's device copy for evaluation and decoding (model in eval mode):
@@ -204,10 +205,12 @@ class DeviceHead:
                           normed: bool) -> Tuple[torch.Tensor, torch.Tensor]:
         """The chunked run head's inputs on a dense model (``run_head`` "chunked", no chunked
         loss): the final norm's output (``normed``: already) in the head's compute dtype (fp32)
-        and its weight on that device in that dtype, as ``_logits_from_hidden`` takes them, so
-        each chunk's logits are the full logits' GEMM over fewer rows. An offloaded head is the
-        update's uploaded copy in training and the eval copy (``eval_weight``, made once) when
-        scoring, never a copy per row or per turn-end read."""
+        and its weight on that device. On CUDA, where the head's fp32 values are exactly bf16
+        ones (a compact table, ``values_bf16``), the weight is its bf16 copy, multiplied as the
+        dense fused head multiplies it (``_mm_f32``: two bf16 GEMMs with fp32 sums, exact but for
+        the hidden state's bits past 16), in every placement; else the fp32 weight. An offloaded
+        head is the update's uploaded copy in training and the eval copy (``eval_weight``, made
+        once) when scoring, never a copy per row or per turn-end read."""
         t = self._trainer
         if not normed:
             final_norm = t._get_final_norm()
@@ -216,15 +219,37 @@ class DeviceHead:
         weight = t._get_lm_head().weight
         dtype = t._table_dtype(weight)
         hidden = hidden.to(dtype)
-        if weight.device != hidden.device or weight.dtype != dtype:
-            kept = self.weight_device
-            if kept is not None and kept.device == hidden.device and kept.dtype == dtype:
+        want = (torch.bfloat16 if dtype == torch.float32 and hidden.device.type == "cuda"
+                and self.values_bf16() else dtype)
+        if weight.device != hidden.device or weight.dtype != want:
+            kept = self.update_weight(hidden.device, want)
+            if kept is not None:
                 weight = kept  # the update's uploaded copy
+            elif weight.device == hidden.device and want != dtype:  # resident fp32: exact cast
+                weight = weight.to(want)
+            elif weight.dtype != want and want == torch.bfloat16:  # an fp32 table on the host
+                weight = weight.to(want).to(hidden.device)
             elif not getattr(t.model, "training", True):  # scoring: one copy for the pass
-                weight = self.eval_weight(weight, hidden.device, dtype)
+                weight = self.eval_weight(weight, hidden.device, want)
             else:
-                weight = cast_to(weight, hidden.device, dtype)
+                weight = cast_to(weight, hidden.device, want)
         return hidden, weight
+
+    def head16(self, weight: torch.Tensor) -> bool:
+        """Whether the dense chunked run head multiplies ``weight`` (the bf16 table
+        ``plain_head_inputs`` gives, on CUDA) on fp16 tensor cores (poros.core.fused.head16):
+        Triton there and every value of the table in its fp16 range, decided once a run (the
+        table is frozen), the same in every placement."""
+        if self._f16 is None:
+            ok = False
+            if weight.is_cuda and weight.dtype == torch.bfloat16:
+                try:
+                    from poros.core.fused import head16
+                except ImportError:  # no Triton: the bf16 halves
+                    head16 = None
+                ok = head16 is not None and head16.table_fits(weight)
+            self._f16 = ok
+        return self._f16
 
     def moe_head_inputs(self, hidden: torch.Tensor, *,
                         normed: bool) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -281,6 +306,23 @@ class DeviceHead:
         thread = threading.Thread(target=work, name="poros-head-upload", daemon=True)
         thread.start()
         return thread, done, out, errors
+
+    def update_weight(self, device: torch.device, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """The update's uploaded head copy (``weight_device``) on ``device`` in ``dtype``, or None
+        where there is none. A bf16 upload asked for in fp32 (a compact table computing in fp32)
+        is widened there once, exactly -- the values ``cast_to`` of the host table gives -- and
+        kept for the update's later calls in its place: one crossing an update, not a pageable
+        copy a call. An fp32 upload asked for in bf16 (the chunked run head of a table whose
+        values are bf16 ones) is narrowed there once, as exactly."""
+        kept = self.weight_device
+        if kept is None or kept.device != device:
+            return None
+        if kept.dtype != dtype:  # widened, or narrowed where its values are bf16 ones: exact
+            if dtype == torch.bfloat16 and not self.values_bf16():
+                return None
+            self.weight_device = None
+            kept = self.weight_device = kept.to(dtype)
+        return kept
 
     def pinned_chunks(self) -> Optional[List[Tuple[int, int, torch.Tensor]]]:
         """The offloaded head's weight as page-locked row chunks ``(first row, end row, rows)``,
@@ -421,15 +463,14 @@ class _Head(_TrainerState):
         lm_head = self._get_lm_head()
         dtype = self._table_dtype(lm_head.weight)
         hidden_states = hidden_states.to(dtype)
-        if lm_head.weight.device != hidden_states.device:
-            # Offloaded head: the same nn.Linear forward on a device copy of
-            # the weight (cached for a block-major update), dropped after; a
+        if lm_head.weight.device != hidden_states.device or lm_head.weight.dtype != dtype:
+            # Offloaded head (or a compact one on the device): the same nn.Linear forward on a
+            # device copy of the weight (cached for a block-major update), dropped after; a
             # compact head is cast to its compute dtype on the way (exact).
             if not isinstance(lm_head, nn.Linear):
                 raise RuntimeError("offload_embeddings_and_head needs an nn.Linear LM head")
-            weight = self.head.weight_device
-            if (weight is None or weight.device != hidden_states.device
-                    or weight.dtype != dtype):
+            weight = self.head.update_weight(hidden_states.device, dtype)
+            if weight is None:
                 if not getattr(self.model, "training", True):  # eval or decode: copied once
                     weight = self.head.eval_weight(lm_head.weight, hidden_states.device, dtype)
                 else:

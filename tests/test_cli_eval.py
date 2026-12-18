@@ -93,6 +93,22 @@ class TestEvalLoadsTheTrainedAdapter:
         assert kwargs == {"load_optimizer": False, "load_rng": False}
         assert stub_trainer["evaluated"] == ["synthetic"]
 
+    def test_an_experts_only_moe_adapter_is_rebuilt_as_it_trained(self, tmp_path, stub_trainer,
+                                                                    monkeypatch):
+        """A MoE adapter saved before 1.0.5 (its experts alone, lora_target_modules unset): the
+        model is built with lora_target_modules experts, so its weights load."""
+        from poros.moe import legacy
+
+        adapter = _adapter(tmp_path)
+        built = []
+        monkeypatch.setattr(legacy, "recorded_targets", lambda value, folder: (
+            "experts" if value is None and folder == adapter else value))
+        stub = sys.modules["poros.train.trainer"].PorosTrainer
+        monkeypatch.setattr(stub, "from_pretrained", classmethod(
+            lambda cls, *a, **kw: built.append(kw["config"].lora_target_modules) or cls()))
+        cli.evaluate(config=_config(tmp_path, adapter), adapter=None)
+        assert built == ["experts"] and stub_trainer["loaded"][0][0] == str(adapter)
+
     def test_explicit_adapter_flag_wins_over_output_dir(self, tmp_path, stub_trainer):
         _adapter(tmp_path, "from_config")
         chosen = _adapter(tmp_path, "explicit")

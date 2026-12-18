@@ -51,6 +51,9 @@ class Rows:
     total: int  # the rows there were, before --rows
     path: str
     ends: List[List[int]] = field(default_factory=list)  # per row: where each answer ends
+    # pairs: the reference the run trained against (its start: a --from run's parent), as it
+    # cached it for these rows; None: the base is the reference
+    reference: Optional[Path] = None
 
 
 @dataclass
@@ -74,6 +77,10 @@ def settings(r: runs.Run, adapter: Path) -> Tuple[Any, Optional[str]]:
                       context=["a run writes config.resolved.json as it starts"])
     kept = {k: said[k] for k in KEPT if k in said and k in PorosConfig.model_fields}
     kept["model_revision"] = kept.get("model_revision") or _revision(adapter)
+    if "lora_target_modules" in kept:  # a MoE run from before 1.0.5: its experts alone
+        from poros.moe.legacy import recorded_targets
+
+        kept["lora_target_modules"] = recorded_targets(kept["lora_target_modules"], adapter)
     # A MoE run's expert grouping, as it trained (it moves bits); scoring trains nothing, so the
     # engine takes the sequential loop and sets up nothing of block-major's.
     kept["moe_expert_grouping"] = said.get("moe_expert_grouping")
@@ -164,6 +171,8 @@ def rows(cfg: Any, shape: Optional[str], r: runs.Run, data: Optional[str], cap: 
                       pad_id=built.pad_id, pairs=built.pairs, kind=built.kind)
     kept.numbers = built.numbers[:cap] if built.numbers is not None else None
     out = Rows(kept, shape, source, built.rows, str(path))
+    cached = Path(r.output_dir) / "reference" / f"{built.fingerprint}.pt"
+    out.reference = cached if built.pairs and cached.is_file() else None
     if end is not None and shape in ("chats", "pairs"):
         out.ends = answer_ends(out.data, tok, end, train_on=cfg.train_on, source=out.path,
                                length=cfg.max_seq_length)
@@ -357,6 +366,25 @@ def frozen_floor(cfg: Any) -> Optional[float]:
     return _nf4_host_floor(cfg, e.entry if e else None, _sizes(model_config, cfg.moe_expert_format))
 
 
+def eval_host_remedy(exc: Any, measured: Optional[float], floor: Optional[float],
+                     run_dir: Optional[str]) -> str:
+    """What eval's host-RAM refusal says to do: how much host RAM it needs where the run measured
+    it (its own peak when it trained, with HOST_MARGIN_GIB to spare: a figure measured, never the
+    plan's), what is available, and the command to run once that much is free."""
+    from poros.cli.contract import as_agent
+
+    again = as_agent(f"poros eval {Path(run_dir).name}" if run_dir else "poros eval")
+    tail = f"(close other programs), then run `{again}` again."
+    if measured is None or (floor is not None and floor > measured + HOST_MARGIN_GIB):
+        return (f"Free host RAM ({exc.free_gib} GiB is available now; no measurement of this run "
+                f"says how much eval takes) {tail}")
+    need = measured + HOST_MARGIN_GIB
+    return (f"Eval needs about {need:.1f} GiB of host RAM: this run peaked at {measured:.1f} GiB "
+            f"when it trained, and eval keeps {HOST_MARGIN_GIB:.0f} GiB more to spare. "
+            f"{exc.free_gib} GiB is available now: free about "
+            f"{max(need - exc.free_gib, 0.1):.1f} GiB more {tail}")
+
+
 def engine(cfg: Any, run_dir: Optional[str] = None,
            say: Optional[Callable[[str], None]] = None) -> Any:
     """The run's engine on the run's base, its adapter at zero. Where the host-RAM estimate
@@ -375,9 +403,9 @@ def engine(cfg: Any, run_dir: Optional[str] = None,
         floor = frozen_floor(cfg)  # what the base must hold there, whatever a run measured
         if (measured is None or measured + HOST_MARGIN_GIB > exc.free_gib
                 or (floor is not None and floor > exc.free_gib)):
-            # the same refusal, its remedy in words eval can act on
-            exc.info.remediation = (f"Free host RAM ({exc.free_gib} GiB is available now): close "
-                                    "other programs, then run poros eval again.")
+            # the same refusal, its remedy in words eval can act on: how much it needs, from the
+            # run's own measurement where there is one, and the command to run again
+            exc.info.remediation = eval_host_remedy(exc, measured, floor, run_dir)
             raise
         (say or logger.warning)(
             f"{exc.free_gib:.1f} GiB of host RAM is available, and this run used {measured:.1f} "
@@ -493,14 +521,17 @@ def numbers(base: Side, run: Side, rows: Rows, beta: float) -> dict:
         import torch
         import torch.nn.functional as F
 
-        ref, pol = torch.tensor(base.seq), torch.tensor(run.seq)
-        # DPO's margin, with the base as its reference
-        margin = beta * ((pol[:, 0] - ref[:, 0]) - (pol[:, 1] - ref[:, 1]))
-        for name, said, m in (("base", ref, torch.zeros_like(margin)), ("trained", pol, margin)):
+        pol, off = torch.tensor(run.seq), torch.tensor(base.seq)
+        ref = (torch.load(rows.reference, weights_only=True)[: len(pol)].float()
+               if rows.reference else off)
+        # each side's DPO loss against the reference the run trained against (else the base);
+        # its preferences and margin from its own pass; improved: over the base's margin
+        for name, said in (("base", off), ("trained", pol)):
+            m = beta * ((said[:, 0] - ref[:, 0]) - (said[:, 1] - ref[:, 1]))
             out[name] = {"loss": float(-F.logsigmoid(m).mean()),
                          "prefers": int((said[:, 0] > said[:, 1]).sum()),
                          "margin": float((said[:, 0] - said[:, 1]).mean())}
-        out["improved"] = int((margin > 0).sum())
+        out["improved"] = int(((pol[:, 0] - pol[:, 1]) > (off[:, 0] - off[:, 1])).sum())
     else:
         out["base"]["loss"], out["trained"]["loss"] = base.loss, run.loss
         out["improved"] = sum(t < b for b, t in zip(base.rows, run.rows))

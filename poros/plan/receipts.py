@@ -192,6 +192,8 @@ def _key_value(key: dict, name: str) -> Any:
         return held if held == "any" else bool(held)
     if name == "looped_attention":  # a looped decoder's (Request.looped_attention); others: None
         return key.get("looped_attention")
+    if name == "state":  # the expert optimizer state's place (Request.state): device before it
+        return key.get("state", "device")
     return key[name]
 
 
@@ -313,6 +315,10 @@ class Request:
     # plan was given none; None for any other model. A cell of such a model is reused only by a
     # run of the same mode: a key without one, or "undecided", matches no looped run.
     looped_attention: Optional[str] = None
+    # where a MoE run's ExpertAdamW keeps its bf16 moments and remainders: "host" where the plan
+    # puts the run past the GPU with them there (poros.plan.make._state_to_host_plan, the rule of
+    # poros.train.compute._state_before_first_step), else "device", as every receipt before it ran
+    state: str = "device"
 
     @classmethod
     def of(cls, cfg: "PorosConfig", entry: str, *, cuda: bool = True,
@@ -320,7 +326,8 @@ class Request:
            cap: Optional[tuple] = None, rope_head_dim: Optional[int] = None,
            attention: str = "math", loss: str = "full", head: Optional[str] = None,
            pair: Optional[bool] = None, peft: Optional[bool] = True,
-           looped: bool = False, looped_attention: Optional[str] = None) -> "Request":
+           looped: bool = False, looped_attention: Optional[str] = None,
+           state: str = "device") -> "Request":
         """The key ``cfg`` asks for; ``cuda=False`` for a Mac's plan, where no MoE run takes the
         fused compute (it is CUDA's), ``silu_experts=False`` for a model whose experts the fused
         compute cannot run (poros.moe.arch.experts_silu), ``triton`` whether the run's machine
@@ -370,6 +377,7 @@ class Request:
             and train_path(cfg) == "sequential",
             attention=attention, loss=loss, head=head, pair=pair,
             looped_attention=(looped_attention or "undecided") if looped else None,
+            state=state,
         )
 
     def matches(self, key: dict, *, ignore: tuple = ()) -> bool:
@@ -492,7 +500,8 @@ def bound(req: Request, gpu: PlanGpu) -> Optional[PlanBound]:
     held = [c for c in _cells.HELD_BACK if _sizes_to_free(req)]
     same = [c for c in _cells.here(gpu.name) + held if c["key"]["model"] == req.model
             and c["key"]["quantization"] == req.quantization and c["key"]["entry"] == req.entry
-            and _key_path(c["key"]) == req.path and "peak_vram_allocated" in c["fields"]]
+            and _key_path(c["key"]) == req.path and "peak_vram_allocated" in c["fields"]
+            and _key_value(c["key"], "state") == req.state]  # host state holds less GPU
 
     def here(c: dict) -> bool:
         return _norm(c["key"]["gpu"]) == _norm(gpu.name)
@@ -548,7 +557,9 @@ def bound(req: Request, gpu: PlanGpu) -> Optional[PlanBound]:
             knobs = tuple(c["key"][k] for k in _MONOTONE)
             if knobs not in lowest or peak(c) < peak(lowest[knobs]):
                 lowest[knobs] = c
-    over = [c for c in lowest.values() if peak(c) > free * (1 + _TOL)]
+    # a run that trained the adapters beside a MoE model's experts (key targets: default) holds
+    # more than one of the experts alone: no floor of a run that may train fewer
+    over = [c for c in lowest.values() if peak(c) > free * (1 + _TOL) and "targets" not in c["key"]]
     if over:
         c = min(over, key=peak)
         return PlanBound(

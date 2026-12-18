@@ -489,3 +489,24 @@ def test_a_merge_that_would_download_its_base_asks_first(home, capsys, monkeypat
     assert code == 2 and obj["schema"] == "poros.needs_input.v1", obj
     q = obj["questions"][0]
     assert q["id"] == "download" and "--download" in json.dumps(q)
+
+
+def test_a_store_disk_without_room_is_refused_before_an_overwrite_clears_the_run(
+        home, capsys, monkeypatch):
+    """`--store ssd --overwrite` on a disk without room for the store: E_DISK before the run it
+    would replace is cleared (the check runs before began())."""
+    import shutil
+    from collections import namedtuple
+
+    out = home / "out"
+    code, first = say(["train", "Qwen2.5-0.5B-Instruct", "--data", "synthetic", "--steps", "1",
+                       "--output", str(out)], home, capsys)
+    assert code == 0, first
+    held = sorted(p.name for p in out.iterdir())
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10**12, 10**12 - 2**20, 2**20))
+    code, refused = say(["train", "Qwen2.5-0.5B-Instruct", "--data", "synthetic", "--steps", "1",
+                         "--store", "ssd", f"store_path={home / 'sss'}", "--output",
+                         str(out), "--overwrite", "--yes"], home, capsys)
+    assert refused.get("error", {}).get("code") == "E_DISK", refused
+    assert sorted(p.name for p in out.iterdir()) == held

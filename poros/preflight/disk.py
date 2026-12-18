@@ -143,7 +143,7 @@ def checkpoint_parts(cfg: Any, model_config: Optional[dict]) -> Optional[tuple[i
     dense = rank * s.per_rank
     if not s.experts_nf4:
         return 12 * dense, 4 * dense
-    try:  # poros.moe.adapters: per expert r x (2h + 3 x expert width), and the attention's LoRA
+    try:  # poros.moe.adapters: per expert r x (2h + 3 x expert width), and the other linears' LoRA
         from poros.core.arch_registry import registry_type
         from poros.moe.arch import MOE_FAMILIES
 
@@ -153,7 +153,13 @@ def checkpoint_parts(cfg: Any, model_config: Optional[dict]) -> Optional[tuple[i
     except (KeyError, TypeError, ValueError):
         return 12 * dense, 4 * dense
     experts = s.layers * n * rank * (2 * s.h + 3 * emid)
-    rest = max(dense - s.layers * n * rank * 3 * (s.h + emid), 0)
+    rest = max(dense - s.layers * n * rank * 3 * (s.h + emid), 0)  # a looped decoder's attention
+    from poros.moe.carried import declares_visits
+
+    if not declares_visits(registry_type(t)):  # the run's own (poros.moe.adapters), fp32
+        from poros.plan.estimate import layer_lora_per_rank
+
+        rest = rank * (layer_lora_per_rank(model_config, cfg.lora_target_modules) or 0)
     return 8 * experts + 12 * rest, 2 * experts + 4 * rest
 
 

@@ -23,6 +23,7 @@ from poros.core.schemas import (  # noqa: F401
     PlanOutput,
     PlanStore,
 )
+from poros.diffusion.repair import Criterion, Retry
 
 
 class ErrorBody(BaseModel):
@@ -100,10 +101,56 @@ class TrainOutput(Output):
     model_type: Optional[str] = None
 
 
+class MediaOutput(Output):
+    schema_: Literal["poros.media.v1"] = Field("poros.media.v1", alias="schema")
+    action: Literal["train", "sample", "transcribe", "check"]
+    media: Literal["audio", "image", "video", "voice", "music", "text"]
+    output: str
+    metrics: dict[str, float | int | None] = {}
+    text: Optional[str] = None  # transcribe: one recording's words
+    # train --check: the memory plan it would run (placement, kept blocks, predicted peaks)
+    plan: Optional[dict[str, Any]] = None
+    # several runs on one base: each run's output and metrics, in order
+    runs: Optional[list[dict[str, Any]]] = None
+
+
+class MediaReviewSample(BaseModel):
+    file: str
+    sha256: str
+    passed: bool
+    measurements: dict[str, Any]
+
+
+class MediaRepairOutput(Output):
+    schema_: Literal["poros.media-repair.v1"] = Field("poros.media-repair.v1", alias="schema")
+    status: Literal["accepted", "needs_retry"]
+    criteria: Criterion
+    before: MediaReviewSample
+    after: Optional[MediaReviewSample]
+    retry: Optional[Retry]
+    next: list[str]
+
+
+class MediaModelsOutput(Output):
+    schema_: Literal["poros.media-models.v1"] = Field("poros.media-models.v1", alias="schema")
+    modality: Optional[Literal["audio", "visual"]] = None  # None: both
+    adapters: dict[str, str]
+    lab: dict[str, list[str]]
+
+
+class MediaLabOutput(Output):
+    schema_: Literal["poros.media-lab.v1"] = Field("poros.media-lab.v1", alias="schema")
+    action: Literal["list", "run"]
+    recipes: dict[str, list[str]] = {}
+    family: Optional[str] = None
+    stage: Optional[str] = None
+    exit_code: Optional[int] = None
+
+
 class EvalSide(BaseModel):
     """One pass of `poros eval <run>` over its rows: the base (the adapter off) or the run's."""
 
-    loss: Optional[float] = None  # chats, text: the mean loss; pairs: DPO's loss against the base
+    loss: Optional[float] = None  # chats, text: the mean loss; pairs: DPO's, on the run's reference
     ends: Optional[int] = None  # chats: rows where the end-of-turn token is the top choice at
     end_p: Optional[float] = None  # the end of every answer, and its mean probability there
     prefers: Optional[int] = None  # pairs: the chosen answer scores over the rejected one
@@ -321,7 +368,9 @@ class UpdateOutput(Output):
     to: str = Field(description="the newest release on PyPI")
     command: str = Field(description="the upgrade command, for how Poros was installed")
     ok: Optional[bool] = Field(None, description="true: Poros is at `to` (updated, or already "
-                               "there); null with --check, which changes nothing")
+                               "there) or newer; null with --check, which changes nothing")
+    note: Optional[str] = Field(None, description="set where the installed Poros is newer than "
+                                "`to`: nothing is updated, and `command` is empty")
 
 
 class CheckpointRow(BaseModel):
@@ -366,6 +415,10 @@ class CheckpointsOutput(Output):
 
 OUTPUTS: dict[str, type[Output]] = {
     "error": ErrorOutput,
+    "media": MediaOutput,
+    "media-repair": MediaRepairOutput,
+    "media-lab": MediaLabOutput,
+    "media-models": MediaModelsOutput,
     "check": CheckOutput,
     "init": InitOutput,
     "train": TrainOutput,

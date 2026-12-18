@@ -95,6 +95,15 @@ def train_path(cfg: Any) -> str:
     return cfg.path or "sequential"
 
 
+def expert_cache_grows_unset(cfg: Any) -> bool:
+    """Whether a MoE run's expert cache grows into the VRAM its update 1 leaves (as on ``path:
+    fast``) because its path was left unset: decided ``efficient`` for the run, with no
+    ``moe_expert_cache_gib``. ``path: efficient`` set by name keeps one layer, its lowest-VRAM
+    promise. The cache decides when bytes move, never which: no value depends on it."""
+    return (train_path(cfg) == "efficient" and getattr(cfg, "moe_expert_cache_gib", None) is None
+            and bool(getattr(cfg, "path_decided", False)))
+
+
 def trains_block_major(cfg: Any) -> bool:
     """Whether ``cfg`` trains block-major (``efficient`` or ``fast``)."""
     return train_path(cfg) != "sequential"
@@ -276,14 +285,16 @@ class PorosConfig(BaseModel):
     # max_grad_norm=0, max_steps=-1, save_total_limit<=0) stay allowed.
 
     # -- Blockwise Residency --
-    # None = validated default 4; the check may lower it as its last step (block_size_reason)
+    # None = 4, or 1 for a dense Qwen3.5 model on CUDA (poros.preflight.fit.graphed_block); the
+    # check may lower a 4 as its last step (block_size_reason)
     block_size: Optional[int] = Field(None, ge=1, description=(
-        "Frozen decoder layers streamed to the GPU together. null (default): 4, the validated "
-        "value; where a run would not leave the GPU's headroom after every cheaper move, the "
-        "check lowers it to 2, then 1, and says so (block_size_reason). A value you set is "
-        "kept. Larger is faster "
-        "and takes more VRAM; smaller takes less VRAM and is slower. It never changes a "
-        "value."))
+        "Frozen layers held on the GPU at once for dense models. Left unset (null), it defaults "
+        "to 1 on dense Qwen3.5, 3.6, and 3.8 models on an NVIDIA GPU with rows up to 2,048 "
+        "tokens, where CUDA graphs make one layer faster. Other dense models and longer rows "
+        "default to 4, and a Mac always uses 1. If a run would not leave room, the check lowers "
+        "a chosen 4 to 2, then 1, and records why in block_size_reason. A value you set is kept. "
+        "In general, a larger block is faster and uses more GPU memory. The block size never "
+        "changes the result. A MoE model on a GPU refuses block_size."))
     freeze_embeddings: bool = Field(True, description=(
         "The input embedding table stays frozen. Poros does not train the table itself: false "
         "is refused (PorosConfigError). To adapt it, name embed_tokens in lora_target_modules."))
@@ -353,7 +364,23 @@ class PorosConfig(BaseModel):
         "The modules that get adapters: a list of module names (e.g. [q_proj, v_proj]), one "
         "name or pattern, or null (default) for the architecture's own choice (its attention "
         "and MLP projections). Naming lm_head or embed_tokens trains that table: such a run "
-        "trains sequentially."))
+        "trains sequentially. A MoE model always adapts its routed experts; null (default) "
+        "also adapts its attention, linear attention, hyper-connection, shared-expert and "
+        "dense MLP linears, experts adapts the experts alone, and a list "
+        "of names (e.g. [q_proj, o_proj]) adapts those linears beside the experts. Its routers "
+        "are never adapted. Inkling 2 Mini takes null only; on a Mac a MoE model trains its "
+        "experts alone (null or experts)."))
+
+    @field_validator("lora_target_modules", mode="before")
+    @classmethod
+    def _split_names(cls, v: Any) -> Any:
+        """A key=value's one string as a list: q_proj,k_proj and [q_proj, k_proj] (a regex's
+        {m,n} stays one pattern)."""
+        said = v.strip() if isinstance(v, str) else ""
+        listed = said[:1] + said[-1:] == "[]"
+        if "{" in said or not ("," in said or listed):
+            return v
+        return [n.strip() for n in (said[1:-1] if listed else said).split(",") if n.strip()]
     lora_bias: Literal["none", "all", "lora_only"] = Field("none", description=(
         "Which biases train beside the adapters: none (default), all, or lora_only (PEFT's "
         "meanings)."))
@@ -445,22 +472,23 @@ class PorosConfig(BaseModel):
     enable_prefetch: bool = Field(True, description=(
         "Copy the next frozen block to the GPU while the current one computes (a side CUDA "
         "stream); same values. Default true."))
-    # Where a MoE model's quantized expert slabs live (Solid State Streaming,
-    # poros.sss). "ram": pinned host RAM (the default, today's behaviour).
-    # "ssd": a .sss file under store_path, streamed from the SSD through a
-    # pinned ring of at most sss_ram bytes; the first run writes the file,
-    # later runs reuse it. Same bytes either way, so numerics are identical.
-    # Dense models support "ram" only in this release. Any other name is a store
+    # Where the frozen 4-bit weights live (Solid State Streaming, poros.sss): a MoE
+    # model's expert slabs, or a dense model's decoder layers (poros.sss.dense).
+    # "ram": pinned host RAM (the default, today's behaviour). "ssd": a .sss file
+    # under store_path, streamed from the SSD through a pinned ring of at most
+    # sss_ram bytes; the first run writes the file, later runs reuse it. Same bytes
+    # either way, so numerics are identical. Any other name is a MoE expert store
     # an installed package provides (poros.stores entry points); store_path and
     # store_options are then that plugin's (its documentation says what they mean).
     store: str = Field("ram", description=(
-        "Where a MoE model's quantized expert slabs live (poros.sss). ram (default): pinned "
-        "host RAM. ssd: a .sss file under store_path, streamed from the SSD through a pinned "
-        "ring of at most sss_ram bytes (the first run writes the file, later runs reuse it); "
-        "the same bytes, so the same values. Off a Mac, dense models take ram only. On a Mac, "
-        "for any model: ram holds every layer in memory, ssd reads them from its 4-bit copy on "
-        "the disk, and unset, the Mac's table picks. Any other name is a store an installed "
-        "package provides (poros.stores entry points)."))
+        "Where the frozen 4-bit weights live (poros.sss): a MoE model's experts, or a dense "
+        "model's layers. ram (default): pinned host RAM. ssd: a .sss file under store_path, "
+        "streamed from the SSD through a pinned ring of at most sss_ram bytes, so host RAM "
+        "holds a few GiB instead of the weights (the first run writes the file, about 0.52 GB "
+        "per billion weights; later runs reuse it); the same bytes, so the same values. On a "
+        "Mac, for any model: ram holds every layer in memory, ssd reads them from its 4-bit "
+        "copy on the disk, and unset, the Mac's table picks. Any other name is a MoE expert "
+        "store an installed package provides (poros.stores entry points)."))
     # MoE expert compute: "reference" (bucketed bmm, the bitwise reference),
     # "grouped" (poros.moe.grouped: one CUTLASS grouped GEMM per expert chunk, far
     # fewer launches; a second self-consistent backend, refused on hosts without a
@@ -508,22 +536,22 @@ class PorosConfig(BaseModel):
     # VRAM path, one layer's experts (as 0); on fast, what fits this GPU (poros.train.compute: the
     # VRAM the process could hold at setup, minus the reserved peak through update 1 and its
     # optimizer step, minus what an update at the full shape would add, minus a max(3 GiB, 0.2 x
-    # budget) margin). A number caps the whole cache at that many GiB (never below one layer's
-    # experts), 0 keeps it at one layer. What it resolved to and why: ran_compute
-    # (moe_expert_cache_gib, moe_expert_cache_reason).
+    # budget) margin, 0.1 with expandable segments). A number caps the whole cache at that many
+    # GiB (never below one layer's experts), 0 keeps it at one layer. What it resolved to and
+    # why: ran_compute (moe_expert_cache_gib, moe_expert_cache_reason).
     moe_expert_cache_gib: Optional[float] = Field(None, ge=0, description=(
-        "MoE models: the device expert cache, GiB. null (default): one layer's experts on path "
-        "efficient; on fast, sized to this GPU before update 2 (the VRAM the process "
-        "could hold at setup, minus the reserved peak through update 1 and its optimizer step, "
-        "minus room for a full-shape update, minus a max(3 GiB, 0.2 x that VRAM) margin). A "
-        "number caps it (never below one layer); 0 keeps one layer. It decides when expert "
-        "bytes move, never a value. What it resolved to: ran_compute."))
+        "GPU memory cap in GiB for cached experts on MoE models. Left unset (null), it holds one "
+        "layer's experts when path is set to efficient by name. When path is left unset or set "
+        "to fast, it grows after update 1 into the GPU memory the run leaves free, keeping a "
+        "safety margin. A positive number caps the cache in GiB (never below one layer), and 0 "
+        "keeps one layer. It changes when expert bytes move, never a value. The size used is "
+        "recorded in ran_compute."))
     store_path: Optional[str] = Field(None, description=(
         "store: ssd: the directory for the model's .sss file (or the file itself). A plugin "
         "store: what its documentation says."))
     store_options: dict[str, Any] = Field(default_factory=dict, description=(
         "A plugin store's options, handed to it as given. store: ssd reads cache: the pinned "
-        "host RAM, beyond its read ring, that keeps expert slabs once read (4G, 512M; default "
+        "host RAM, beyond its read ring, that keeps slabs once read (4G, 512M; default "
         "none), so a slab asked for again before it is evicted comes from RAM, not the SSD: "
         "fewer disk reads for that much more host RAM, the same bytes. store: ram reads none."))
     # The distribution that provides a plugin store, named in the error when it is
@@ -532,7 +560,7 @@ class PorosConfig(BaseModel):
         "The distribution that provides a plugin store, named in the error when it is not "
         "installed (optional)."))
     sss_ram: int = Field(4 << 30, ge=1 << 20, description=(
-        "store: ssd: bytes of pinned host RAM for the ring the expert slabs stream through "
+        "store: ssd: bytes of pinned host RAM for the ring the weights stream through "
         "(YAML and the CLI also take 4G, 512M). Default 4 GiB."))
     offload_suffix_inputs_to_cpu: bool = Field(False, description=(
         "Keep each streamed block's saved input in host RAM, not VRAM, until its backward "
@@ -735,11 +763,13 @@ class PorosConfig(BaseModel):
     # the GPU's memory (poros.train.compute: auto_dequant_cache_mb); off on the
     # efficient path.
     nf4_dequant_cache_mb: Optional[int] = Field(None, ge=0, description=(
-        "Advanced: a cap. NF4 block-major accumulation (dense models): MiB of VRAM for each "
-        "frozen weight's dequantized copy, kept for one block's visit and reused by all its "
-        "micro-batches instead of dequantized again; same values. null (default): as path "
-        "says: fast, one block's dequantized weights, at most half of the GPU's memory; "
-        "efficient, off. 0: off. Read by nothing on the sequential loop."))
+        "Advanced GPU memory cap in MiB for unpacked weights on dense models. A block's 4-bit "
+        "weights are unpacked to bf16 for its micro-batches, and this cache keeps those copies "
+        "for the block's visit instead of unpacking them again. It never changes a value. Left "
+        "unset (null), sizing is automatic. On fast, it caches one block's weights up to half "
+        "the GPU's memory. On efficient, after update 1, it caches one block's weights where "
+        "there is room in the GPU memory the run leaves free. A positive number caps the cache "
+        "in MiB, and 0 turns it off. The sequential loop does not use it."))
     # NF4 on CUDA: run the decoder layers' LoRA-over-NF4 compute through poros.core.fused
     # (Triton): the LoRA sums, SwiGLU, RMSNorm, rotary and residual adds in a few fused kernels
     # at PEFT's precisions (bf16 frozen GEMMs, fp32 adapters and activations), causal attention
@@ -776,10 +806,35 @@ class PorosConfig(BaseModel):
     # which it takes the place of where set (the two set to different modes are refused).
     linear_attention: Optional[Literal["reference", "windowed", "kernel"]] = Field(
         None, description=(
-            "Linear-attention mode for dense Qwen3.5, 3.6, and 3.8 models on CUDA. Default null "
-            "uses POROS_LINEAR_ATTENTION or reference (standard implementation). Use kernel for "
-            "the GPU kernel, or windowed for slower testing. Resumes keep the checkpoint mode. "
+            "Linear-attention mode for dense Qwen3.5, 3.6, and 3.8 models on an NVIDIA GPU. "
+            "Macs, CPUs, MoE models, and other families always use the standard implementation. "
+            "When null (the default), Poros uses POROS_LINEAR_ATTENTION if set, or kernel for "
+            "its faster GPU kernel. Set reference for the standard implementation, or windowed "
+            "for slower testing. Kernel results stay within about 1e-6 of reference, and "
+            "sequential can differ from efficient or fast. With reference, every path trains the "
+            "same adapter. A resume always keeps its checkpoint's mode (checkpoints from 1.0.3.1 "
+            "or earlier resume on reference). If linear_attention and POROS_LINEAR_ATTENTION "
+            "differ, a new run stops and a resume keeps its checkpoint's mode with a warning. "
             "Recorded in ran_compute."))
+    # The arithmetic of the kernels that take an opt-in lower precision (poros.train.compute
+    # .install_precision): a dense Qwen3.5's linear attention and full attention; a MoE model's
+    # expert optimizer state. Recorded in ran_compute.
+    precision: Literal["full", "fast"] = Field("full", description=(
+        "Compute precision: full (the default) or fast. full keeps every result bit-exact and "
+        "deterministic, with bf16 expert optimizer moments on MoE models. On dense Qwen3.5, 3.6, "
+        "and 3.8 models, fast runs single fp16-product kernels in linear attention and full "
+        "attention (each multiply is one 16-bit product with fp32 sums). That is faster, with "
+        "error of about 1e-3 against about 1e-6 at full. On MoE models, fast keeps the expert "
+        "optimizer's moments in 8 bits, which saves memory and is not faster. fast is still "
+        "deterministic: the same run repeats exactly, and streamed equals resident. Where no "
+        "kernel that takes fast runs (for example another model family), the run records full. A "
+        "resume keeps its checkpoint's precision and warns if the setting differs. A Mac refuses "
+        "fast. Recorded in ran_compute."))
+
+    @field_validator("precision", mode="before")
+    @classmethod
+    def _unset_precision(cls, v: Any) -> Any:
+        return "full" if v in (None, "") else v  # an empty `precision:` is the default
     # Machine-written, read back with a saved config, never a setting: what computed the run
     # (poros.core.compute decides; the trainer records), beside the settings, as ran_path is.
     ran_compute: Optional[Dict[str, Any]] = Field(None, description=(
@@ -916,7 +971,7 @@ class PorosConfig(BaseModel):
         if self.store == "ssd" and not self.store_path:
             raise ValueError(
                 "store='ssd' needs store_path: a directory on a local SSD for the "
-                ".sss expert file (CLI: --store ssd:/path)."
+                ".sss file (CLI: --store ssd:/path)."
             )
         if self.store == "ssd":
             ssd_cache_bytes(self.store_options)  # an option the SSD store does not read
@@ -951,6 +1006,9 @@ class PorosConfig(BaseModel):
     # A plan of the release's figures and rules (b7df188e1): what the check decides a cap's path
     # and tables on (poros.plan.make.as_released). Not saved.
     _as_released: bool = PrivateAttr(False)
+    # A plan with a MoE run's ExpertAdamW moments and remainders in host RAM (poros.plan.make.
+    # _state_to_host_plan decides it as the run does). Not saved.
+    _state_host: bool = PrivateAttr(False)
     # The LM head the run's loop takes, told by its caller, never guessed: "chunked" (the
     # classic loop's head, a chunk of rows at a time: PorosTrainer.train, poros train's classic
     # loop), "run" (poros.Run's, a recipe's, a loop file's: poros.core.compute.head_choice
@@ -1020,7 +1078,7 @@ class PorosConfig(BaseModel):
         poros_config.json, and so its adapter's manifest, is as it was before the field; and
         mac_long_rows only where it is set. The long-row settings likewise: chunked_head,
         memory_efficient_attention and linear_attention only where set, chunked_softcap_loss
-        only where true."""
+        only where true; precision only where it is not full."""
         out = handler(self)
         if isinstance(out, dict):
             for name in ("offload_reason", "moe_expert_format", "inputs_reason",
@@ -1030,6 +1088,8 @@ class PorosConfig(BaseModel):
                     out.pop(name, None)
             if out.get("chunked_softcap_loss") is False:  # unset: as before the field
                 out.pop("chunked_softcap_loss", None)
+            if out.get("precision") == "full":  # the default: as before the field
+                out.pop("precision", None)
         return out
 
     def decide_offload(self, on: bool, reason: Optional[str] = None) -> None:

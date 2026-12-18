@@ -20,8 +20,8 @@ DATA_FIELDS = {name: {"description": said} for name, said in {
     "grad_norm": "step: the gradient's norm before clipping",
     "lr": "step: the learning rate the next step trains at",
     "s_per_step": "step: the seconds this step took",
-    "tokens": "step: a recipe's, the tokens this step trained on (a chat's answers, a pair's "
-              "two); the classic loop's, the count so far",
+    "tokens": "step: a recipe's, the tokens this step ran (prompts and answers, as "
+              "tokens_per_sec counts them); the classic loop's, the count so far",
     "vram_allocated_mb": "step: allocated at its end, its streamed blocks gone: not the peak",
     "vram_reserved_mb": "step: what the allocator holds from the driver at the step's end",
     "vram_peak_mb": "step, CUDA: the allocator's high-water mark, the measure a receipt records",

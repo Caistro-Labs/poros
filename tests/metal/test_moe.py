@@ -493,7 +493,9 @@ def test_a_slab_holds_the_bytes_cuda_holds(checkpoint):
 def test_an_adapter_starts_as_cudas_does(checkpoint, tmp_path):
     trainer = _trainer(checkpoint, tmp_path)
     model = load_moe_streamed(str(checkpoint.source), torch.bfloat16)
-    prepare_moe(model, MoeConfig(lora_rank=4, lora_alpha=8, seed=trainer.config.seed, look_ahead=0))
+    # a Mac trains the experts alone: CUDA's adapter with lora_target_modules experts
+    prepare_moe(model, MoeConfig(lora_rank=4, lora_alpha=8, seed=trainer.config.seed, look_ahead=0,
+                                 lora_target_modules="experts"))
     theirs = {n: p for n, p in model.named_parameters() if p.requires_grad}
     mine = _lora(trainer)
     assert mine.keys() == theirs.keys() and mine

@@ -40,7 +40,9 @@ Validated FP8 checkpoints such as `Qwen/Qwen4-35B-A3B-FP8` train as normal. In f
 ## NVIDIA cards older than Ampere
 
 A GPU needs compute capability 8.0 or newer, on Linux; older cards are refused before the download
-(`E_GPU_UNSUPPORTED`). Without a CUDA GPU the NF4 base cannot load.
+(`E_GPU_UNSUPPORTED`). Without a CUDA GPU the NF4 base cannot load. Media training is the
+exception: on compute capability 7.5 (T4, RTX 20 series) SDXL, Sana, Stable Diffusion 1.5,
+MusicGen and Whisper train; other media models are refused there the same way.
 [Requirements](install.md#requirements) lists the cards.
 
 ## Your stack is refused
@@ -63,7 +65,7 @@ Windows is not supported. WSL2 is untested in this release. Train on Linux or on
 
 The frozen base, the default path's block inputs and a MoE model's experts wait in host RAM,
 checked before the download (`E_HOST_OOM_PREDICTED`). [Host RAM](training.md#host-ram) lists the
-fixes, such as `--store ssd` for a MoE model. `poros eval` goes ahead past the check where
+fixes, such as `--store ssd`. `poros eval` goes ahead past the check where
 the run used less host RAM when it trained than is available now, with room to spare, and says so.
 
 ## Two runs in one output folder

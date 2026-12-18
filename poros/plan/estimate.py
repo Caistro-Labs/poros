@@ -19,7 +19,7 @@ from poros.core.config import ssd_cache_bytes, train_path, trains_block_major
 from poros.core.fused_tiles import dense_partial_bound
 from poros.core.fused_tiles import pad as pad_rank
 from poros.core.schemas import Figure, PlanGpu
-from poros.moe.arch import MOE_FAMILIES, sparse_layers
+from poros.moe.arch import LAYER_ROUTED, MOE_FAMILIES, sparse_layers
 from poros.plan import cells as _cells  # the receipt set, read at call time
 from poros.plan.receipts import (
     _CACHE_OVERHEAD,
@@ -122,6 +122,18 @@ def moe_host_ram(model_config: dict, torch_dtype: str, *, store: str = "ram",
                   method=f"from config.json: {experts / 1e9:.2f}B expert weights in NF4 "
                   f"+ {dense_part}; "
                   "the receipt is the 30B-A3B load it reproduces within 4%")
+
+
+def expert_state_bytes(model_config: dict, rank: int) -> int:
+    """Bytes of the expert adapters' optimizer state a looped decoder's run moves to page-locked
+    host RAM (poros.train.compute ``_state_to_host``): m, v and the remainder in bf16, 6 bytes a
+    weight of every expert's adapter (A and B of gate_up and down: 2 x hidden + 3 x width a
+    rank)."""
+    c = _text(model_config)
+    experts = c.get("num_experts") or c.get("num_local_experts") or c["n_routed_experts"]
+    sparse = len(sparse_layers(SimpleNamespace(**{**c, "num_experts": experts})))
+    width = 2 * int(c["hidden_size"]) + 3 * int(_expert_width(c))
+    return 6 * rank * sparse * int(experts) * width
 
 
 _PROBE_RECEIPT = "~/.cache/poros/sss_probe.json"
@@ -392,6 +404,21 @@ def _layer_activations(rows: int, length: int, h: int, heads: int, mid: int) -> 
     return rows * length * (_ACT_HIDDEN * h + _ACT_MLP * mid) * 4 + rows * heads * length**2 * 4 * 2
 
 
+def layer_activation_bytes(text: dict, entry: str, shapes: Sequence[tuple[int, int]]) -> float:
+    """``token_bytes``'s one layer's activations for the largest of ``shapes`` (0.0 where the
+    config does not give the sizes)."""
+    try:
+        h, heads = int(text["hidden_size"]), int(text["num_attention_heads"])
+        mid = int(text.get("intermediate_size") or 0)
+        if entry == "moe":
+            routed = int(text.get("num_experts_per_tok") or text.get("top_k_experts") or 0)
+            width = text.get(MOE_FAMILIES.get(registry_type(text), ""), 0)
+            mid = max(mid, routed * int(width or 0))
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    return max((_layer_activations(r, n, h, heads, mid) for r, n in shapes), default=0.0)
+
+
 def token_bytes(text: dict, *, path: str, entry: str, block_size: Optional[int],
                 shapes: Sequence[tuple[int, int]], visit_reuse: bool = False) -> Optional[float]:
     """Bytes of VRAM a block-major update holds that grow with its micro-batches' ``shapes``
@@ -498,6 +525,9 @@ class _Sizes:
     linear_width: int = 0
     # the LM head's logits are soft-capped (final_logit_softcapping): no chunked head takes them
     softcap: bool = False
+    # each layer's weights by its type (linear or gated attention); () where every layer is
+    # layer_bf16's
+    layer_weights: tuple = ()
 
 
 def _inkling2_released_bytes(layers: int) -> float:
@@ -573,9 +603,15 @@ def _sizes(model_config: Optional[dict], expert_format: Optional[str] = None
         linear = (tuple(k == "linear_attention" for k in kinds)
                   if isinstance(kinds, list) and "linear_attention" in kinds else ())
         lw = 0
+        full = attn  # a full-attention layer's weights; with a gated query, twice its q_proj
+        if linear or t.get("attn_output_gate"):
+            full += h * heads * hd
+        delta = 0  # a Gated DeltaNet's: in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj
         if linear:
             nv = int(t["linear_num_value_heads"])
             lw = nv * max(int(t["linear_value_head_dim"]), int(t["linear_key_head_dim"]))
+            kd = int(t["linear_num_key_heads"]) * int(t["linear_key_head_dim"])
+            delta = h * (2 * kd + 3 * nv * int(t["linear_value_head_dim"]) + 2 * nv)
         from poros.core.compute import json_logit_softcap
 
         softcap = json_logit_softcap(model_config) is not None  # as the trainer reads it
@@ -585,7 +621,9 @@ def _sizes(model_config: Optional[dict], expert_format: Optional[str] = None
                   tables=(1 if tied else 2) * vocab * h * 4,
                   per_rank=layers * (attn_lora + mlp_lora), layer_bf16=(attn + mlp) * 2,
                   experts_nf4=experts, expert_slabs=slabs, visits=visits,
-                  linear=linear, linear_width=lw, softcap=softcap)
+                  linear=linear, linear_width=lw, softcap=softcap,
+                  layer_weights=tuple((delta if lin else full) + mlp
+                                      for lin in (linear or (False,) * layers)))
 
 
 # fp32 tensors of the value heads' width a Gated DeltaNet layer keeps per token for its
@@ -839,6 +877,109 @@ def _expert_width(t: dict) -> Any:
     return width
 
 
+#: The families whose attention's q_proj also gives its output gate (twice the query width).
+_GATED_QUERY = ("qwen3_5_moe", "qwen3_5_moe_text", "qwen4_moe", "qwen4_moe_text")
+
+
+def _layer_linears(model_config: Optional[dict], targets: Any
+                   ) -> Optional[list[tuple[str, int, int, int]]]:
+    """(group, fan in, fan out, layers) of each non-expert linear a MoE run adapts
+    (``poros.moe.arch.layer_targets`` of ``targets``), from config.json; group is the part
+    of a layer it sits in: "full" or "linear" attention, "hc" or "mlp". None where config.json
+    does not say."""
+    from poros.moe.arch import layer_targets
+
+    names = layer_targets(targets)
+    if not names:  # the experts alone: no linear beside them, config.json or not
+        return []
+    if not model_config:
+        return None
+    try:
+        t = _text(model_config)
+        kind = registry_type(t)
+        h, layers = int(t["hidden_size"]), int(t["num_hidden_layers"])
+        heads = int(t["num_attention_heads"])
+        kv = int(t.get("num_key_value_heads") or heads)
+        hd = max(int(t.get("head_dim") or h // heads), int(t.get("global_head_dim") or 0))
+        found: list[tuple[str, str, int, int, int]] = []
+
+        def add(group: str, name: str, fan_in: int, fan_out: int, count: int) -> None:
+            if count and any(f".{name}".endswith(f".{n.rsplit('.', 1)[-1]}") for n in names):
+                found.append((group, name, fan_in, fan_out, count))
+
+        kinds = t.get("layer_types")
+        linear = sum(k == "linear_attention" for k in kinds) if isinstance(kinds, list) else 0
+        full = layers - linear
+        if t.get("kv_lora_rank"):  # DeepSeek-V2's low-rank attention
+            nope, rope = int(t["qk_nope_head_dim"]), int(t["qk_rope_head_dim"])
+            v, kvr, qr = int(t["v_head_dim"]), int(t["kv_lora_rank"]), t.get("q_lora_rank")
+            if qr:
+                add("full", "q_a_proj", h, int(qr), full)
+                add("full", "q_b_proj", int(qr), heads * (nope + rope), full)
+            else:
+                add("full", "q_proj", h, heads * (nope + rope), full)
+            add("full", "kv_a_proj_with_mqa", h, kvr + rope, full)
+            add("full", "kv_b_proj", kvr, heads * (nope + v), full)
+            add("full", "o_proj", heads * v, h, full)
+        else:
+            add("full", "q_proj", h, heads * hd * (2 if kind in _GATED_QUERY else 1), full)
+            add("full", "k_proj", h, kv * hd, full)
+            add("full", "v_proj", h, kv * hd, full)
+            add("full", "o_proj", heads * hd, h, full)
+        if linear:  # Gated DeltaNet
+            kd = int(t["linear_key_head_dim"]) * int(t["linear_num_key_heads"])
+            nv = int(t["linear_num_value_heads"])
+            vd = int(t["linear_value_head_dim"]) * nv
+            add("linear", "in_proj_qkv", h, 2 * kd + vd, linear)
+            add("linear", "in_proj_z", h, vd, linear)
+            add("linear", "in_proj_b", h, nv, linear)
+            add("linear", "in_proj_a", h, nv, linear)
+            add("linear", "out_proj", vd, h, linear)
+        for _ in range(2 if t.get("hc_count") else 0):  # Qwen4's two hyper-connections a layer
+            hc, low = int(t["hc_count"]), int(t["hc_lowrank"])
+            add("hc", "input_mix_weight_down", hc * h, low, layers)
+            add("hc", "input_mix_weight_up", low, hc * h, layers)
+            add("hc", "block_inject_weight", hc * h, hc, layers)
+        sparse = len(sparse_layers(SimpleNamespace(**{**t, "num_experts": int(
+            t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts"))})))
+        mid = int(t.get("intermediate_size") or 0)
+        shared = int(t.get("shared_expert_intermediate_size") or 0) or (
+            int(t.get("n_shared_experts") or 0) * int(t.get("moe_intermediate_size") or 0))
+        dense = (layers - sparse) + (sparse if kind in LAYER_ROUTED else 0)  # a dense mlp
+        for width, count in ((shared, sparse), (mid, dense)):
+            if width:
+                add("mlp", "gate_proj", h, width, count)
+                add("mlp", "up_proj", h, width, count)
+                add("mlp", "down_proj", width, h, count)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return [(group, fan_in, fan_out, count) for group, _, fan_in, fan_out, count in found]
+
+
+def layer_lora_per_rank(model_config: Optional[dict], targets: Any = None) -> Optional[int]:
+    """LoRA parameters per unit of rank of a MoE run's non-expert adapters
+    (``poros.moe.arch.layer_targets`` of the run's ``lora_target_modules``: unset, the
+    attention, linear attention, hyper-connection, shared-expert and dense MLP linears;
+    ``"experts"``, none), from config.json: each adapted linear's in + out, every layer. Exact
+    for the families Poros adapts by name (tests/moe/test_layer_adapters.py counts them on built
+    models); a bound for Gemma 4's mixed attention widths. None where config.json does not say."""
+    found = _layer_linears(model_config, targets)
+    return None if found is None else sum(n * (i + o) for _, i, o, n in found)
+
+
+def layer_lora_inputs(model_config: Optional[dict], targets: Any = None) -> Optional[int]:
+    """Elements a token of the widest layer's non-expert adapters keep for their backward: each
+    adapted linear's input (``poros.moe.adapters.LayerLoraLinear``; counted once per linear, a
+    bound where siblings share one), held while the layer's backward runs (one layer at a
+    time). None where config.json does not say."""
+    found = _layer_linears(model_config, targets)
+    if found is None:
+        return None
+    attention = max((sum(i for g, i, _, _ in found if g == kind) for kind in ("full", "linear")),
+                    default=0)
+    return attention + sum(i for g, i, _, _ in found if g in ("hc", "mlp"))
+
+
 def _visits(t: dict, layers: int) -> int:
     """Decoder-layer calls one forward makes, from config.json: a looped decoder's
     ``loop_config`` (core_start, core_end, num_passes; Inkling 2 Mini's release), or the
@@ -990,6 +1131,8 @@ def _upper(name: str, req: Request, c: dict, s: Optional[_Sizes], gpu: Optional[
         return None  # a leaner kernel's or loss's receipt bounds no heavier run
     if _key_value(k, "looped_attention") != req.looped_attention:  # eager and fused differ
         return None
+    if _key_value(k, "state") == "host" and req.state != "host":  # it held its state elsewhere
+        return None
     here = gpu is not None and _norm(k["gpu"]) == _norm(gpu.name)
     reserved = name == "peak_vram_reserved"
     path = _key_path(k)
@@ -1118,9 +1261,65 @@ def _nf4_host_floor(cfg: "PorosConfig", entry: Optional[str],
     (resident_blocks), or no config.json sizes."""
     if entry != "dense" or s is None or s.experts_nf4:
         return None
-    if getattr(cfg, "resident_blocks", 0):
-        return None
+    if getattr(cfg, "resident_blocks", 0) or getattr(cfg, "store", "ram") == "ssd":
+        return None  # kept on the GPU, or on the SSD (store: ssd)
     return math.floor(s.layers * (s.layer_bf16 // 2) * 33 / 64 / 2**30 * 100) / 100
+
+
+def dense_store_bytes(s: _Sizes) -> int:
+    """Disk a dense model's SSD store takes (poros.sss.dense): every decoder layer's weights in
+    NF4, half a byte a weight in a 4 KiB-padded slab (each tensor 512-byte aligned), and their
+    quantization states, a 64th of a byte a weight (33/64 bytes a weight over both files)."""
+    return 4096 + sum(-(-(w // 2 + 8 * 512) // 4096) * 4096 + w // 64
+                      for w in s.layer_weights or (s.layer_bf16 // 2,) * s.layers)
+
+
+def dense_ssd_host_ram(cfg: "PorosConfig", s: _Sizes, ram: Figure) -> Figure:
+    """Peak host RAM of a dense NF4 run on the SSD store: the RAM store's with its frozen layers
+    (half a byte a weight: their quantization states stay on the GPU on either store) replaced
+    by the read ring (at most ``sss_ram``) and the host cache
+    (``store_options: {cache: ...}``); without a RAM-store figure, the ring, the cache, the
+    tables where they are offloaded, one checkpoint shard and the process."""
+    layers = s.layers * (s.layer_bf16 // 2) * 32 / 64
+    slab = -(-(s.layer_bf16 // 4 + 8 * 512) // 4096) * 4096
+    ring = min(cfg.sss_ram, _SSD_RING_SLABS * slab)
+    cache = min(ssd_cache_bytes(cfg.store_options), int(layers))
+    held = f" and the {cache / 2**30:.2f} GiB host cache" if cache else ""
+    if ram.value is not None:
+        value = max(ram.value - layers / 2**30, _PROCESS_GIB) + (ring + cache) / 2**30
+        return Figure(value=_ceil1(value), unit="GiB", source="estimated", receipt=ram.receipt,
+                      method=f"the RAM store's peak with its {layers / 2**30:.1f} GiB of frozen "
+                      f"layers in NF4 replaced by the {ring / 2**30:.2f} GiB read ring "
+                      f"(sss_ram){held}")
+    tables = s.tables / 2 if cfg.offload_embeddings_and_head else 0  # kept bf16 in host RAM
+    if tables:
+        held += f", the {tables / 2**30:.2f} GiB tables (offload_embeddings_and_head)"
+    value = (ring + cache + tables) / 2**30 + _SHARD_GIB + _PROCESS_GIB
+    return Figure(value=_ceil1(value), unit="GiB", source="estimated", receipt="config.json",
+                  method=f"the {ring / 2**30:.2f} GiB read ring (sss_ram){held}, one "
+                  f"{_SHARD_GIB:.2f} GiB checkpoint shard and {_PROCESS_GIB} GiB for the process; "
+                  "the frozen layers stay on the SSD")
+
+
+def dense_ssd_s_per_step(cfg: "PorosConfig", s: _Sizes, probe, ram: Figure
+                         ) -> tuple[Figure, Optional[str]]:
+    """Seconds per step with a dense model's layers on an SSD: the RAM store's + the layers'
+    NF4 bytes read twice (the forward, and the backward's recompute) / the probed bandwidth:
+    once an update block-major, once a micro-batch on the sequential loop. The reads overlap
+    the compute only in part, so the two add: an upper bound."""
+    micro = 1 if trains_block_major(cfg) else cfg.gradient_accumulation_steps
+    host = min(ssd_cache_bytes(cfg.store_options), dense_store_bytes(s))
+    streamed = max(2 * s.layers * (s.layer_bf16 // 4) - 2 * host, 0) * micro
+    disk = streamed / probe.bandwidth
+    how = "an update, block-major" if micro == 1 else f"x {micro} micro-batches"
+    method = (f"RAM-store s/step + {streamed / 1e9:.1f} GB streamed per step (the layers in NF4 "
+              f"twice {how}) / {probe.bandwidth / 1e9:.2f} GB/s probed = {disk:.1f} s")
+    if ram.value is None:
+        return Figure(value=round(disk, 1), unit="s", source="estimated", receipt=_PROBE_RECEIPT,
+                      method=method + "; no RAM-store receipt, so this is the disk floor"), "disk"
+    bound = "disk" if disk > ram.value else "compute"
+    return Figure(value=round(disk + ram.value, 1), unit="s", source="estimated",
+                  receipt=ram.receipt or _PROBE_RECEIPT, method=method), bound
 
 
 def _unknown(unit: str, why: str) -> Figure:

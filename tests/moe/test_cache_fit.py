@@ -85,7 +85,7 @@ def _compute(monkeypatch, **cfg):
     model.config = types.SimpleNamespace(to_dict=lambda: dict(QWEN3_30B))
     calls = []
 
-    def grow(model, device, max_bytes=None, *, budget=None, longer=0):
+    def grow(model, device, max_bytes=None, *, budget=None, longer=0, expandable=False):
         calls.append({"max_bytes": max_bytes, "budget": budget, "longer": longer})
         residency._capacity = 9 * GIB
         return CacheFit(capacity=9 * GIB, budget=budget or 0, peak=8 * GIB, longer=longer,
@@ -321,6 +321,25 @@ def test_a_bounded_looped_resume_with_its_optimizer_state_sizes_the_second_updat
     _update(rc, model, [(8, 512)])
     _update(rc, model, [(8, 512)])
     assert calls == []
+
+
+def test_a_looped_decoder_keeps_its_optimizer_state_on_the_gpu_where_the_cache_cannot_grow(
+        monkeypatch):
+    """The optimizer's state goes to host RAM only to make room for the cache to grow: with
+    moe_expert_cache_gib 0 (no growth) it stays on the GPU; unset, it moves."""
+    from poros.train.compute import RunCompute
+
+    for cap, moved in ((0, []), (None, [True])):
+        rc, model, residency, calls = _compute(monkeypatch, path="fast",
+                                               moe_expert_cache_gib=cap)
+        model.poros_visits = True
+        residency.copy_ahead = 2
+        seen = []
+        monkeypatch.setattr(RunCompute, "_state_to_host",
+                            lambda self, m, seen=seen: seen.append(True) or 0)
+        for _ in range(3):
+            _update(rc, model, [(8, 512)])
+        assert len(calls) == 1 and seen == moved
 
 
 def test_a_restored_state_renames_the_wait_for_update_2_to_the_first_resumed_update(
@@ -747,3 +766,44 @@ def test_another_family_s_updates_after_sizing_do_no_loop_work(monkeypatch, path
     assert asked == []
     assert calls == ([] if path == "efficient" else
                      [{"max_bytes": None, "budget": 23 * GIB, "longer": 0}])
+
+
+def test_expert_optimizer_state_starts_in_host_ram_only_where_it_would_not_fit(monkeypatch):
+    """Before update 1's step makes Adam's state: a MoE run's bf16 moments and remainders go to
+    host RAM from the start only where update 1's peak, the state, the run's longest update and the
+    cache headroom are past the VRAM the process may hold; else they stay on the GPU. Decided once,
+    before the first step only."""
+    import poros.sss.tune as tune
+
+    class Opt:
+        fp8 = False
+
+        def __init__(self):
+            self.host_state = False
+            self.moved = 0
+            p = type("P", (), {"dtype": torch.bfloat16, "device": torch.device("cuda"),
+                               "numel": lambda self: GIB // 2, "element_size": lambda self: 2})()
+            self.param_groups = [{"params": [p]}]
+            self.state = {}
+
+        def state_to_host(self):
+            self.host_state = True
+            self.moved += 1
+            return 0
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for budget, peak, moved in ((23 * GIB, 12 * GIB, 0), (12 * GIB, 7 * GIB, 1),
+                                (16 * GIB, 10 * GIB + GIB // 2, 1), (16 * GIB, 9 * GIB, 0)):
+        rc, model, _, _ = _compute(monkeypatch, path="efficient")
+        model._poros_moe_store = object()
+        rc.vram_budget = budget
+        rc._t.optimizer = opt = Opt()
+        monkeypatch.setattr(tune, "vram_budget", lambda dev, b=budget: b)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dev=None, p=peak: p)
+        for _ in range(3):
+            _update(rc, model, [(8, 512)])
+        # 3 GiB of state (1 GiB of bf16 adapters, 3 copies) and 3 GiB of headroom
+        assert opt.moved == moved, (budget, peak)
+        assert ("optimizer_state" in rc.ran) == bool(moved)
+        if moved:
+            assert rc.ran["optimizer_state"].startswith("host: 3.00 GiB")

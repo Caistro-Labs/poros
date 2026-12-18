@@ -30,6 +30,24 @@ def test_check_gives_the_verdict_and_the_download_and_starts_nothing(work):
     assert runs.all_runs() == []
 
 
+def test_check_of_a_dense_model_on_the_ssd_store_says_its_host_ram_and_disk(work):
+    """Whether it fits depends on this machine's host RAM now; what the store takes does not."""
+    out = _agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--store", "ssd",
+                 "--check")
+    assert out["schema"] == "poros.train_check.v1", out
+    store = out["plan"]["store"]
+    assert store["store"] == "ssd" and store["store_path"].endswith("sss")
+    assert store["peak_host_ram_gib"] > 0 and 0.1 < store["disk_gib"] < 1  # 0.5B: its layers
+    assert runs.all_runs() == []
+
+
+def test_train_help_names_the_ssd_store_for_dense_models():
+    from poros.cli.verbs.agents import _help
+
+    page = _help(["train"])
+    assert "--store WHERE" in page and "a dense model's" in page and "~/.poros/sss" in page
+
+
 def test_a_run_that_may_not_fit_offers_the_length_that_does_first(work):
     out = _agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl", "--seq-len", "32768",
                  "--check")

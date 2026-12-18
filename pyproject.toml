@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "poros-train"
-version = "1.0.3.1"
+version = "1.0.6"
 description = "Fine-tune models bigger than your GPU: Poros streams the frozen 4-bit base through the GPU instead of holding it there."
 readme = "README.md"
 authors = [{ name = "Jeffrey Tigres", email = "contact@caistrolabs.com" }]
@@ -55,6 +55,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# One set for every media trainer: audio, image and video. A `poros media` command installs what
+# is missing of it on first use (poros/cli/media_setup.py); the extra pre-installs it.
+# Colab ships protobuf 6 (T5 and Gemma tokenizers need 7.36) and torchao 0.10 (diffusers refuses
+# any torchao below 0.16 once it is installed). The last five run F5-TTS's vendored model.
+media = ["diffusers==0.38.0", "torchaudio>=2.10", "soundfile>=0.12", "Pillow>=10", "ftfy>=6.3,<7",
+         "sentencepiece>=0.2,<1", "protobuf>=7.36", "imageio[ffmpeg]>=2.34", "torchao>=0.16",
+         "vocos==0.1.0", "torchdiffeq==0.2.5", "x-transformers==2.34.4", "pypinyin>=0.50,<1",
+         "rjieba>=0.1.13,<1"]
 bench = ["matplotlib>=3.8", "jinja2>=3.1"]
 # dev includes the bench reporting deps (jinja2, matplotlib) so the full test
 # suite -- including the HTML report tests -- runs green on a clean `[dev]` CI.
@@ -76,7 +84,17 @@ include = ["poros*"]
 # never the benchmark logs and scripts under docs/validation as importable packages.
 exclude = ["poros.docs*"]
 
+[tool.setuptools.data-files]
+"share/poros/qualification" = ["scripts/media_visual_*.py",
+    "scripts/media_qwen_qualification.py", "scripts/media_qwen_ranges.py", "scripts/media_sana_qualification.py",
+    "scripts/media_acoustic_qualification*.py"]
+"share/poros/qualification/media" = ["scripts/media/kernel_bench.py", "scripts/media/score_speech.py", "scripts/media/score_delivery.py", "scripts/media/score_song.py", "scripts/media/ltx_av_sync.py"]
+"share/poros/qualification/media/ycb_sku" = ["scripts/media/ycb_sku/motion.py"]
+"share/poros/qualification/media_voice_qualification" = ["scripts/media_voice_qualification/*.py",
+    "scripts/media_voice_qualification/*.sh", "scripts/media_voice_qualification/README.md"]
+
 [tool.setuptools.package-data]
+"poros.diffusion.f5" = ["LICENSE"]
 "poros.report" = ["assets/*.css"]
 # the Omarchy 4 plugin poros omarchy install copies: its QML and the Geist fonts (SIL OFL)
 "poros.omarchy" = ["plugin/*.qml", "plugin/fonts/*"]
@@ -111,6 +129,7 @@ known-first-party = ["poros", "tests", "scripts"]
 [tool.ruff.lint.per-file-ignores]
 # These modules emit inline HTML/SVG and markdown-table rows whose lines are
 # inherently long; wrapping them would hurt readability of the templates.
+"poros/diffusion/f5/*.py" = ["E501"]  # Retain upstream equation comments and tensor annotations.
 "poros/report/html.py" = ["E501"]
 "poros/report/leaderboard.py" = ["E501"]
 

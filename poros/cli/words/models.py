@@ -164,19 +164,20 @@ def by_name(name: str) -> Optional[Entry]:
 
 def matching(said: str) -> list:
     """Catalog entries whose name holds every part of ``said``: ``72b``,
-    ``qwen 7b``, ``coder``. A part is a word or a number (``2.5``, ``7b``)."""
-    import re
-
+    ``qwen 7b``, ``coder``. A part is a word, a number (``2.5``) or a size (``7b``), and a size
+    names only that size: ``qwen3-8b`` is no part of Qwen4-35B-A3B. A number said alone may drop
+    its b (``qwen 7``)."""
     def parts(text: str) -> list[str]:
-        return re.findall(r"[a-z]+|\d+(?:\.\d+)?", text.lower())
+        return re.findall(r"\d+(?:\.\d+)?b(?![a-z])|[a-z]+|\d+(?:\.\d+)?", text.lower())
 
     want = parts(said)
+    bare = {w for w in said.lower().split() if re.fullmatch(r"\d+(?:\.\d+)?", w)}
     if not want:
         return []
     out = []
     for e in catalog():
         have = parts(e.short)
-        if all(w in have for w in want):
+        if all(w in have or (w in bare and w + "b" in have) for w in want):
             out.append(e)
     return out
 

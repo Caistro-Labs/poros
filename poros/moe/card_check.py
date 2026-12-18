@@ -133,13 +133,15 @@ HIDDEN_BYTES_PER_VISIT = 12
 FIXED = int(0.1 * 2**30)
 #: The check's adapters and their gradients, per LoRA element (the planner's count,
 #: ``plan.estimate._Sizes.per_rank`` x rank; no optimizer state: the arms step plain SGD): the
-#: expert adapters in bf16 (2 + 2 bytes), the attention's in fp32 (4 + 4).
-EXPERT_ADAPTER_BYTES, ATTENTION_ADAPTER_BYTES = 4, 8
+#: expert adapters in bf16 (2 + 2 bytes), the layers' in fp32 (4 + 4) plus the bf16 copy each
+#: computes with and its sibling group's stacked copies (5, measured up to 0.31x of 16).
+EXPERT_ADAPTER_BYTES, ATTENTION_ADAPTER_BYTES = 4, 13
 
 
 def resident_bytes(model_json: Optional[dict], expert_format: Optional[str],
                    layers: Optional[int] = None, experts: Optional[int] = None,
-                   tokens: int = ROWS * LENGTH, rank: int = 16) -> Optional[int]:
+                   tokens: int = ROWS * LENGTH, rank: int = 16,
+                   targets: Any = None) -> Optional[int]:
     """The resident arm's peak on the device, from config.json, for the whole model or a slice
     of it (its first ``layers`` layers and first ``experts`` experts), at ``tokens`` a step.
     Fitted to measured peaks (the constants above); the terms:
@@ -153,9 +155,10 @@ def resident_bytes(model_json: Optional[dict], expert_format: Optional[str],
       (``VisitRunner.backward_scope``, ``poros.moe.modules`` ``EXPERT_DQ_CACHE.clear()``);
     * the token-dependent term: ``tokens`` x (vocabulary x ``VOCAB_BYTES_PER_TOKEN`` +
       visits x hidden x ``HIDDEN_BYTES_PER_VISIT``);
-    * the adapters and their gradients at ``rank`` (every projection adapted, as a MoE run's
-      are: ``lora_target_modules`` is refused there), for the kept layers and experts: the
-      planner's adapter count (``_Sizes.per_rank``) split into its attention and expert parts;
+    * the adapters and their gradients at ``rank``, for the kept layers and experts: every
+      expert's, and the run's other adapters (``targets``, its ``lora_target_modules``:
+      ``plan.estimate.layer_lora_per_rank``; a looped decoder's attention: the planner's
+      adapter count, ``_Sizes.per_rank``, less its experts');
     * ``FIXED``.
 
     It replaced an assumption that every visit's decoded experts stay alive at once (45.5 GiB of
@@ -183,13 +186,20 @@ def resident_bytes(model_json: Optional[dict], expert_format: Optional[str],
     per_token = s.vocab * VOCAB_BYTES_PER_TOKEN + visits * s.h * HIDDEN_BYTES_PER_VISIT
     expert_lora = 3 * (s.h + int(_expert_width(text)))  # one expert's, per unit of rank
     attention_lora = s.per_rank // s.layers - total * expert_lora  # one layer's, per unit
+    from poros.core.arch_registry import registry_type
+    from poros.moe.carried import declares_visits
+
+    if not declares_visits(registry_type(model_json)):  # the run's own non-expert adapters
+        from poros.plan.estimate import layer_lora_per_rank
+
+        attention_lora = (layer_lora_per_rank(model_json, targets) or 0) // s.layers
     adapters = rank * layers * (experts * expert_lora * EXPERT_ADAPTER_BYTES
                                 + attention_lora * ATTENTION_ADAPTER_BYTES)
     return int(packed + touched * decoded + tokens * per_token + adapters + FIXED)
 
 
 def decide(model_json: Optional[dict], expert_format: Optional[str],
-           free: Optional[int], rank: int = 16
+           free: Optional[int], rank: int = 16, targets: Any = None
            ) -> tuple[str, Optional[tuple[int, int]], Optional[int]]:
     """(form, slice, planned bytes), before anything loads: ``whole`` where the whole model's
     resident arm fits ``SAFETY`` of the card's free memory (or nothing says: no card, or a size
@@ -197,7 +207,7 @@ def decide(model_json: Optional[dict], expert_format: Optional[str],
     fits, longest prefix first (``poros.moe.inkling2.slice.prefixes``: the loop kept whole),
     then the most experts, never fewer than the experts a token takes plus one, so the router
     still chooses; else ``none``."""
-    need = resident_bytes(model_json, expert_format, rank=rank)
+    need = resident_bytes(model_json, expert_format, rank=rank, targets=targets)
     if need is None or free is None or need <= free * SAFETY:
         return "whole", None, need
     from poros.core.arch_registry import registry_type
@@ -210,7 +220,8 @@ def decide(model_json: Optional[dict], expert_format: Optional[str],
     total, top = int(text["n_routed_experts"]), int(text.get("num_experts_per_tok") or 1)
     for layers in prefixes(text):
         for experts in range(total, min(total, top + 1) - 1, -1):
-            planned = resident_bytes(model_json, expert_format, layers, experts, rank=rank)
+            planned = resident_bytes(model_json, expert_format, layers, experts, rank=rank,
+                                     targets=targets)
             if planned is not None and planned <= free * SAFETY:
                 return "slice", (layers, experts), planned
     return "none", None, need
@@ -379,6 +390,7 @@ def identity(config: Any, device: Any, model_type: str, expert_format: Optional[
 
     import poros
     from poros.core.config import moe_grouping, trains_block_major
+    from poros.moe.carried import declares_visits
 
     return {
         "model": str(config.model_name_or_path), "revision": config.model_revision,
@@ -400,7 +412,10 @@ def identity(config: Any, device: Any, model_type: str, expert_format: Optional[
                      "store_options": json.loads(json.dumps(
                          dict(getattr(config, "store_options", None) or {}), sort_keys=True,
                          default=str)),
-                     **({"attention": attention} if attention != "eager" else {})},
+                     **({"attention": attention} if attention != "eager" else {}),
+                     # what a family other than a looped decoder adapts beside its experts
+                     **({} if declares_visits(model_type) else {
+                         "lora_target_modules": getattr(config, "lora_target_modules", None)})},
     }
 
 
@@ -533,14 +548,16 @@ def run(model_type: str, config: Any, device: Any, *, load: Callable[[], Any],
     from poros.core.errors import PorosStepCheckError
 
     rank = int(getattr(config, "lora_rank", 16) or 16)
+    targets = getattr(config, "lora_target_modules", None)
     free = _free_bytes(device)
     slicing = source is not None and load_from is not None and model_json is not None
     if not slicing:  # no way to cut a slice: whole or nothing
-        need = resident_bytes(model_json, expert_format, rank=rank)
+        need = resident_bytes(model_json, expert_format, rank=rank, targets=targets)
         fits = need is None or free is None or need <= free * SAFETY
         form, cut_to, planned = ("whole", None, need) if fits else ("none", None, need)
     else:
-        form, cut_to, planned = decide(model_json, expert_format, free, rank=rank)
+        form, cut_to, planned = decide(model_json, expert_format, free, rank=rank,
+                                       targets=targets)
     record: dict[str, Any] = {"model_type": model_type, "device": str(device),
                               "steps": STEPS, "rows": ROWS, "length": LENGTH,
                               "tokens": ROWS * LENGTH, "lora_rank": rank, "free_bytes": free,
@@ -577,7 +594,7 @@ def run(model_type: str, config: Any, device: Any, *, load: Callable[[], Any],
         if retry is None:
             break
         form, cut_to = "slice", retry
-        planned = resident_bytes(model_json, expert_format, *retry, rank=rank)
+        planned = resident_bytes(model_json, expert_format, *retry, rank=rank, targets=targets)
         said(form, planned)
     _write(config, record)
     if record.get("error"):

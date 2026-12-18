@@ -248,7 +248,7 @@ def test_the_memory_refusal_of_the_recorded_path_names_the_two_ways_on(monkeypat
     assert r.code == "E_OOM_PREDICTED"
     assert r.fix.startswith(core.LINEAR_ATTENTION_PATH_ADOPTED_FIX.format(path="efficient"))
     assert "Free GPU memory" in r.fix and "--from" in r.fix
-    assert "linear_attention and POROS_LINEAR_ATTENTION unset" in r.fix
+    assert "linear_attention=reference and POROS_LINEAR_ATTENTION unset" in r.fix
     assert "block_size: 1" in r.fix and "--force trains anyway" in r.fix  # the check's own
 
 

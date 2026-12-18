@@ -5,6 +5,294 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] - 2026-12-17
+
+Poros 1.0.6 adds LoRA training and rendering for speech, music, images and video. Python, the
+terminal picker and agent commands use the same media trainers. For LLMs, Qwen4-35B-A3B trains
+faster at 2,048 tokens and fits a 12 GiB GPU cap, and a set of check and message bugs is fixed.
+
+### Added
+- Train a LoRA adapter on your own recordings, images or clips, then render a held-out prompt
+  with it in a new process. See [Media training](docs/media.md).
+- One trainer covers eleven Diffusers image and video models: SDXL, Stable Diffusion 3.5, FLUX.1,
+  Chroma, PixArt-Sigma, Sana, Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo and Qwen-Image. It reads
+  the pipeline type from the checkpoint. Each model trained ten steps on a Colab L4, reloaded in a
+  new process and rendered a held-out prompt. On a Colab T4, SDXL, Sana, Stable Diffusion 1.5
+  and MusicGen Small passed the same test, and Whisper small trained there at its defaults. The results for every model are in [the media
+  measurements](benchmarks/media.md).
+- Built-in recipes train F5-TTS, VoxCPM2 and Dia for speech, MusicGen Small for music, AudioLDM for
+  sound, and Stable Diffusion 1.5, AnimateDiff, FLUX.2 Klein Base, Wan 2.2 TI2V and LTX-2 for
+  images and video.
+  LTX-2 trained on its full weights on a Colab L4, streamed from host RAM, and rendered video with
+  sound.
+- Whisper and wav2vec 2.0 train for speech recognition. A run reports the held-out word error rate
+  before and after training. `poros media transcribe` scores a manifest with and without the
+  adapter.
+- New `poros media` command. Alone, in a terminal, it asks for the kind of model, the model and
+  the data, trains, then renders a sample. Its subcommands are `train`, `sample`, `transcribe`,
+  `repair`, `lab` and `models`.
+- `poros agents` covers media too. `poros agents media models` lists the models, and each
+  `poros agents media` command prints one JSON result. `poros agents schema media` gives its
+  schema.
+- `poros.media` in Python: `models`, `train`, `sample`, `transcribe` and `repair`. A port of
+  another architecture can publish its trainer to the same picker.
+- Controls for the image and video trainer: `--placement auto|resident|stream|ssd`,
+  `--keep-blocks` (blocks that stay on the GPU while the rest stream), `--prefetch` (blocks read
+  ahead while one computes), `--vram-budget` (the GiB a run may use, to share a card) and
+  `--check` (print the memory plan and train nothing).
+- `--placement ssd` keeps the denoiser's blocks in a file on an SSD, built once from the
+  checkpoint, so a denoiser larger than host RAM trains.
+- `--runs` trains several adapters on one copy of the base. Each run has its own data, output,
+  seed, learning rate, rank and held-out data, and its own `receipt.json`.
+- A resident run with one adapter replays each step as a CUDA graph (`cuda_graphs`, on by
+  default).
+- Cards without bf16 (compute capability 7.5, such as a T4 or an RTX 20 series) train SDXL, Sana,
+  Stable Diffusion 1.5, MusicGen Small and Whisper. Image models run an fp16 base there, with
+  each run's loss scaled.
+- `checkpoint_every` saves a resume point every N steps for the image and video trainer,
+  MusicGen, AudioLDM, Stable Diffusion 1.5, AnimateDiff, F5-TTS, Whisper, wav2vec 2.0 and Dia.
+  Running the same command again continues from it.
+- `poros bench compare --wall-time` compares the time from launch to exit. Benchmark records now
+  keep that time and a hash of the shared training settings.
+
+### Placement
+- Before step 1, the image and video trainer plans its memory. A probe runs one forward and
+  backward pass and measures each block's weights and saved activations. The plan then picks the
+  fastest placement that fits the card, less a headroom of 1 GiB or 8% of the card: resident,
+  checkpointed (resident with activations recomputed), or streamed with as many blocks kept on the
+  GPU as fit. `receipt.json` records the plan and the measured peaks.
+- Before any weights download, the plan checks host RAM. If the denoiser does not fit beside the
+  trainer, its blocks go to an SSD store, or the run is refused with the RAM it needs.
+- Encoding runs one encoder at a time, before the denoiser loads. A text encoder too large for
+  its room streams to the GPU a layer at a time from its files. So a large text encoder, such as
+  UMT5-XXL for Wan, does not set the run's peak.
+- A run asked to stream, on a card that holds the whole model and its activations, runs resident.
+  Streaming would only add recompute there.
+- The other media trainers default to `execution: auto`. The model stays on the GPU when its weights
+  leave a quarter of the card free. Otherwise its frozen blocks stream from host RAM.
+- If the first update runs out of memory, the image, video, music and sound trainers retry with
+  gradient checkpointing, then with streaming.
+- VoxCPM2 streams by default. Whisper, wav2vec 2.0 and Dia stay on the GPU. If Whisper or
+  wav2vec 2.0 runs out of memory, the update is split into smaller micro-batches with the same
+  total, so each update still averages `batch_size` rows.
+- Placement, kept blocks, read-ahead, the SSD store, CUDA graphs and `--runs` give the same
+  adapter byte for byte with deterministic attention (PyTorch's math kernel, as the GPU test runs
+  them). The default fused attention is not deterministic, so two runs with the same settings
+  differ in the last digits. fp16 SDXL on a T4 is not reproducible run to run either.
+
+### Measured
+All on one NVIDIA L4 (24 GB) on Colab, December 16 to 18. GiB here is bytes divided by 1024³.
+
+- SDXL: 0.58 s an update, against 0.85 s for the diffusers script
+  `train_text_to_image_lora_sdxl.py`. Both ran 1,000 updates at batch 1, rank 16 and learning rate
+  1e-4, in bf16, on the same 400 captioned images at 768 pixels. Peak GPU memory by nvidia-smi was
+  9.93 GiB against 11.65 GiB, 1.73 GiB less. On 20 held-out prompts at two seeds, quality was close
+  on CLIP: 0.226 against 0.235 for matching the prompt, and 0.777 against 0.762 for matching the
+  held-out image.
+- MusicGen Small: 2.30 s an update in fp32, against 4.38 s for musicgen-dreamboothing in fp16 with
+  gradient checkpointing. Both used its documented settings (16 rows an update, rank 16, learning
+  rate 2e-4) on the same 24 excerpts of up to eight seconds. The whole run took 48 s against 98 s.
+- Wan 2.1 1.3B: higher CLIP scores than finetrainers on both measures. Both ran 500 updates at rank
+  32 and learning rate 5e-5 on finetrainers' own 40-clip example, at 49 frames and 480 pixels. On 7
+  held-out prompts at two seeds, prompt match was 0.361 against 0.322 (base 0.300). Match to the
+  held-out clip was 0.844 against 0.774 (base 0.743).
+- Wan 2.1 1.3B memory, at the same settings: the plan picked checkpointed, with all 30 blocks
+  kept. The training loop peaked at 5.50 GiB allocated, against 10.805 GiB for finetrainers, also
+  checkpointed. Encoding peaked at 1.97 GiB, with the UMT5 text encoder streamed from its files.
+  The whole run peaked at 6.17 GiB by nvidia-smi, against 11.10 GiB for finetrainers. Host RAM
+  peaked at 37.0 GB.
+- Whisper on FLEURS Swahili (rank 32, 200 test clips): word error rate went from 0.858 to 0.324
+  for whisper-small after 300 updates of 16 clips. Whisper trains on recordings of 30 s or less,
+  so 29 of the first 1,000 training clips were left out. For whisper-large-v3-turbo it went from
+  0.324 to 0.215 after 400 updates of 8 clips.
+
+### On a Mac
+- Media training runs on the GPU of an Apple silicon Mac, with the same commands and settings.
+  On an M4 with 16 GB, Whisper, wav2vec 2.0, MusicGen Small, AudioLDM, Stable Diffusion 1.5,
+  SDXL, Sana and AnimateDiff trained, and the image, video and sound models rendered. Dia trained
+  but swapped. Speeds and memory are in [the media
+  measurements](benchmarks/media.md#on-a-mac).
+- On that Mac, SDXL at its default 1024 pixels trains with every block recomputed, about 9.4 s a
+  step, because holding it resident would swap. At 512 it stays resident, at 1.5 s a step.
+  `execution: resident` keeps every block resident.
+- On that Mac, Whisper small went from 0.883 to 0.566 word error rate on 40 held-out FLEURS
+  Swahili clips after 9 minutes of training.
+- A Diffusers image or video model too large for the Mac is refused before it downloads. On 16
+  GB this covers models with a T5-XXL or larger text encoder, and FLUX.1, Chroma, Qwen-Image and
+  HunyuanVideo.
+- FLUX.2 Klein Base, Wan 2.2 TI2V, LTX-2 and VoxCPM2 refuse a Mac's GPU by name. With `device`
+  set to `cpu` they run on its CPU.
+- When a Mac runs out of memory, the error names a fix, and the image, video, music and sound
+  trainers retry with gradient checkpointing, as on NVIDIA.
+
+### LLM training
+- Qwen4-35B-A3B-FP8 with rows up to 2,048 tokens (1 row x 4 micro-batches) now takes the
+  efficient path when `path` is unset. On an RTX 4090 an update takes 5.51 s, down from 10.39 s
+  on the sequential path, and trains the same adapter. Median of updates 6 to 30, rank 16.
+- A MoE run keeps its expert optimizer state on the GPU when it fits. When it does not, the state
+  starts in page-locked host RAM instead (5.16 GiB for Qwen4-35B-A3B at rank 16).
+  `POROS_OPTIMIZER_STATE=device` keeps it on the GPU.
+- The check reads a per-process GPU memory cap as the memory a run may hold. With the RTX 4090
+  capped at 12 GiB this way, Qwen4-35B-A3B-FP8 trains at its defaults with no `--force`: 4.78 s
+  an update at 1 row x 4 and 2.82 s at 4 rows x 1 (rows up to 1,024 tokens), against 4.04 s and
+  1.94 s with no cap, to the same adapters. At 8 GiB the check says the run will not fit.
+- A Hub id names itself, and a size such as `8b` names only that size. `Qwen/Qwen3-8B` and
+  `qwen3-8b` used to resolve to Qwen4-35B-A3B-FP8.
+- `train --check` says host RAM when host RAM refused a run. A run past the card is offered
+  `path=sequential`, a smaller `--block-size` or a shorter `--seq-len` before `--force`, where
+  the check passes them.
+- A run whose host RAM peak leaves under 1 GiB free warns at `--check` and at the start, and
+  names `--store ssd`.
+- A certified card whose memory is within 1% of the certified one stays certified.
+- The out-of-memory hint reads the configured length and never offers a longer one.
+- `poros eval` short of host RAM says how much it needs, from the run's own peak, and the
+  command to run again.
+- The merge command a config eval prints uses `--format merged`. `poros agents update --check`
+  works. A Poros newer than PyPI's latest is not downgraded.
+- `poros machine` wraps a long reason, and offers no `train` when the machine cannot train.
+- A resumed run's run card counts its steps from where it resumed.
+- In agent mode, messages name agent commands. A stopped foreground run names its checkpoint by
+  its step.
+
+### Not supported
+- The image and video trainer does not run Lumina 2, HiDream, CogView4, Mochi, Stable Audio or
+  AudioLDM 2 yet.
+- Speech models other than Whisper, wav2vec 2.0, Dia, F5-TTS and VoxCPM2 are not supported. CSM is
+  gated on the Hub. XTTS and CosyVoice are not Transformers models. Orpheus needs codec-token data,
+  which Poros does not prepare.
+- FLUX.2 Klein Base, Wan 2.2 TI2V, LTX-2 and VoxCPM2 have no mid-run resume.
+- On a Mac's GPU, FLUX.2 Klein Base, Wan 2.2 TI2V, LTX-2 and VoxCPM2 do not train, nor do
+  Diffusers models too large for the Mac. On NVIDIA, media models other than the five above need
+  compute capability 8.0 or newer. Older cards are refused before anything downloads.
+- `--keep-blocks`, `--prefetch`, `--vram-budget`, `--runs` and `--check` apply to the image and
+  video trainer only.
+- Singing with lyrics and full-song composition are not supported.
+
+### Supported releases
+- Install with `pip install poros-train`. The first `poros media` run asks one question, with the
+  sizes, then installs the media packages it needs, makes VoxCPM2's own environment and
+  downloads the model's weights before it starts. `--check` downloads nothing: before the
+  download it says how much a run would fetch.
+- Video runs without a system FFmpeg. Poros uses the FFmpeg on PATH, else the build the media
+  packages install (imageio-ffmpeg).
+- Images train and render at the checkpoint's own size by default: 1024 for SDXL, PixArt-Sigma,
+  Stable Diffusion 3.5 and Sana 1600M, else 512.
+- Checkpoints that ship only fp16 weights, such as RunDiffusion/Juggernaut-XL-v9, load in that
+  variant.
+- LTX-2 downloads only the files its pipeline loads: 92.1 GB.
+- The media extra pins Diffusers 0.38.0. The L4 runs above used PyTorch 2.14.1 with CUDA 13.0.
+- F5-TTS and MusicGen Small weights are CC BY-NC 4.0, for noncommercial use.
+
+## [1.0.5] - 2026-12-16
+
+Poros 1.0.5 adds SSD layer storage for dense models on NVIDIA GPUs, an opt-in `fast` precision
+mode, and broader default LoRA adapters on MoE models. It also speeds up dense and MoE training,
+lowers Mac peak memory, and fixes check, resume, eval, and CLI bugs.
+
+### Added
+- Dense models larger than host RAM can now train on NVIDIA GPUs with `--store ssd`
+  (`store: ssd` in a config). Frozen 4-bit layers live in a `.sss` file on the SSD instead of host
+  RAM. Training reads each block ahead of the GPU into a 4 GiB host RAM buffer (`sss_ram`). The
+  first run writes the `.sss` file at 0.52 GB per billion weights, and later runs of the same
+  model reuse it. Training gives the same adapter as `--store ram`. On a Mac nothing changes:
+  `store=ssd` already reads dense layers from the drive.
+- `train --check` now shows the SSD store's host RAM and disk use (`plan.store`). When host RAM is
+  too small for a dense run, the refusal suggests `--store ssd` if the check passes it.
+- A new `precision` setting lets you opt in to `fast` mode (`full` is the default). On dense
+  Qwen3.5, 3.6, and 3.8 models, `fast` speeds up linear attention and full attention with 16-bit
+  multiplies and fp32 sums. Errors are near 1e-3 instead of near 1e-6. On MoE models, `fast` saves
+  memory by keeping the expert optimizer's moments in 8 bits. It is not faster. Both `full` and
+  `fast` stay deterministic, and a Mac refuses `fast`. A resume keeps the precision its checkpoint
+  ran with, and warns if the setting differs. The run's record says which precision ran. See
+  [Precision](docs/training.md#precision).
+
+### Changed
+- MoE models on NVIDIA GPUs now train more than their experts by default, as Unsloth does. LoRA
+  also trains attention, linear attention (Gated DeltaNet), Qwen4's hyper-connections, the shared
+  expert, and any dense MLP layer. Routers stay frozen. On Qwen4-35B-A3B at rank 16 that is 976.0M
+  trainable parameters, up from 922.7M. Inkling 2 Mini keeps its own layers, and on a Mac a MoE
+  model still trains its experts alone.
+- `lora_target_modules` now works on MoE models, and the memory check counts the added adapters.
+  Set `experts` to train the experts alone, as before 1.0.5, or pass a list of names to train the
+  experts plus those layers. `lm_head` and `embed_tokens` are refused.
+- The added MoE adapters stay fast. On Qwen4-35B-A3B-FP8 on an RTX 4090 (rank 16, rows up to 1,024
+  tokens, 1 row x 4 micro-batches), an update takes 3.94 s. The experts alone take 2.95 s. Over 30
+  updates, they lower held-out loss from 1.4679 to 1.0896, versus 1.0681 with the added adapters.
+  Their weights stay fp32, while their math runs fused with each frozen layer in the model's dtype.
+  The optimizer steps them in batches.
+- Dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs now use Poros's linear-attention kernel by
+  default. Set `linear_attention: reference` to keep the standard implementation. Checkpoints from
+  1.0.3.1 or earlier resume on the standard implementation they trained with.
+- Dense Qwen3.5-family runs with rows up to 2,048 tokens now default to `block_size` 1 when unset
+  (other models stay at 4). That makes them faster because each layer replays from CUDA graphs.
+- Dense runs make fewer copies and update faster by keeping streamed blocks on the GPU after
+  update 1, wherever they fit beside the longest row.
+- MoE runs fit more experts in GPU memory. When `path` is unset, the expert cache grows into the
+  GPU memory left free after update 1. MoE SFT runs also size the expert cache for the longest row
+  in the data instead of `max_seq_length`.
+- Inkling 2 Mini frees GPU memory for more experts by keeping its frozen embedding table in host
+  RAM. When the expert cache cannot hold every expert, the expert optimizer's state moves to
+  pinned host RAM too. Values stay the same.
+- Inkling 2 Mini needs much less host RAM. The loader now maps the checkpoint file a piece at a
+  time as it reads, and the expert optimizer's state is pinned without rounding each tensor
+  up. On an RTX 4090 at rank 16, peak host RAM drops from 38.2 GiB to 22.7 GiB at the same speed
+  and with the same adapter.
+- A run now reports when the environment sets the CUDA allocator without expandable segments.
+- On a Mac, peak memory drops by about 1 GiB at the same speed (2.22 GiB against 3.22 GiB on
+  Qwen2.5-0.5B). Results differ from 1.0.3.1 only in the last decimals, within normal
+  floating-point precision. For example, the step-1 loss is 1.8930020 against 1.8930026.
+
+### Speed
+All on an RTX 4090, rank 16, 30 updates, median of updates 6 to 30.
+
+- Qwen3.8-27B (dense, default settings): 2.18 s an update at 1 row x 4 micro-batches of up to 1,024
+  tokens, 2.24 s at 4 rows x 1, and 9.58 s at 1 row x 4 of 2,048 tokens.
+- Qwen4-35B-A3B-FP8 (default adapters, rows up to 1,024 tokens): 3.94 s an update at 1 row x 4,
+  1.96 s at 4 rows x 1, and 2.95 s at 1 row x 4 with the experts alone.
+- Inkling 2 Mini (against 1.0.3.1): 5.12 s an update at 1 row x 4 of up to 1,024 tokens, down from
+  8.32 s. At 4 rows x 1 it takes 2.30 s, down from 2.91 s. At 1 row x 4 of 2,048 tokens it takes
+  8.15 s, down from 10.44 s.
+
+### Fixed
+- Qwen4-35B-A3B with the default adapters now fits at 2,048 tokens on an RTX 4090 instead of
+  running out of memory. `poros.Run`'s full head now takes its log-softmax a chunk at a time.
+- MoE out-of-memory errors now suggest `path=sequential` or a shorter `--seq-len` instead of
+  `block_size`, which MoE runs refuse. Out-of-memory hints on a resume suggest only settings a
+  resume accepts, not new adapter targets.
+- Every way of restarting a MoE run saved before 1.0.5 (resume, reload, eval) now treats it as an
+  experts-only run, matching how it trained. This includes Gemma 4 runs and old runs that left
+  only checkpoints.
+- MoE runs now refuse an unknown name in `lora_target_modules` before the model loads.
+- On a Mac, `lora_target_modules: ["experts"]` now runs the same as `experts`.
+- The linear-attention kernel now hands very large calls (more than 65,535 rows x heads) to the
+  standard implementation.
+- `train --check` now refuses what starting the run would refuse, such as a setting a Mac rejects.
+- The run plan omits memory and step-time figures it cannot size, such as a MoE run's adapters or
+  `store: ssd` when `config.json` is missing.
+- The dense SSD store now counts its quantization states in the disk check and leaves no `.qs.tmp`
+  file after a failed write.
+- `poros eval` on a DPO run started with `--from` now scores against the `--from` run's adapter,
+  matching the reference it trained against rather than the bare base model.
+- Watching a run with `poros runs <run> --follow` now counts every token a step ran (prompts and
+  answers) so its tokens per second match the run's record. It used to count only answers, so a
+  Mac run showed 79.9 tok/s where the run recorded 153.
+- `poros recipes save` now keeps a run's `lora_target_modules` and `precision`.
+- `poros agents` now always prints JSON, at a terminal too. `-f table` still prints a table.
+- `poros update` now upgrades with `uv pip` when Poros is installed by uv into a venv with no pip.
+- ShareGPT data whose `role` field says `human` or `gpt` is now read as user and assistant turns.
+- `--overwrite` now clears the replaced run's cached DPO reference. A new DPO run in the same
+  folder trains and scores against its own reference, not the old run's.
+- With `--store ssd` and `--overwrite`, the disk check now runs before the old run is cleared.
+- The SSD store's disk estimate for dense Qwen3.5-family models now counts their linear-attention
+  layers, so the check catches a short disk before the download.
+- `poros agents arch` now counts the adapters a MoE run trains by default, and reports
+  Qwen4-35B-A3B-FP8 and Inkling 2 Mini's own releases as usable.
+- `poros agents train run.yaml --check` now names the command that checks that config's model and
+  data.
+- A check's suggested next command now names the run that `--from last` meant, so it still points
+  at it after a new run starts.
+- On a Mac, an Instruct model now plans from its base model's measurement.
+
 ## [1.0.3.1] - 2026-12-09
 
 Poros 1.0.3.1 fixes command handling in the Omarchy panel, missing card marks in inline sessions,

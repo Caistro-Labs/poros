@@ -2,7 +2,7 @@
 
 A tiny random Qwen2 checkpoint (bf16 safetensors). The streamed load carves pinned weights from
 shared slabs and keeps resident blocks on the GPU, byte-identical to the plain streamed load; the
-frozen tables either become fp32 on the GPU (PEFT's values) or stay bf16 in host RAM; and every
+frozen tables stay bf16, on the GPU or in host RAM (computed in fp32, PEFT's values); and every
 placement trains to the same losses and adapters, bit for bit, on both block-major paths and the
 sequential loop.
 """
@@ -92,9 +92,12 @@ def _train(checkpoint, out, **knobs):
     return metrics["loss_history"], adapters, tables, resident, host
 
 
-def test_every_placement_trains_the_same_bits(checkpoint, tmp_path):
+def test_every_placement_trains_the_same_bits(checkpoint, tmp_path, monkeypatch):
+    # the blocks kept after update 1 (poros.train.compute) would make every block of this tiny
+    # model resident: off, so each arm's own resident_blocks is what stays
+    monkeypatch.setenv("POROS_KEEP_BLOCKS", "0")
     ref_loss, ref_ad, tables, _, _ = _train(checkpoint, tmp_path / "ref", path="sequential")
-    assert set(tables.values()) == {("cuda", torch.float32)}  # PEFT's cast, made on the GPU
+    assert set(tables.values()) == {("cuda", torch.bfloat16)}  # compact on the GPU
     off = dict(offload_embeddings_and_head=True)
     arms = {
         "fast": dict(path="fast"),

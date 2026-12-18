@@ -1,0 +1,13 @@
+media: image
+data: images/train.jsonl
+validation_data: images/validation.jsonl
+output: runs/image
+device: cuda
+execution: streamed
+train_dtype: bf16
+image_size: 512
+rank: 16
+learning_rate: 0.0001
+gradient_accumulation: 4
+steps: 500
+seed: 82

@@ -336,6 +336,9 @@ def bench_compare(
         help="Second benchmark output directory.",
         exists=True,
     ),
+    wall_time: bool = typer.Option(
+        False, "--wall-time", help="Compare elapsed time from process launch through exit."
+    ),
 ) -> None:
     """Compare two benchmark runs side by side.
 
@@ -367,19 +370,33 @@ def bench_compare(
         cell = f"{one.method} / {model} / {one.precision}"
         dv = ds = ""
         st_dv = st_ds = "dm"
-        if a and b:
+        if a and b and a.status == b.status == "ok":
             d_v = (b.vram_peak_mb - a.vram_peak_mb) / 1024
-            d_s = b.s_per_step - a.s_per_step
-            dv, ds = f"{d_v:+.1f} GB", f"{d_s:+.2f} s"
+            d_s = b.wall_delta_from(a) if wall_time else b.s_per_step - a.s_per_step
+            dv = f"{d_v:+.1f} GB"
             st_dv = "a" if d_v < 0 else "tx"
-            st_ds = "a" if d_s < 0 else "tx"
-        rows.append([cell,
-                     f"{uc.ceil1(a.vram_peak_mb / 1024):.1f} GB" if a else "–",
-                     f"{uc.ceil1(b.vram_peak_mb / 1024):.1f} GB" if b else "–", dv,
-                     f"{a.s_per_step:.2f} s" if a else "–",
-                     f"{b.s_per_step:.2f} s" if b else "–", ds])
+            if d_s is not None:
+                ds = f"{d_s:+.2f} s"
+                st_ds = "a" if d_s < 0 else "tx"
+        memory, times = [], []
+        for arm in (a, b):
+            if arm is None:
+                memory.append("–")
+                times.append("–")
+                continue
+            if arm.status == "ok":
+                memory.append(f"{uc.ceil1(arm.vram_peak_mb / 1024):.1f} GB")
+            else:
+                memory.append(arm.status)
+            elapsed = arm.wall_seconds if wall_time else arm.s_per_step
+            if elapsed is not None and (wall_time or arm.status == "ok"):
+                times.append(f"{elapsed:.2f} s")
+            else:
+                times.append("–")
+        rows.append([cell, *memory, dv, *times, ds])
         styles.append(["hi", "tx", "tx", st_dv, "tx", "tx", st_ds])
-    t.print(views.bench_compare(str(dir1), str(dir2), len(arts1), len(arts2), rows, styles, w))
+    t.print(views.bench_compare(str(dir1), str(dir2), len(arts1), len(arts2), rows, styles, w,
+                                wall_time=wall_time))
 
 
 @bench_app.command(name="report")

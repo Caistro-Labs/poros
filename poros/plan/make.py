@@ -5,7 +5,7 @@ Torch-free."""
 from __future__ import annotations  # noqa: I001
 
 import dataclasses
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from poros.core.card import (
     _norm,
@@ -27,10 +27,15 @@ from poros.plan.estimate import (
     TOKEN_MODEL_TYPES,
     _ceil1,
     _nf4_host_floor,
+    _same_shapes,
     _sizes,
     _text,
     _unknown,
     _upper,
+    dense_ssd_host_ram,
+    dense_ssd_s_per_step,
+    dense_store_bytes,
+    expert_state_bytes,
     looped_estimate,
     moe_host_ram,
     moe_ssd_s_per_step,
@@ -101,6 +106,71 @@ def _fast_cache_gib(req: Optional[Request], gpu: Optional[PlanGpu], sizes) -> Op
 
 
 def make_plan(
+    cfg: "PorosConfig",
+    *,
+    model_type: Optional[str],
+    support: str,
+    entry: Optional[str],
+    gpu: Optional[PlanGpu],
+    download: Optional[Figure] = None,
+    model_config: Optional[dict] = None,
+    host_free_gib: Optional[float] = None,
+    probe=None,
+    looped_attention: Optional[str] = None,
+) -> PlanOutput:
+    kw = dict(model_type=model_type, support=support, entry=entry, gpu=gpu, download=download,
+              model_config=model_config, host_free_gib=host_free_gib, probe=probe,
+              looped_attention=looped_attention)
+    p = _make_plan(cfg, **kw)
+    if getattr(cfg, "_state_host", False) or not _state_to_host_plan(cfg, p, entry, gpu,
+                                                                     model_config):
+        return p
+    hosted = cfg.model_copy()
+    hosted._state_host = True
+    return _make_plan(hosted, **kw)
+
+
+def expert_state_gib(cfg: "PorosConfig", model_config: Optional[dict]) -> Optional[float]:
+    """GiB of a MoE model's expert adapters' ExpertAdamW state in bf16 (m, v and the remainder,
+    each the adapters' size: rank x (2 hidden + 3 intermediate) per expert, every layer), from
+    config.json; None where it does not say. Qwen4-35B-A3B at rank 16: 5.16 GiB."""
+    text = (model_config or {}).get("text_config") or model_config or {}
+    try:
+        layers, experts = int(text["num_hidden_layers"]), int(text["num_experts"])
+        h, i = int(text["hidden_size"]), int(text["moe_intermediate_size"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return 3 * 2 * layers * experts * cfg.lora_rank * (2 * h + 3 * i) / 2**30
+
+
+def _state_to_host_plan(cfg: "PorosConfig", p: PlanOutput, entry: Optional[str],
+                        gpu: Optional[PlanGpu], model_config: Optional[dict]) -> bool:
+    """Whether a MoE run keeps its expert adapters' ExpertAdamW state in host RAM, by the run's
+    own rule (poros.train.compute._state_before_first_step) on the plan's figures: its allocated
+    peak with the state on the GPU, plus the expert cache's headroom (poros.sss.tune.
+    cache_headroom, expandable segments), past the GPU's free memory. Only where the run makes
+    that decision: a non-looped MoE model's block-major path on a CUDA GPU at full precision, its
+    expert cache not grown to the card."""
+    from poros.core.config import _looped
+    from poros.sss.tune import cache_headroom
+
+    path = p.path or train_path(cfg)  # the path the plan took (an unset one, decided)
+    if (entry != "moe" or gpu is None or gpu.unified or _looped(model_config)
+            or path == "sequential" or getattr(cfg, "precision", "full") == "fast"
+            # a cache grown to the card (receipts._grows_request): its figure is the grown
+            # cache's, which shrinks where less is free, not what the state needs beside update 1
+            or (path == "fast" and cfg.moe_expert_cache_gib is None)
+            or expert_state_gib(cfg, model_config) is None):
+        return False
+    alloc = p.peak_vram_allocated.value
+    free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
+    if alloc is None or free is None:
+        return False
+    margin = cache_headroom(int(free * 2**30), expandable=True) / 2**30
+    return alloc + margin > free
+
+
+def _make_plan(
     cfg: "PorosConfig",
     *,
     model_type: Optional[str],
@@ -244,7 +314,8 @@ def make_plan(
                looped=bool(model_type) and declares_visits(model_type),
                # the mode the trainer's decision gave this start (poros train's, from the
                # checkpoint it opens and whether it replaces its folder), else the switch
-               looped_attention=looped_attention_mode(looped_attention))
+               looped_attention=looped_attention_mode(looped_attention),
+               state="host" if getattr(cfg, "_state_host", False) else "device")
     release = as_released(cfg)  # the release's receipts, matched by the fields it had
     peft = _peft_for(cfg, model_config, gpu, entry, triton)
     req = (Request.of(cfg, entry, silu_experts=silu, triton=triton, peft=peft, **fit)
@@ -280,6 +351,13 @@ def make_plan(
     off_default = [f for f in _RECEIPT_DEFAULTS + (RELEASE_ONLY_DEFAULTS if release else ())
                    if getattr(cfg, f) not in _RECEIPT_VALUES.get(
                        f, (type(cfg).model_fields[f].default,))]
+    # a MoE run's adapters beside its experts (poros.moe.adapters): every MoE receipt trained
+    # the experts alone (lora_target_modules: experts since 1.0.5), so any value plans from them,
+    # each memory figure plus what the run's other adapters hold (an estimate)
+    layer_adapters: Optional[float] = 0.0
+    if entry == "moe" and not fit["looped"]:
+        off_default = [f for f in off_default if f != "lora_target_modules"]
+        layer_adapters = _layer_adapter_gib(cfg, model_config)
 
     def cells(name: str, r: Optional[Request] = None) -> tuple[list[dict], list[dict]]:
         """(same config on any GPU, same config on this GPU) for one figure."""
@@ -478,7 +556,22 @@ def make_plan(
             != _run_shape(cfg, model_config, gpu, req)):
         alloc = calibrated
         via_seq.discard("peak_vram_allocated")
+    # adapters beside the experts: the experts alone's measured peak is still a floor (a figure
+    # whose run trained this run's adapters beside them already holds them: _with_its_adapters)
+    experts_alone = (alloc.value if layer_adapters != 0 and alloc.source == "measured"
+                     and not _with_its_adapters(alloc, cfg) else None)
+    if layer_adapters != 0:
+        alloc, reserved = (f if _with_its_adapters(f, cfg) else
+                           _with_layer_adapters(f, layer_adapters) for f in (alloc, reserved))
+    # the expert optimizer state in host RAM (make_plan decided it, as the run does): a figure
+    # measured with it there stands; any other held it on the GPU, and comes off by its bytes
+    state_gib = (expert_state_gib(cfg, model_config) if getattr(cfg, "_state_host", False)
+                 else None)
+    if state_gib:
+        alloc, reserved = (_state_moved(f, -state_gib) for f in (alloc, reserved))
     s_step = figure("s_per_step", "s")
+    if not _with_its_adapters(s_step, cfg):
+        s_step = _experts_alone(s_step, layer_adapters)
     load = figure("load_time", "s")
     steps = cfg.max_steps if cfg.max_steps > 0 else None
     if steps and s_step.value is not None and load.value is not None:
@@ -540,6 +633,15 @@ def make_plan(
         free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
         if hold.floor > free:
             fits, basis = False, hold.said(free, gpu.free_gib is not None)
+    elif experts_alone is not None and gpu is not None and fits is not False:
+        free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
+        if experts_alone > free:
+            fits, basis = False, (f"the experts alone peaked at {experts_alone} GiB allocated "
+                                  f"(measured), over the {free} GiB here")
+
+    grown_note = None
+    if entry == "moe" and fits is not False and gpu is not None and not gpu.unified:
+        alloc, reserved, grown_note = _grown_unset(cfg, alloc, reserved, gpu, sizes)
 
     def held(est: Figure) -> Figure:  # + the block inputs efficient keeps in host RAM
         if extra is None or not extra.host or est.value is None:  # unknown stays unknown
@@ -548,19 +650,32 @@ def make_plan(
                                       "method": f"{est.method}; + {extra.host:.2f} GiB "
                                                 f"the {path} path holds on top"})
 
-    host = figure("peak_host_ram", "GiB")
+    def state(est: Figure) -> Figure:  # + the expert optimizer state host RAM holds
+        if state_gib:  # moved there by the run's rule (_state_to_host_plan; never a looped one)
+            return _state_moved(est, state_gib)
+        if est.value is None or not fit["looped"] or not model_config or (
+                gpu is not None and gpu.unified) or cfg.precision == "fast" or \
+                cfg.torch_dtype != "bfloat16" or cfg.moe_expert_cache_gib == 0:
+            return est
+        gib = expert_state_bytes(model_config, cfg.lora_rank) / 2**30
+        how = f"+ {gib:.2f} GiB of the expert adapters' optimizer state in page-locked host RAM"
+        return est.model_copy(update={"value": _ceil1(est.value + gib), "source": "estimated",
+                                      "method": f"{est.method}; {how}"})
+
+    host = _experts_alone(figure("peak_host_ram", "GiB"), layer_adapters)
     if host.value is None and entry == "moe" and model_config:
         host = held(moe_host_ram(model_config, cfg.torch_dtype,
                                  expert_format=expert_format))
+    host = state(host)
     stores = []
     store = getattr(cfg, "store", "ram")
     if entry == "moe" and model_config and store == "ssd":
         stores.append(PlanStore(store="ram", peak_host_ram=host, s_per_step=s_step,
                                 bound_by="compute" if s_step.value is not None else None))
-        host = held(moe_host_ram(model_config, cfg.torch_dtype, store="ssd",
-                                 sss_ram=cfg.sss_ram,
-                                 sss_cache=ssd_cache_bytes(cfg.store_options),
-                                 expert_format=expert_format))
+        host = state(held(moe_host_ram(model_config, cfg.torch_dtype, store="ssd",
+                                       sss_ram=cfg.sss_ram,
+                                       sss_cache=ssd_cache_bytes(cfg.store_options),
+                                       expert_format=expert_format)))
         if probe is not None:
             ram_s = s_step
             cache = _fast_cache_gib(req, gpu, sizes)
@@ -594,7 +709,36 @@ def make_plan(
                                 bound_by=ssd_bound,
                                 b_ssd=None if probe is None else probe.b_ssd,
                                 b_h2d=None if probe is None else probe.b_h2d,
-                                direct=None if probe is None else probe.direct))
+                                direct=None if probe is None else probe.direct,
+                                disk_gib=_moe_store_gib(sizes)))
+    elif entry == "dense" and store == "ssd" and sizes is not None and not (
+            gpu is not None and gpu.unified):
+        # the frozen layers on the SSD (poros.sss.dense): host RAM holds the read ring instead
+        stores.append(PlanStore(store="ram", peak_host_ram=host, s_per_step=s_step,
+                                bound_by="compute" if s_step.value is not None else None))
+        # a RAM-store figure holds the path's own host RAM already; an estimate adds it
+        host = (dense_ssd_host_ram(cfg, sizes, host) if host.value is not None
+                else held(dense_ssd_host_ram(cfg, sizes, host)))
+        ssd_bound = None
+        if probe is not None:
+            s_step, ssd_bound = dense_ssd_s_per_step(cfg, sizes, probe, s_step)
+            total = (Figure(value=round(load.value + steps * s_step.value, 1), unit="s",
+                            source="estimated", receipt=s_step.receipt,
+                            method=f"load_time + {steps} steps x s_per_step (ssd)")
+                     if steps and s_step.value is not None and load.value is not None
+                     else _unknown("s", "needs an ssd s_per_step and a measured load_time"))
+        else:
+            s_step = _unknown("s", "the store directory was not probed")
+            total = _unknown("s", "the store directory was not probed")
+        stores.append(PlanStore(store="ssd", peak_host_ram=host, s_per_step=s_step,
+                                bound_by=ssd_bound,
+                                b_ssd=None if probe is None else probe.b_ssd,
+                                b_h2d=None if probe is None else probe.b_h2d,
+                                direct=None if probe is None else probe.direct,
+                                disk_gib=_ceil1(dense_store_bytes(sizes) / 2**30)))
+    elif store == "ssd" and entry in ("moe", "dense"):  # config.json not at hand: not the RAM's
+        host = _unknown("GiB", "config.json does not size store ssd's host RAM")
+        s_step = total = _unknown("s", "config.json does not size store ssd's step")
     host_fits, host_basis = None, host.why or "host RAM not read (planning for --gpu, or not Linux)"
     if "peak_host_ram" in via_seq and extra is None:
         host_basis = (f"{_no_path_run(cfg.model_name_or_path, path)}, and config.json does "
@@ -654,12 +798,14 @@ def make_plan(
     if store not in ("ram", "ssd"):
         warnings.append(f"store {store} comes from a plugin package: the host RAM and speed "
                         "figures are the built-in RAM store's NF4 estimates, not the plugin's")
-    if store == "ssd" and entry != "moe":
-        warnings.append("store ssd streams MoE experts; this model is not on the MoE path, "
-                        "so `poros train` will refuse it (dense SSD streaming is not "
-                        "in this release)")
+    ssd_disk = next((x.disk_gib for x in stores if x.store == "ssd"), None)
+    if ssd_disk is not None:
+        warnings.append(f"store ssd: the .sss file takes about {ssd_disk} GiB at store_path, "
+                        "built on the first run and reused by later runs of this model")
     if host_warning:
         warnings.append(host_warning)
+    elif host_fits is not False and store == "ram":
+        warnings += [w for w in (_host_tight(host, req, host_free_gib, gpu),) if w]
     if format_note:
         warnings.append(format_note)
     if support == "user_asserted":
@@ -679,6 +825,8 @@ def make_plan(
             why = fused_rank_reason(cap, cfg.lora_rank, entry="moe")
             warnings.append(f"{why} ({gpu.name}): planned on the reference expert compute, as a "
                             "run there takes")
+    if grown_note:
+        warnings.append(grown_note)
     if via_seq and extra:
         warnings.append(PATH_NOTE.format(path=path, what=extra.what))
     elif via_seq and alloc.value is None:
@@ -710,6 +858,49 @@ def make_plan(
     )
 
 
+def _grown_unset(cfg: "PorosConfig", alloc: Figure, reserved: Figure, gpu: PlanGpu,
+                 sizes: Any) -> tuple[Figure, Figure, Optional[str]]:
+    """A MoE run whose path was left unset (expert_cache_grows_unset): its peaks with the
+    expert cache it grows after update 1, as the run sizes it (poros.sss.tune): what the card
+    leaves free beyond the one-layer peak (the reserved one where known), less the margin of
+    max(3 GiB, 0.2 x the free VRAM), at most every expert. The fit is the one-layer run's,
+    decided before: the cache takes only what the run then measures free, so it never makes a run
+    that fits one that does not. Unchanged (no note) where a figure is unknown."""
+    from poros.core.config import expert_cache_grows_unset
+
+    if (not expert_cache_grows_unset(cfg) or sizes is None or not sizes.experts_nf4
+            or alloc.value is None):
+        return alloc, reserved, None
+    base = reserved.value if reserved.value is not None else alloc.value
+    free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
+    every = sizes.experts_nf4 / 2**30
+    layer = every / max(sizes.layers, 1)  # the one layer the one-layer peak holds already
+    cache = min(max(0.0, free - max(3.0, 0.2 * free) - base), max(every - layer, 0.0))
+    if cache <= 0:
+        return alloc, reserved, None
+    said = (f"+ {cache:.2f} GiB of experts cached after update 1 (path left unset: the expert "
+            "cache takes what the card leaves)")
+
+    def grown(f: Figure) -> Figure:
+        if f.value is None:
+            return f
+        return f.model_copy(update={"value": _ceil1(f.value + cache), "source": "estimated",
+                                    "method": f"{f.method}; {said}" if f.method else said})
+
+    note = (f"path left unset: the expert cache grows after update 1 into what this GPU leaves, "
+            f"about {cache:.1f} GiB of {every:.1f} GiB of experts here (moe_expert_cache_gib caps "
+            "it; path: efficient keeps one layer)")
+    return grown(alloc), grown(reserved), note
+
+
+def _moe_store_gib(sizes: Any) -> Optional[float]:
+    """A MoE model's expert .sss on disk (GiB): every (layer, expert) slab 4 KiB-padded."""
+    if sizes is None or not sizes.experts_nf4 or not sizes.expert_slabs:
+        return None
+    slab = -(-sizes.experts_nf4 // sizes.expert_slabs)
+    return _ceil1((4096 + sizes.expert_slabs * (-(-slab // 4096) * 4096)) / 2**30)
+
+
 #: The measured runs the long-row estimates are calibrated on (an RTX 4090's).
 CALIBRATION_RECEIPT = "docs/validation/long_rows/rtx4090_calibration.json"
 #: The card those runs ran on: the estimate is the same on any card, and says which one measured it.
@@ -718,6 +909,40 @@ CALIBRATION_CARD = "RTX 4090"
 #: estimate of the host RAM past what is available. A warning, never a refusal.
 INPUTS_PAST_HOST = ("estimated peak host RAM with saved block inputs is {gib} GiB, above the "
                     "{free} GiB available; it may run out of host RAM")
+
+
+#: Host RAM to spare at a run's peak, below which it warns: a Linux machine that runs out of RAM
+#: stalls whole (measured: Qwen2.5-7B on a 15 GB laptop took it to 14.8 GB, and ssh stopped
+#: answering).
+HOST_HEADROOM_GIB = 1.0
+HOST_TIGHT = ("{model} may run short of host RAM: {how} leaves under 1 GiB of the {free} GiB "
+              "available, and a machine out of RAM stalls; --store ssd keeps the frozen weights "
+              "on a local SSD instead")
+
+
+def host_tight(p: PlanOutput) -> Optional[str]:
+    """The plan's HOST_TIGHT warning, or None."""
+    return next((w for w in getattr(p, "warnings", ()) if " may run short of host RAM: " in w),
+                None)
+
+
+def _host_tight(host: Figure, req: Any, free: Optional[float],
+                gpu: Optional[PlanGpu]) -> Optional[str]:
+    """HOST_TIGHT where a CUDA run's peak host RAM leaves under HOST_HEADROOM_GIB of what is
+    available; with no figure for these settings, the most a measured run of this model (or one
+    of its shape) held, said as that. Else None. A warning, never a refusal."""
+    if free is None or gpu is None or gpu.unified or req is None:
+        return None
+    need, how = host.value, f"its {'measured' if host.source == 'measured' else 'estimated'} peak"
+    if need is None:
+        seen = [c["fields"]["peak_host_ram"]["value"] for c in _cells.CELLS
+                if "peak_host_ram" in c["fields"]
+                and c["key"]["model"] in {req.model, *_same_shapes(req.model)}]
+        need, how = (max(seen), "the most a measured run of this model held") if seen else (
+            None, "")
+    if need is None or free - need >= HOST_HEADROOM_GIB:
+        return None  # (the words name no planned figure: only the memory measured here)
+    return HOST_TIGHT.format(model=req.model.split("/")[-1], how=how, free=free)
 
 
 def rows_reach(cfg: "PorosConfig") -> bool:
@@ -1181,6 +1406,7 @@ def run_head_inputs(cfg: "PorosConfig", model_config: Optional[dict],
     less: the plan's are the side that holds more). A resume's checkpoint head reaches the plan
     as chunked_head (poros.preflight.resume.adopt_recorded)."""
     from poros.core.compute import RunHeadInputs, pass_rows
+    from poros.preflight.fit import graphed_model
 
     s = _sizes(model_config)
     text = _text(model_config) if model_config else {}
@@ -1199,7 +1425,8 @@ def run_head_inputs(cfg: "PorosConfig", model_config: Optional[dict],
         rows=pass_rows(cfg),
         # a resume's head as its checkpoint ran it, where chunked_head leaves it to the record
         pinned=(getattr(cfg, "_resumed_head", None)
-                if getattr(cfg, "chunked_head", None) is None else None))
+                if getattr(cfg, "chunked_head", None) is None else None),
+        graphed=graphed_model(model_config))
 
 
 def run_head_of(cfg: "PorosConfig", model_config: Optional[dict], gpu: Optional[PlanGpu]):
@@ -1353,6 +1580,78 @@ def _resident_hold(cfg: "PorosConfig", entry: Optional[str], s) -> Optional[_Hol
     lora = cfg.lora_rank * s.per_rank * 16 / 2**30 if cfg.lora_target_modules is None else 0.0
     return _Hold(layers=layers, block=block, per_block=block * layer, weights=layers * layer,
                  tables=tables, lora=lora)
+
+
+#: Bytes a MoE run's layer-adapter weight holds on the device: fp32 weight, gradient and AdamW's
+#: two moments (16), the bf16 copy each adapter computes with (2), and its sibling group's
+#: stacked A and block-diagonal B, measured at up to 0.31x the 16 on Qwen4-35B-A3B (3, rounded up).
+LAYER_ADAPTER_BYTES = 21
+
+
+def _layer_adapter_gib(cfg: "PorosConfig", model_config: Optional[dict]) -> Optional[float]:
+    """GiB a MoE run's adapters beside its experts add to its peak (``lora_target_modules``,
+    ``poros.moe.adapters``), from config.json: ``LAYER_ADAPTER_BYTES`` a weight
+    (``plan.estimate.layer_lora_per_rank``), and each adapted
+    linear's input one micro-batch keeps for the widest layer's backward (``layer_lora_inputs``),
+    4 bytes an element: a bound (the adapters keep it in the run's dtype, once for siblings on
+    one input; on Qwen4-35B-A3B at 1,024 tokens the bound is 0.99 GiB, the measured rise 0.95).
+    0 for the experts alone; None where config.json does not say."""
+    from poros.plan.estimate import layer_lora_inputs, layer_lora_per_rank
+
+    weights = layer_lora_per_rank(model_config, cfg.lora_target_modules)
+    inputs = layer_lora_inputs(model_config, cfg.lora_target_modules)
+    if weights is None or inputs is None:
+        return None
+    tokens = cfg.per_device_batch_size * cfg.max_seq_length
+    return (LAYER_ADAPTER_BYTES * cfg.lora_rank * weights + 4 * tokens * inputs) / 2**30
+
+
+def _with_its_adapters(f: Figure, cfg: "PorosConfig") -> bool:
+    """Whether ``f`` was measured on a run that trained the adapters this MoE run trains beside
+    its experts: a receipt keyed ``targets: default`` (its run left lora_target_modules unset,
+    as this one does). Such a figure holds them already; every other MoE receipt trained the
+    experts alone (_with_layer_adapters)."""
+    if f.source != "measured" or f.receipt is None or cfg.lora_target_modules is not None:
+        return False
+    return any(c["key"].get("targets") == "default"
+               and any(v.get("receipt") == f.receipt for v in c["fields"].values())
+               for c in _cells.CELLS)
+
+
+def _state_moved(f: Figure, gib: float) -> Figure:
+    """``f`` (GiB) with a MoE run's expert optimizer state moved in (``gib`` > 0, host RAM) or out
+    (< 0, the GPU): an estimate, unless ``f`` was measured with the state where this run keeps it
+    (a receipt keyed ``state: host`` matched it; host RAM receipts carry none such)."""
+    if f.value is None or (f.source == "measured" and gib < 0):
+        return f
+    how = (f"{'+' if gib > 0 else '-'} {abs(gib):.2f} GiB of the expert adapters' optimizer state, "
+           "kept in host RAM because on the GPU it would take the run past its memory")
+    return f.model_copy(update={"value": round(max(f.value + gib, 0.0), 3), "source": "estimated",
+                                "method": f"{f.method}; {how}" if f.method else how})
+
+
+def _with_layer_adapters(f: Figure, gib: Optional[float]) -> Figure:
+    """``f`` (a peak in GiB) plus a MoE run's adapters beside its experts: an estimate, as every
+    MoE receipt trained the experts alone (unknown where config.json does not size them)."""
+    if f.value is None:
+        return f
+    if gib is None:
+        return _unknown("GiB", "config.json does not size the adapters beside the experts "
+                        "(lora_target_modules), and every receipt trained the experts alone")
+    how = (f"+ {gib:.2f} GiB for the adapters beside the experts (lora_target_modules; "
+           "every receipt trained the experts alone)")
+    return f.model_copy(update={"value": round(f.value + gib, 3), "source": "estimated",
+                                "method": f"{f.method}; {how}" if f.method else how})
+
+
+def _experts_alone(f: Figure, layer_adapters: Optional[float]) -> Figure:
+    """``f`` measured with the experts alone, for a MoE run with adapters beside them: an
+    estimate."""
+    if layer_adapters == 0 or f.source != "measured":
+        return f
+    how = "measured with the experts alone; this run also adapts other layers"
+    return f.model_copy(update={"source": "estimated",
+                                "method": f"{f.method}; {how}" if f.method else how})
 
 
 def _with_resident(f: Figure, hold: _Hold) -> Figure:

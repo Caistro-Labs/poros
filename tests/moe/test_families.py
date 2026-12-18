@@ -253,7 +253,9 @@ def test_trainer_resumes_bitwise(family, tmp_path):
     assert resumed.history.losses == full.history.losses[3:]
     after = dict(resumed.model.named_parameters())
     trained = [(n, p) for n, p in full.model.named_parameters() if p.requires_grad]
-    assert trained and all(".adapter.lora_" in n for n, _ in trained)
+    # the experts' adapters and, by default, the other linears' (poros.moe.adapters)
+    assert any(".adapter.lora_" in n for n, _ in trained)
+    assert any(".lora_A" in n and ".adapter." not in n for n, _ in trained)
     for name, param in trained:
         assert torch.equal(param, after[name]), name
 
@@ -275,7 +277,8 @@ def test_export_merges_only_the_routed_experts(family, tmp_path, monkeypatch):
     else:
         _model(family).save_pretrained(base, max_shard_size="60KB")
     run = tmp_path / "run"
-    trainer = _trainer(base, run, torch_dtype="float32", learning_rate=1e-2, warmup_steps=0)
+    trainer = _trainer(base, run, torch_dtype="float32", learning_rate=1e-2, warmup_steps=0,
+                       lora_target_modules="experts")  # the default: test_layer_adapters.py
     trainer.train(_loader(8))
     trainer.save(str(run))
 

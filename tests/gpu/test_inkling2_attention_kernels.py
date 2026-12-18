@@ -314,8 +314,9 @@ def test_peak_memory_grows_linearly_in_sequence_length(window):
     torch.cuda.empty_cache()
 
     seqs = (1024, 2048, 4096, 8192)
+    # what the call adds over its inputs: the process's total also holds what earlier tests in
+    # the same session left allocated (about 67 MB), which bends a ratio of totals
     extra_bytes: dict[int, int] = {}
-    total_bytes: dict[int, int] = {}
 
     for seq in seqs:
         q, k, v, bias, sinks, dout = _make_inputs(1, seq, torch.bfloat16, seed=701 + seq)
@@ -331,21 +332,15 @@ def test_peak_memory_grows_linearly_in_sequence_length(window):
 
         peak = torch.cuda.max_memory_allocated(DEV)
         extra_bytes[seq] = peak - base
-        total_bytes[seq] = peak
 
         del q, k, v, bias, sinks, dout, out
         torch.cuda.empty_cache()
 
     for lo, hi in zip(seqs[:-1], seqs[1:]):
         ratio_extra = extra_bytes[hi] / extra_bytes[lo]
-        ratio_total = total_bytes[hi] / total_bytes[lo]
         assert 1.85 <= ratio_extra <= 2.15, (
             f"extra memory ratio {hi}/{lo} = {ratio_extra:.3f} is not linear "
             f"({extra_bytes[lo]} -> {extra_bytes[hi]})"
-        )
-        assert 1.85 <= ratio_total <= 2.15, (
-            f"total memory ratio {hi}/{lo} = {ratio_total:.3f} is not linear "
-            f"({total_bytes[lo]} -> {total_bytes[hi]})"
         )
 
     span_ratio = extra_bytes[8192] / extra_bytes[1024]

@@ -497,8 +497,8 @@ def _as_turns(value: Any, role: str, n: int) -> List[Dict[str, str]]:
     for t in value:
         if not isinstance(t, dict):
             raise ValueError(f"row {n}: a message must be an object with role and content")
-        sharegpt = t.get("from")
-        r = t.get("role") or {"human": "user", "gpt": "assistant"}.get(sharegpt, sharegpt)
+        said = t.get("role") or t.get("from")  # ShareGPT's human and gpt, as role or from
+        r = {"human": "user", "gpt": "assistant"}.get(said, said)
         c = t.get("content", t.get("value"))
         if not r or not isinstance(c, str):
             raise ValueError(f"row {n}: a message needs a role and text content")

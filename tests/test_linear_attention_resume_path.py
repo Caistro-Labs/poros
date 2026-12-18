@@ -62,7 +62,7 @@ def _trainer(path, device="cuda"):
         config=types.SimpleNamespace(ran_compute=None, compute_reason=None,
                                      max_seq_length=1024, path=path))
     t.compute = RunCompute(t)
-    t.compute.install_linear_attention()  # the variable unset: the reference at setup
+    t.compute.install_linear_attention()  # the variable unset: the 1.0.5 default at setup
     return t
 
 
@@ -81,6 +81,7 @@ def _kernel_checkpoint(ran_path, mode="kernel"):
                                      ("sequential", "efficient"), ("sequential", "fast")])
 def test_a_kernel_resume_on_the_other_kind_of_path_is_refused(card, ran, now):
     t = _trainer(now)
+    before = (dict(t.config.ran_compute or {}), _patched(t.model))
     with pytest.raises(PorosConfigError) as raised:
         t.compute.keep_checkpoint_linear_attention(_kernel_checkpoint(ran), resume=True)
     said = str(raised.value)
@@ -88,9 +89,9 @@ def test_a_kernel_resume_on_the_other_kind_of_path_is_refused(card, ran, now):
     assert f"trained on {ran}, while this run would use {now}" in said
     assert "different results" in said
     assert f"path={ran}" in said and f"--path {ran}" in said  # the command's and a config's way
-    assert "--from" in said and "POROS_LINEAR_ATTENTION unset" in said
-    # stopped before anything was installed or recorded
-    assert t.config.ran_compute is None and _patched(t.model) == []
+    assert "--from" in said and "linear_attention=reference" in said
+    # stopped before anything was installed or recorded: the setup's state, as it was
+    assert (dict(t.config.ran_compute or {}), _patched(t.model)) == before
 
 
 @pytest.mark.parametrize("ran,now", [("efficient", "fast"), ("fast", "efficient"),

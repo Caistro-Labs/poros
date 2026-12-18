@@ -216,7 +216,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         self._signature_cache: Dict[type, Any] = {}
         self._event_writer: Optional[EventWriter] = None
         self._prefetch_stream: Optional[torch.cuda.Stream] = None
-        # Solid State Streaming (store="ssd", MoE only): the expert source,
+        # Solid State Streaming (store="ssd"): the expert source, or a dense model's layers,
         # told when each forward+backward ends (schedule replay).
         self._sss_source: Optional[Any] = None
         self._sss_probe: Optional[Any] = None
@@ -307,10 +307,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                 GPU's headroom, saying why; a value you set is kept; memory<->speed knob, never
                 affects parity).
             config: Full PorosConfig (overrides individual args).
-            store: Where a MoE model's quantized experts live: ``"ram"``
-                (pinned host RAM, default) or ``"ssd"`` (a ``.sss`` file under
-                ``store_path``, streamed from the SSD; written on the first
-                run, reused after). Bit-identical training either way.
+            store: Where the frozen 4-bit weights live (a MoE model's experts, a dense
+                model's decoder layers on CUDA): ``"ram"`` (pinned host RAM, default) or
+                ``"ssd"`` (a ``.sss`` file under ``store_path``, streamed from the SSD;
+                written on the first run, reused after). Bit-identical training either way.
                 Any other name is a store an installed package provides
                 (``poros.stores``; e.g. a different expert codec).
             store_path: Directory on a local SSD for ``store="ssd"`` (a plugin
@@ -424,6 +424,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                 or bool(getattr(config, "fill_uninitialized_memory", False)),
             )
         apply_expandable_segments(config, trainer.device)
+        trainer.compute.allocator_note()
 
         # Seed RNG for reproducibility
         torch.manual_seed(config.seed)
@@ -438,6 +439,15 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         if routed == "metal_moe":
             trainer._setup_moe(check_host_ram)
             return trainer
+
+        # store: ssd on CUDA: the frozen layers stream from a .sss file (poros.sss.dense)
+        dense_store = None
+        if config.store == "ssd" and trainer.device.type == "cuda" and not trainer._metal:
+            from poros.sss.dense import DenseStore, dense_file_path
+
+            build = getattr(config, "_store_build_path", None)
+            dense_store = DenseStore(dense_file_path(config.store_path, model_name_or_path),
+                                     ssd_options=trainer._ssd_options(), build_path=build)
 
         # Load model + attach adapters via PorosModel
         from poros.train.streamed_load import load_attempt
@@ -465,7 +475,11 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                 resident=((config.block_size or _DEFAULT_BLOCK_SIZE, config.resident_blocks)
                           if config.resident_blocks and trainer.device.type == "cuda" else None),
                 defer_table_cast=True,  # the tables are cast where they are placed (exact)
+                dense_store=dense_store,
             )
+        if dense_store is not None and dense_store.build_path is not None \
+                and dense_store.path.parent == dense_store.build_path:
+            config.store_path = str(dense_store.build_path)  # where it was built is recorded
         # what the loader that succeeded read: the streamed load's snapshot; none for the
         # standard loader, whose commit the revision pinned below records
         trainer._loaded_snapshot = attempt.loaded
@@ -520,6 +534,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         trainer.compute.install_attention()
         trainer.compute.install_run_head()
         trainer.compute.install_linear_attention()
+        trainer.compute.install_precision()
 
         # Startup parity self-check. OFF by default -- the validated archs are
         # already validated 0.00e+00, so this is an internal regression tool
@@ -621,6 +636,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             ),
             train_managed_parameters=False,
         )
+        dense_store = getattr(self.model, "_poros_dense_store", None)
+        if dense_store is not None:  # store: ssd: the frozen layers are read from the SSD
+            self.block_manager.attach_store(dense_store)
+            self._sss_source = dense_store.source
         # Blocks that stay on the device for the whole run: the same tensors,
         # never streamed again (load is then a no-op, release skips them), so
         # the math is unchanged and only H2D traffic drops. They keep no host
@@ -802,6 +821,27 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         fit.refuse(found, check_fit=True,
                    check_host_ram=getattr(self, "_fit_host", True))
 
+    def _ssd_options(self) -> Dict[str, Any]:
+        """The SSD store's reader settings (``SsdSource``), from the store disk's probe."""
+        from poros.core.config import ssd_cache_bytes
+        from poros.sss.probe import probe
+
+        config = self.config
+        self._sss_probe = probe(config.store_path)
+        logger.info(
+            "SSS store %s: disk %.2f GB/s (%s), H2D %s",
+            config.store_path, self._sss_probe.b_ssd / 1e9,
+            "O_DIRECT" if self._sss_probe.direct else "buffered",
+            "n/a" if self._sss_probe.b_h2d is None
+            else f"{self._sss_probe.b_h2d / 1e9:.2f} GB/s",
+        )
+        return {"ram_budget": config.sss_ram,
+                "cache_bytes": ssd_cache_bytes(config.store_options),
+                "bandwidth": self._sss_probe.bandwidth,
+                "latency_bandwidth": self._sss_probe.b_ssd_qd1,
+                # one reader thread per read the probe found the disk wants
+                "threads": max(8, self._sss_probe.queue_depth)}
+
     def _setup_moe(self, check_host_ram: bool = True, check_fit: bool = True) -> None:
         """Set up a ``poros.moe`` run: streamed load, then expert LoRA.
 
@@ -814,7 +854,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         from poros.preflight.start import moe_on_cuda, moe_settings_refusal
 
         config = self.config
-        err = moe_settings_refusal(config, self._metal)
+        err = moe_settings_refusal(config, self._metal, getattr(self, "_routed_type", None))
         if err is not None:
             raise err
         if self._metal:
@@ -829,26 +869,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         moe_on_cuda(config, check_fit=check_fit, check_host_ram=check_host_ram,
                     at_any_length=bool(getattr(self, "_fit_deferred", False)), **looped)
         config.adapter_backend = "native"  # what save() writes is what ran
-        ssd_options = None
-        if config.store == "ssd":
-            from poros.sss.probe import probe
-
-            self._sss_probe = probe(config.store_path)
-            from poros.core.config import ssd_cache_bytes
-
-            ssd_options = {"ram_budget": config.sss_ram,
-                           "cache_bytes": ssd_cache_bytes(config.store_options),
-                           "bandwidth": self._sss_probe.bandwidth,
-                           "latency_bandwidth": self._sss_probe.b_ssd_qd1,
-                           # one reader thread per read the probe found the disk wants
-                           "threads": max(8, self._sss_probe.queue_depth)}
-            logger.info(
-                "SSS store %s: disk %.2f GB/s (%s), H2D %s",
-                config.store_path, self._sss_probe.b_ssd / 1e9,
-                "O_DIRECT" if self._sss_probe.direct else "buffered",
-                "n/a" if self._sss_probe.b_h2d is None
-                else f"{self._sss_probe.b_h2d / 1e9:.2f} GB/s",
-            )
+        ssd_options = self._ssd_options() if config.store == "ssd" else None
         # the decision (poros.core.compute): "auto", fused where every layer qualifies, settled
         # by prepare_moe once the model's layers are known; else reference, for a reason
         compute = self.compute.moe_request()
@@ -987,7 +1008,8 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
                 lora_rank=config.lora_rank, lora_alpha=config.lora_alpha,
                 lora_dropout=config.lora_dropout, seed=config.seed, device=str(self.device),
                 expert_compute=compute, expert_grouping=moe_grouping(config),
-                dense_block_size=1 if trains_block_major(config) else None)
+                dense_block_size=1 if trains_block_major(config) else None,
+                lora_target_modules=config.lora_target_modules)
             if streamed:
                 return run
             return dataclasses.replace(run, streamed=False, capacity_bytes=0, look_ahead=0)

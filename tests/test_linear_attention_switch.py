@@ -104,11 +104,16 @@ def _cfg(length):
 
 @pytest.mark.parametrize("length", [128, 512, LIMIT, LIMIT + 1, 2048, 16384])
 @pytest.mark.parametrize("cuda", [True, False])
-def test_unset_the_rule_keeps_the_reference_at_every_length(length, cuda):
+def test_unset_the_rule_takes_the_kernel_on_a_cuda_gpu_at_every_length(length, cuda):
+    """1.0.5: unset, the kernel on a CUDA GPU at every length; without one, the reference."""
     for model_type in core.LINEAR_ATTENTION_DENSE:
         choice = core.linear_attention_choice(_cfg(length), model_type=model_type, cuda=cuda)
-        assert (choice.mode, choice.forced) == ("reference", False)
-        assert choice.reason == core.LINEAR_ATTENTION_UNSET
+        if cuda:
+            assert (choice.mode, choice.forced) == ("kernel", False)
+            assert choice.reason == core.LINEAR_ATTENTION_DEFAULT
+        else:
+            assert (choice.mode, choice.forced) == ("reference", False)
+            assert choice.reason == core.LINEAR_ATTENTION_NO_CUDA
 
 
 def test_the_future_default_s_evidence_is_kept():
@@ -158,14 +163,29 @@ def test_a_model_without_gated_deltanet_layers_gets_no_choice(model_type):
 
 
 @pytest.mark.parametrize("length", [LIMIT, 2048, 16384])
-def test_unset_a_card_keeps_the_reference_at_any_length_without_probing(card, length, caplog):
+def test_unset_a_card_takes_the_kernel_at_any_length_and_records_it_quietly(card, length,
+                                                                            caplog):
+    """The default on a card: probed, installed on every Gated DeltaNet layer and recorded; its
+    line goes to the debug log, never to the screen (an asked-for kernel says it there)."""
     t = _trainer("cuda", length=length)
+    with caplog.at_level(logging.INFO, logger="poros.train.compute"):
+        t.compute.install_linear_attention()
+    assert _patched(t.model) == _gdn(t.model) and card.calls >= 1
+    assert t.config.ran_compute["linear_attention"] == "kernel"
+    assert t.config.ran_compute["linear_attention_reason"] == core.LINEAR_ATTENTION_DEFAULT
+    said = [r for r in caplog.records if _switch_said(r.getMessage())]
+    assert len(said) == 1 and said[0].levelno == logging.INFO
+
+
+@pytest.mark.parametrize("length", [LIMIT, 2048, 16384])
+def test_without_a_cuda_gpu_unset_keeps_the_reference_quietly(length, caplog):
+    """Unset off CUDA: the reference, decided and kept, serialized nowhere, nothing said."""
+    t = _trainer("cpu", length=length)
     with caplog.at_level(logging.WARNING, logger="poros.train.compute"):
         t.compute.install_linear_attention()
-    assert _patched(t.model) == [] and card.calls == 0
-    # decided and kept, serialized nowhere: the setup event and ran_compute as before the switch
+    assert _patched(t.model) == []
     assert t.compute.ran["linear_attention"] == "reference"
-    assert t.compute.ran["linear_attention_reason"] == core.LINEAR_ATTENTION_UNSET
+    assert t.compute.ran["linear_attention_reason"] == core.LINEAR_ATTENTION_NO_CUDA
     assert t.config.ran_compute is None
     assert not [k for k in t.compute.record() if k.startswith("linear_attention")]
     assert not [r for r in caplog.records if _switch_said(r.getMessage())]
@@ -183,7 +203,9 @@ def test_asked_for_the_kernel_takes_it_and_says_so_once(monkeypatch, card, caplo
     line = train_compute.LINEAR_ATTENTION_SWITCHED.format(
         reason=core.LINEAR_ATTENTION_SET.format(mode="kernel"))
     assert [r.getMessage() for r in caplog.records].count(line) == 1
-    assert _switch_said(line) and "POROS_LINEAR_ATTENTION=kernel" in line
+    # it names what chose it and how to keep the reference
+    assert _switch_said(line) and "selected by POROS_LINEAR_ATTENTION" in line
+    assert "POROS_LINEAR_ATTENTION=reference" in line
 
 
 def test_asked_for_the_kernel_where_the_probe_refuses_keeps_the_reference(monkeypatch, card,
@@ -429,13 +451,16 @@ def _three_updates(model, length):
     return seen, {n: p.detach().clone() for n, p in model.named_parameters()}
 
 
-def test_nothing_set_trains_bit_for_bit_as_the_base(card):
+def test_the_reference_set_trains_bit_for_bit_as_the_base(card, monkeypatch):
+    """linear_attention=reference (the way back from the 1.0.5 default) leaves the model as
+    transformers has it: bit for bit the base's training."""
+    monkeypatch.setenv(ENV, "reference")
     length = 256
     base = _model()
     t = _trainer("cuda", length=length)  # decided as on a card; the rows then run on the CPU
     t.compute.install_linear_attention()
     assert t.compute.ran["linear_attention"] == "reference" and _patched(t.model) == []
-    assert t.config.ran_compute is None
+    assert card.calls == 0
     (want_steps, want), (got_steps, got) = _three_updates(base, length), \
         _three_updates(t.model, length)
     for (wl, wg), (gl, gg) in zip(want_steps, got_steps):
@@ -535,7 +560,7 @@ def test_eval_scores_the_base_on_the_checkpoints_compute(card, monkeypatch, tmp_
 
     t = _trainer("cuda", length=4096)
     t.compute.install_linear_attention()
-    assert t.compute.ran["linear_attention"] == "reference" and t.config.ran_compute is None
+    assert t.compute.ran["linear_attention"] == "kernel"  # the 1.0.5 default on a card
     # the engine's one read of the checkpoint's compute (keep_recorded_compute), as a trainer's
     t.block_manager, t._metal = object(), False
     t.compute.keep_checkpoint_attention = lambda saved: None  # the attention kernel's own test
@@ -578,8 +603,10 @@ def test_eval_scores_the_base_on_the_checkpoints_compute(card, monkeypatch, tmp_
                        types.SimpleNamespace())
     assert seen == [mode or "reference"]  # the base, on the run's own mode
     assert _patched(t.model) == (_gdn(t.model) if mode in ("kernel", "windowed") else [])
-    if mode is None:
-        assert not [k for k in (t.config.ran_compute or {}) if k.startswith("linear_attention")]
+    if mode is None:  # the default's kernel recorded at setup, then the reference and why
+        assert t.config.ran_compute["linear_attention"] == "reference"
+        assert t.config.ran_compute["linear_attention_reason"] == \
+            train_compute.LINEAR_ATTENTION_UNRECORDED
     else:
         assert t.config.ran_compute["linear_attention"] == mode
 
@@ -588,8 +615,8 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
                                                                            monkeypatch):
     """One read of poros_config.json for every recorded compute (keep_recorded_compute): a
     config that cannot be read (torn, or gone between a writer's renames) reaches the attention
-    kernel's, the head's and the Gated DeltaNet mode's keeps as the same None, never a parsed
-    config for some and None for one."""
+    kernel's, the head's, the Gated DeltaNet mode's and the precision's keeps as the same None,
+    never a parsed config for some and None for one."""
     from poros.train.checkpointing import _Checkpointing
 
     got = {}
@@ -600,7 +627,8 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
         return keep
 
     names = ("keep_checkpoint_attention", "keep_checkpoint_head_loss",
-             "keep_checkpoint_run_head", "keep_checkpoint_linear_attention")
+             "keep_checkpoint_run_head", "keep_checkpoint_linear_attention",
+             "keep_checkpoint_precision")
     me = types.SimpleNamespace(compute=types.SimpleNamespace(**{n: keeper(n) for n in names}),
                                block_manager=object(), _metal=False)
     ckpt = tmp_path / "checkpoint-2"
@@ -612,7 +640,7 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
         _Checkpointing.keep_recorded_compute(me, ckpt, resume=True)
         assert sorted(got) == sorted(names)
         seen = [v for n in names for v in got[n]]
-        assert len(seen) == 4 and all(v is seen[0] or v == seen[0] for v in seen)
+        assert len(seen) == 5 and all(v is seen[0] or v == seen[0] for v in seen)
         assert (seen[0] is None) == (text in (None, "{torn"))
 
 
@@ -677,6 +705,7 @@ def test_a_kernel_error_during_a_run_raises_and_nothing_runs_the_reference(fake_
         la.kernel_chunk_gated_delta_rule(*_rule_inputs(), use_qk_l2norm_in_kernel=True)
     assert "launch failed" in str(raised.value)
     assert la.KERNEL_FAILED_REMEDY in str(raised.value)
+    assert "linear_attention: reference" in str(raised.value)  # unset takes the kernel on CUDA
     assert la.kernel_fallbacks() == {}
 
 
@@ -805,15 +834,17 @@ def test_a_model_with_a_layer_the_kernel_never_takes_stays_on_the_reference(card
 
 
 
-def test_unset_the_kernel_module_is_not_touched(card, monkeypatch):
-    """The reference at setup, unset: no uninstall, no listener change, nothing of the kernel
-    module runs."""
+@pytest.mark.parametrize("how", ["set", "no_cuda"])
+def test_on_the_reference_the_kernel_module_is_not_touched(card, monkeypatch, how):
+    """The reference at setup (linear_attention=reference set, or no CUDA GPU): no uninstall,
+    no listener change, nothing of the kernel module runs."""
     for name in ("uninstall", "install", "probe", "kernel_chunk_gated_delta_rule"):
         monkeypatch.setattr(la, name, lambda *a, _n=name, **kw: pytest.fail(_n))
-    t = _trainer("cuda", length=8192)
+    if how == "set":
+        monkeypatch.setenv(ENV, "reference")
+    t = _trainer("cuda" if how == "set" else "cpu", length=8192)
     t.compute.install_linear_attention()
     assert t.compute.ran["linear_attention"] == "reference" and card.calls == 0
-    assert t.config.ran_compute is None
 
 
 def _said(caplog, line):
@@ -825,11 +856,12 @@ def _said(caplog, line):
 
 
 def test_the_kernel_line_follows_what_runs_across_a_resume(card, monkeypatch, caplog):
-    """Unset, a kernel checkpoint resumed: the kernel line is said when the kernel goes in. Asked
-    for the kernel, a reference checkpoint resumed: the kernel line at setup is followed by the
-    line that takes it back out."""
+    """The reference set, a kernel checkpoint resumed: the kernel line is said when the kernel
+    goes in. Asked for the kernel, a reference checkpoint resumed: the kernel line at setup is
+    followed by the line that takes it back out."""
     switched = train_compute.LINEAR_ATTENTION_SWITCHED
     reverted = train_compute.LINEAR_ATTENTION_REVERTED
+    monkeypatch.setenv(ENV, "reference")
     t = _trainer("cuda", length=4096)
     with caplog.at_level(logging.WARNING, logger="poros.train.compute"):
         t.compute.install_linear_attention()
@@ -852,14 +884,15 @@ def test_the_kernel_line_follows_what_runs_across_a_resume(card, monkeypatch, ca
 def test_a_resume_in_the_same_mode_records_the_checkpoints_provenance(card):
     t = _trainer("cuda", length=4096)
     t.compute.install_linear_attention()
-    assert t.compute.ran["linear_attention_reason"] == core.LINEAR_ATTENTION_UNSET
-    t.compute.keep_checkpoint_linear_attention({"ran_compute": {"fused_compute": True}})
-    # a checkpoint without the keys is the reference (as a 1.0.0 one): an unset run stays silent
-    assert t.compute.ran["linear_attention"] == "reference" and t.config.ran_compute is None
+    assert t.compute.ran["linear_attention_reason"] == core.LINEAR_ATTENTION_DEFAULT
     t.compute.keep_checkpoint_linear_attention(
-        {"ran_compute": {"linear_attention": "reference", "linear_attention_reason": "unset"}})
+        {"ran_compute": {"linear_attention": "kernel", "linear_attention_reason": "default"}})
+    assert t.config.ran_compute["linear_attention"] == "kernel"
     assert t.config.ran_compute["linear_attention_reason"] == \
-        train_compute.LINEAR_ATTENTION_RESUMED.format(reason="unset")
+        train_compute.LINEAR_ATTENTION_RESUMED.format(reason="default")
+    # a checkpoint without the keys is the reference (as a 1.0.0 one): the resume takes it
+    t.compute.keep_checkpoint_linear_attention({"ran_compute": {"fused_compute": True}})
+    assert t.compute.ran["linear_attention"] == "reference" and _patched(t.model) == []
 
 
 def test_a_moe_qwen3_5_resume_keeps_its_reason_and_the_reference(card):
@@ -988,11 +1021,12 @@ def test_a_kernel_asked_for_and_not_run_is_said_once(monkeypatch, caplog, model_
 @pytest.mark.parametrize("kind", ["start", "resume", "eval"])
 def test_a_start_restores_no_compute_and_a_resume_or_eval_does(card, monkeypatch, tmp_path,
                                                                kind):
-    """The same kernel checkpoint on a passing card, the variable unset: a new run started from
-    it (weights only) installs nothing, not even in passing, and says nothing; a resume and an
-    eval take its kernel."""
+    """The same kernel checkpoint on a passing card, the reference set: a new run started from
+    it (weights only) installs nothing, not even in passing; a resume and an eval take its
+    kernel."""
     from poros.train.checkpointing import _Checkpointing
 
+    monkeypatch.setenv(ENV, "reference")
     t = _trainer("cuda", length=4096)
     t.compute.install_linear_attention()
     ckpt = tmp_path / "checkpoint-5"
@@ -1025,8 +1059,8 @@ def test_a_start_restores_no_compute_and_a_resume_or_eval_does(card, monkeypatch
     if kind == "start":
         _Checkpointing.start_from_adapter(me)
         assert installs == [] and _patched(t.model) == []
-        assert t.compute.ran["linear_attention_reason"] == core.LINEAR_ATTENTION_UNSET
-        assert t.config.ran_compute is None
+        assert t.compute.ran["linear_attention_reason"] == \
+            core.LINEAR_ATTENTION_SET.format(mode="reference")
     else:
         me.load_checkpoint(str(ckpt), **({} if kind == "resume" else
                                          dict(load_optimizer=False, load_rng=False)))
@@ -1238,3 +1272,20 @@ def test_cached_decode_on_an_installed_model_goes_to_the_models_own_forward(fake
     cache = object()
     assert layer(torch.randn(1, 1, 32), cache_params=cache) is sentinel
     assert seen == [cache]
+
+
+def test_a_fused_run_takes_the_windowed_path_at_the_rule_level(monkeypatch):
+    """Under the fused compute a Gated DeltaNet layer's out_proj adds the layer's residual
+    (poros.core.fused): the module level would run out_proj inside its own autograd Function,
+    which never differentiates that residual (and, past one window, adds it to the first window
+    only). The rule level calls out_proj as the layer does."""
+    monkeypatch.setenv(ENV, "windowed")
+    t = _trainer("cuda", length=512)
+    t.compute.note(fused_compute=True)
+    t.compute.install_linear_attention()
+    assert t.config.ran_compute["linear_attention"] == "windowed"
+    called = []
+    monkeypatch.setattr(la, "windowed_gated_delta_net_forward",
+                        lambda *a, **kw: called.append(1))
+    _run_rows(t.model, length=512)
+    assert not called

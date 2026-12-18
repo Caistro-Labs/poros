@@ -30,6 +30,10 @@ DATA = Path(__file__).with_name("certified.json")
 # Two sizes rounded to two places can differ by their rounding: a card reads 23.99 GiB on one
 # probe and 23.985 on another. This much is never a claim about memory.
 SLACK_GIB = 0.01
+# One card model reads less memory on one machine than another (the driver's and the display's
+# reservations: an RTX 4060 Laptop certified at 7.68 GiB reads 7.65 on another laptop). For the
+# same card, 1% of its memory is never a claim about memory either.
+SAME_CARD_SLACK = 0.01
 # Host RAM is read as MemTotal, which two machines sold with the same memory read up to a few
 # hundred MB apart (what the firmware, the kernel or an integrated GPU keep back). 1 GiB covers
 # that and is far under the step between sizes RAM is sold in (8 GiB and up).
@@ -298,7 +302,8 @@ def covers(machine: Machine, this: Machine) -> bool:
     platform; on CUDA at least its VRAM and host RAM; on a Mac at least its memory."""
     if machine.platform != this.platform or machine.vram_gib is None or this.vram_gib is None:
         return False
-    if this.vram_gib + SLACK_GIB < machine.vram_gib:
+    slack = max(SLACK_GIB, SAME_CARD_SLACK * machine.vram_gib if machine.gpu == this.gpu else 0)
+    if this.vram_gib + slack < machine.vram_gib:
         return False
     if machine.platform == "mac":
         return True

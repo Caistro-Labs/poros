@@ -93,7 +93,7 @@ The raw benchmark logs live in a companion repository, [Caistro-Labs/poros-bench
 
 ## How it works
 
-1. **System RAM.** The frozen base waits in host memory as NF4, or on an SSD for a MoE model's experts and on a Mac.
+1. **System RAM.** The frozen base waits in host memory as NF4, or on an SSD with `--store ssd`, and on a Mac.
 2. **One block at a time.** Each block of layers streams onto the GPU beside the adapters, runs, and is dropped. The backward pass streams the blocks again in reverse and recomputes them.
 3. **The adapters.** The base stays frozen, so the adapters are all that learns. Export them, or a merged model.
 

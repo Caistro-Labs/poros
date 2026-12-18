@@ -168,6 +168,11 @@ def start_from(cfg: Any, adopt: Any = SHAPE) -> Start:
     except ValueError as exc:
         return Start(start, Clash(str(exc), "name an adapter whose records read, or start the "
                                             "run without init_adapter"), {})
+    if said.get("lora_target_modules") is None:  # a MoE run from before 1.0.5: its experts alone
+        from poros.moe.legacy import recorded_targets
+
+        if recorded_targets(None, start) is not None:
+            said["lora_target_modules"] = "experts"
     for name in adopt:
         if name not in cfg.model_fields_set and said.get(name) is not None:
             setattr(cfg, name, said[name])
@@ -530,6 +535,10 @@ def adopt_recorded(checkpoint: Optional[str], cfg: Any) -> dict:
     from poros.core.config import PorosConfig
 
     saved = _read(checkpoint, "poros_config.json") if checkpoint else None
+    if saved and saved.get("lora_target_modules") is None:  # a MoE run from before 1.0.5
+        from poros.moe.legacy import recorded_targets
+
+        saved["lora_target_modules"] = recorded_targets(None, checkpoint)
     took: dict = {}
     for name in RESUMED if saved else ():
         if name in cfg.model_fields_set or saved.get(name) is None:
@@ -605,6 +614,18 @@ def resumed_compute(cfg: Any, saved: Optional[dict]) -> None:
     cfg._resumed_linear_attention = {"mode": ran.get("linear_attention") or "",
                                      "reason": ran.get("linear_attention_reason"),
                                      "bare": saved is None}
+    if saved is not None:  # and its precision: what the plan before the load sizes
+        keep_precision(cfg, ran.get("precision"))
+
+
+def keep_precision(cfg: Any, recorded: Optional[str]) -> None:
+    """A resume, or an eval of a checkpoint, runs the precision its run recorded (none recorded:
+    full), as it keeps its linear-attention mode: a setting that differs is said and ignored."""
+    was, now = recorded if recorded == "fast" else "full", getattr(cfg, "precision", None) or "full"
+    if was != now:
+        logger.warning("precision is %s, but this run continues from a checkpoint that ran %s, "
+                       "so it keeps %s.", now, was, was)
+        cfg.precision = was
 
 
 def recorded_head(saved: dict) -> bool:

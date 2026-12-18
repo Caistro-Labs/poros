@@ -47,7 +47,7 @@ def _weights(trainer):
 
 
 def test_the_control_arm_is_a_plain_torch_adamw_run_bit_for_bit(checkpoint, tmp_path, monkeypatch):
-    knobs = dict(max_steps=4, learning_rate=1e-3)
+    knobs = dict(max_steps=4, learning_rate=1e-3, lora_target_modules="experts")  # bf16 alone
     _keep_originals(monkeypatch)
     sample = tmp_path / "sample.jsonl"
     hook._torch_optimizer_control()

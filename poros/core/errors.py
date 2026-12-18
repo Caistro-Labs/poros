@@ -187,6 +187,22 @@ class PorosArchNotValidatedError(PorosError):
 #: smallest block.
 OOM_SHORTER = "Lower seq_len; block_size cannot go below 1."
 
+#: The out-of-memory hint on the MoE path, which takes no block_size (one MoE layer is a block):
+#: the sequential loop holds one micro-batch's activations at a time, then the length.
+OOM_MOE = "Try path=sequential, or a shorter --seq-len."
+OOM_MOE_SEQUENTIAL = "Try a shorter --seq-len."
+#: On a resume, which keeps its max_seq_length: the path alone, or a new run from the checkpoint.
+OOM_MOE_RESUMED = "Try path=sequential."
+OOM_MOE_RESUMED_SEQUENTIAL = ("A resume keeps its max_seq_length: free GPU memory, or start a "
+                              "new run from this checkpoint with --from and a shorter --seq-len.")
+#: `poros runs continue` on a path other than sequential: it refuses path=, as any changed setting.
+OOM_MOE_CONTINUED = ("A continued run keeps its settings: free GPU memory, or start a new "
+                     "sequential run from its adapter: poros train --from <run> --data <file> "
+                     "path=sequential.")
+#: Added to it on a MoE run that adapts more than its experts (lora_target_modules unset or named).
+OOM_MOE_LAYER_ADAPTERS = ("Or set lora_target_modules=experts: adapters on the experts alone hold "
+                          "less.")
+
 
 class PorosOOMError(PorosError):
     """Raised when GPU memory is exhausted during blockwise training."""
@@ -200,18 +216,32 @@ class PorosOOMError(PorosError):
         block_size: int | None = None,
         seq_len: int | None = None,
         remediation: str | None = None,
+        moe_path: str | None = None,
+        resumed: bool = False,
     ) -> None:
         self.block_size = block_size
+        self.resumed = resumed  # a MoE run's resume keeps its length: no shorter one offered
+        seq_len = None if resumed and moe_path is not None else seq_len
         self.seq_len = seq_len
+        # a MoE run's path (it takes no block_size): its hint names path=sequential and the length
+        self.moe_path = moe_path
         smallest = block_size is not None and block_size <= 1
         # at block_size 1 there is no smaller block to try: only the length (never "block_size=1;
         # try block_size=1")
         parts = [OOM_SHORTER if smallest else "Try reducing block_size or seq_len."]
         fix: dict = {}
+        if moe_path is not None:
+            block_size = None
+            parts = [OOM_MOE_SEQUENTIAL if moe_path == "sequential" else OOM_MOE]
+            if self.resumed:
+                parts = [OOM_MOE_RESUMED_SEQUENTIAL if moe_path == "sequential"
+                         else OOM_MOE_RESUMED]
+            if moe_path != "sequential":
+                fix["path"] = "sequential"
         if block_size is not None and not smallest:
             fix["block_size"] = max(1, block_size // 2)
             parts.append(f"Current block_size={block_size}; try block_size={fix['block_size']}.")
-        if seq_len is not None:
+        if seq_len is not None and max(128, seq_len // 2) < seq_len:  # only ever a shorter one
             fix["max_seq_length"] = max(128, seq_len // 2)
             parts.append(f"Current seq_len={seq_len}; try seq_len={fix['max_seq_length']}.")
         super().__init__(
@@ -252,8 +282,9 @@ class PorosHostRamError(PorosError):
         # base in host RAM); any other basis carries the plan's figures and is not said
         self.cause = basis if at_least else ""
         advice = []
-        if ssd_gib is not None:  # a MoE model on the RAM store whose SSD store the check passes
-            advice.append("store: ssd keeps the experts in a .sss file on a local SSD instead, "
+        if ssd_gib is not None:  # a run on the RAM store whose SSD store the check passes
+            advice.append("store: ssd keeps the frozen weights (a MoE model's experts, a dense "
+                          "model's layers) in a .sss file on a local SSD instead, "
                           "which the check does not refuse for the host RAM here (poros train "
                           "--store ssd:/path/on/an/ssd, or store='ssd', store_path=...; the same "
                           "values, read from the disk)")

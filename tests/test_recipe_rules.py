@@ -49,6 +49,23 @@ def test_a_run_full_of_secrets_gives_a_file_holding_none_of_them():
     assert "name" not in fields
 
 
+def test_a_saved_recipe_keeps_the_runs_targets_and_precision():
+    """`poros recipes save` of an experts-only MoE run, or one at precision fast: the recipe says
+    so, and the command it opens trains the same layers the same way."""
+    for told, said in (({"lora_target_modules": "experts"}, "lora_target_modules=experts"),
+                       ({"lora_target_modules": ["q_proj", "v_proj"]},
+                        "lora_target_modules=q_proj,v_proj"),
+                       ({"precision": "fast"}, "precision=fast")):
+        fields = rules.parse(rules.dumps(rules.from_run("Qwen/Qwen3-30B-A3B", told,
+                                                        {"recipe": "SFT"}, [], "chats")))
+        assert fields["settings"] == told
+        recipe = presets.from_fields("mine", fields, "yours", "you")
+        assert said in recipe.argv("d.jsonl")
+    for bad in ("/home/alice", ["q_proj", "../x"], [], 3):
+        assert "lora_target_modules" not in rules.from_run(
+            "a/b", {"lora_target_modules": bad}, {"recipe": "SFT"}, [], "chats")["settings"]
+
+
 @pytest.mark.parametrize(
     "receipt, machine",
     [({"device_class": "apple-m4-10gpu-16gb"}, "apple-m4-10gpu-16gb"),

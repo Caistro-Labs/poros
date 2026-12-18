@@ -32,7 +32,7 @@ import logging
 import os
 import re
 from collections import defaultdict
-from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -293,14 +293,16 @@ def _load_shards(
     checkpoint_dir: str,
     dtype: torch.dtype,
     quantize: Optional[Callable[[nn.Module, str, torch.Tensor], bool]] = None,
+    skip: FrozenSet[str] = frozenset(),
 ) -> Tuple[int, int]:
     """Fill the skeleton ``model`` from its checkpoint, one shard at a time.
 
     ``quantize(module, attr, tensor)`` places a tensor itself and returns
     True (the 4-bit parameters); every other tensor is copied in with
     ``_assign``. A key the model does not define is never read
-    (``_model_keys``). Everything but ``quantize`` runs on the CPU. Returns
-    how many tensors were quantized and how many copied.
+    (``_model_keys``). Everything but ``quantize`` runs on the CPU. A model key in ``skip``
+    is never read (an SSD store's, already quantized). Returns how many tensors were quantized
+    and how many copied.
     """
     from safetensors import safe_open
 
@@ -317,6 +319,8 @@ def _load_shards(
                 model_key = _remap(name)
                 if model_key not in defined:
                     left.append(model_key)
+                    continue
+                if model_key in skip:
                     continue
                 module, attr = _locate(model, model_key)
                 tensor = f.get_tensor(name)
@@ -344,6 +348,7 @@ def load_nf4_block_streamed(
     attn_implementation: Optional[str] = None,
     revision: Optional[str] = None,
     resident: Optional[Tuple[int, int]] = None,
+    dense_store: Optional[Any] = None,
 ) -> nn.Module:
     """Load an NF4-quantized causal LM with bounded GPU residency.
 
@@ -354,6 +359,10 @@ def load_nf4_block_streamed(
     ``resident=(block_size, n)``: the 4-bit weights of the layers in the run's
     ``n`` resident blocks (``poros.core.residency.resident_layer_names``) stay
     on the GPU where they were quantized, so they never take host RAM.
+    ``dense_store`` (``store: ssd``, a ``poros.sss.dense.DenseStore``): the decoder layers'
+    4-bit weights go to its ``.sss`` file instead of host RAM, the first time; a later load
+    whose store matches reads none of them from the checkpoint. The model's
+    ``_poros_dense_store`` is then the store, open, for the block manager to read.
     """
     if not torch.cuda.is_available():
         raise RuntimeError(
@@ -409,6 +418,11 @@ def load_nf4_block_streamed(
         quantization_config=bnb_config,
     )
 
+    stored: Dict[str, str] = {}  # store: ssd: model key -> the store's name for it
+    if dense_store is not None:
+        stored = _prepare_store(dense_store, model, model_name_or_path, checkpoint_dir,
+                                revision, dtype)
+        resident = None  # resident blocks are read from the store by the block manager
     on_device = set()
     if resident and resident[1] > 0:
         from poros.core.residency import resident_layer_names
@@ -418,9 +432,12 @@ def load_nf4_block_streamed(
     # what the host will hold: each 4-bit weight packs two values a byte
     # release_on_free: the model keeps these pages for its whole life, and gives them (and their
     # grant in the process's pin budget) back when it is freed
-    arena = PinnedArena(sum((p.numel() + 1) // 2 for m in model.modules() if id(m) not in on_device
+    arena = PinnedArena(0 if stored else
+                        sum((p.numel() + 1) // 2 for m in model.modules() if id(m) not in on_device
                             for p in m.parameters(recurse=False)
                             if isinstance(p, bnb.nn.Params4bit)), release_on_free=True)
+    by_module = {id(m): n for n, m in model.named_modules()}
+    states: Dict[str, Dict[str, torch.Tensor]] = {}  # a store build's quantization states
 
     def quantize(module: nn.Module, attr: str, tensor: torch.Tensor) -> bool:
         current = getattr(module, attr, None)
@@ -451,6 +468,14 @@ def load_nf4_block_streamed(
         # identical to the standard path's footprint.
         if qparam.quant_state is not None:
             qparam.quant_state.to(device)
+        key = f"{by_module[id(module)]}.{attr}"
+        if key in stored:  # store: ssd: to the file, and nothing kept in host RAM
+            dense_store.write(key, qparam.data)
+            states[key] = qparam.quant_state.as_dict(packed=True)
+            qparam.data = torch.empty(0, dtype=qparam.data.dtype)
+            module._parameters[attr] = qparam
+            del staged, value
+            return True
         # Pin the packed data so the block manager adopts a pinned store
         # (async H2D stays truly async), carved from shared slabs: pinned one
         # by one, torch would lock each a power of two (up to twice its bytes).
@@ -459,7 +484,28 @@ def load_nf4_block_streamed(
         del staged, value
         return True
 
-    quantized, direct = _load_shards(model, checkpoint_dir, dtype, quantize)
+    try:
+        quantized, direct = _load_shards(
+            model, checkpoint_dir, dtype, quantize,
+            skip=frozenset(stored) if dense_store is not None and dense_store.reused
+            else frozenset())
+        if dense_store is not None:
+            if dense_store.reused:
+                _from_store(dense_store, model, stored, device)
+                quantized += len(stored)
+            else:
+                dense_store.commit(states)
+            states.clear()
+            dense_store.open()
+            for key in stored:
+                module, attr = _locate(model, key)
+                dense_store.bind(key, module._parameters[attr])
+            model._poros_dense_store = dense_store
+    except BaseException:
+        if dense_store is not None:
+            dense_store.abort()
+            dense_store.close()
+        raise
 
     # Tied weights (e.g. lm_head <- embed_tokens) resolve meta leftovers.
     model.tie_weights()
@@ -498,3 +544,53 @@ def load_nf4_block_streamed(
     if attempt is not None and attempt.model == model_name_or_path:
         attempt.loaded = checkpoint_dir  # the snapshot this load, which succeeded, read
     return model
+
+
+def _prepare_store(store: Any, model: nn.Module, model_name_or_path: str, checkpoint_dir: str,
+                   revision: Optional[str], dtype: torch.dtype) -> Dict[str, str]:
+    """``store: ssd`` on a dense model: the decoder layers' 4-bit weights, by model key, declared
+    to the store (one slab a layer, packed as bitsandbytes packs them) and the store reused or
+    started (``DenseStore.prepare``)."""
+    import bitsandbytes as bnb
+
+    from poros import __version__
+    from poros.core.arch_registry import discover_named_layers
+    from poros.moe.load import _checkpoint_identity
+
+    layers, stored = [], {}
+    for layer_name, layer in discover_named_layers(model):
+        entries = []
+        for name, p in layer.named_parameters():
+            if isinstance(p, bnb.nn.Params4bit):
+                key = f"{layer_name}.{name}"
+                entries.append((key, torch.uint8, ((p.numel() + 1) // 2, 1)))
+                stored[key] = key
+        layers.append(entries)
+    meta = {
+        "model_id": model_name_or_path,
+        "checkpoint": _checkpoint_identity(checkpoint_dir, revision),
+        "quant": {"kind": "nf4", "double_quant": True, "compute_dtype": str(dtype)},
+        "versions": {"poros": __version__, "torch": torch.__version__.split("+")[0],
+                     "bitsandbytes": bnb.__version__},
+    }
+    store.prepare(meta, layers)
+    return stored
+
+
+def _from_store(store: Any, model: nn.Module, stored: Dict[str, str],
+                device: torch.device) -> None:
+    """A reused store's 4-bit weights as the RAM store's load leaves them once streamed: no bytes
+    in host RAM (the block manager reads them), the quantization state on the GPU."""
+    import bitsandbytes as bnb
+    from bitsandbytes.functional import QuantState
+
+    states = store.quant_states()
+    for key in stored:
+        module, attr = _locate(model, key)
+        current = module._parameters[attr]
+        if key not in states:
+            raise RuntimeError(f"the SSD store at {store.path} has no quantization state for {key}")
+        state = QuantState.from_dict(states.pop(key), device=device)
+        module._parameters[attr] = bnb.nn.Params4bit(
+            torch.empty(0, dtype=torch.uint8), requires_grad=False,
+            **{**current.__dict__, "quant_state": state, "bnb_quantized": True})

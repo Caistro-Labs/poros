@@ -1062,7 +1062,8 @@ def test_its_bytes_are_left_free_once_not_again_at_the_full_shape(monkeypatch):
     rc = _compute_on_a_gpu(monkeypatch, m, room=1 << 40)
     grown = []
     monkeypatch.setattr(tune, "grow_expert_cache",
-                        lambda model, device, cap, *, budget=None, longer=0: grown.append(longer))
+                        lambda model, device, cap, *, budget=None, longer=0, **_:
+                        grown.append(longer))
     rc.cache_after_update(m, [(2, 8)] * 3)  # update 1, shorter than the run's 16 tokens
     rc._full = (3, 2, 16)
     rc.stepped()

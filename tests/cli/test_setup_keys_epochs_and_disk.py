@@ -197,12 +197,23 @@ def test_another_runtime_error_is_still_a_bug(capsys, monkeypatch):
 
 
 @pytest.mark.parametrize("store", [None, "ram"])
-def test_a_dense_run_says_it_trains_from_ram_whether_or_not_it_says_store_ram(tmp_path, store):
+def test_a_dense_run_offers_its_layers_in_ram_or_from_ssd(tmp_path, store):
     from poros.cli.sheets import _store_rows
 
-    a = SimpleNamespace(plan=SimpleNamespace(entry="dense"), config={"store": "ram"})
+    a = SimpleNamespace(plan=SimpleNamespace(entry="dense", host_fits=True),
+                        config={"store": "ram"})
     (row,) = _store_rows(a, {"--store": store}, _ctx(tmp_path, False))
-    assert row.source == "dense model: SSD streaming is for MoE" and row.value == store
+    assert row.source == "every layer in host RAM" and row.value == store
+    assert [o.label for o in row.options()] == ["in RAM", "from SSD"]
+
+
+def test_a_dense_run_on_the_ssd_store_says_where_its_file_is(tmp_path):
+    from poros.cli.sheets import _store_rows
+
+    a = SimpleNamespace(plan=SimpleNamespace(entry="dense", host_fits=True),
+                        config={"store": "ssd", "store_path": "/nvme/sss"})
+    (row,) = _store_rows(a, {"--store": "ssd"}, _ctx(tmp_path, False))
+    assert row.shown == "from SSD" and row.source == "streams a .sss file · /nvme/sss"
 
 
 # ── num_epochs= as the config reads it ─────────────────────────────────────────────────────

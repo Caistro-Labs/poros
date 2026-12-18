@@ -62,7 +62,8 @@ class PlanGpu(BaseModel):
 
 
 class PlanStore(BaseModel):
-    """One expert-store backend's row in a MoE plan (``--store``)."""
+    """One store's row in a plan with ``--store ssd``: a MoE model's experts, or a dense
+    model's frozen layers on CUDA."""
 
     store: Literal["ram", "ssd"]
     peak_host_ram: Figure
@@ -72,6 +73,7 @@ class PlanStore(BaseModel):
     b_ssd: Optional[float] = None
     b_h2d: Optional[float] = None
     direct: Optional[bool] = None
+    disk_gib: Optional[float] = None  # ssd: the .sss file's size, built once and reused
 
 
 class PlanBound(BaseModel):

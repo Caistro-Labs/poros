@@ -635,7 +635,9 @@ def forward_gdn(mixed_qkv: torch.Tensor, conv_weight: torch.Tensor, a: torch.Ten
     beta = b.sigmoid()
     g = -a_log.float().exp() * F.softplus(a.float() + dt_bias)
 
-    core = chunk_gdn_v2(query, key, value, g, beta)
+    from poros.moe.qwen4.gdn_graphs import chunk  # from a graph of the shape where one serves
+
+    core = chunk(query, key, value, g, beta)
     normed = _RMSNormGatedFn.apply(core.reshape(-1, head_v_dim), z.reshape(-1, head_v_dim),
                                    norm_weight, eps, gate_activation == "sigmoid")
     return normed.reshape(B, S, -1)

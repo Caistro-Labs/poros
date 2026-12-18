@@ -25,9 +25,15 @@ def main(
     ``eval_steps``, and at each checkpoint) and after the last; ``ends`` (``poros.ends.Ends``)
     reads in the same passes whether the held-out chats' answers end."""
     n = steps or epochs * len(data)
+    rows_at_most = getattr(run, "rows_at_most", None)
+    rows = [*data.items, *(eval_data.items if eval_data is not None else ())]
+    if rows_at_most is not None and rows:  # the longest row, held out too: what the cache sizes for
+        rows_at_most(max(len(item.tokens) for item in rows))
     if eval_data is not None and run.step == 0:  # the model it starts from
         run.evaluate(eval_data, ends=ends)
     for step in run.steps(n, stop=stop):
+        if step + 1 < n:  # the next step's rows, read ahead while this one trains
+            run._warm(data.batch(step + 1))
         run.forward_backward(data.batch(step), loss="cross_entropy")
         run.optim_step()
         if eval_data is not None and run.evals_at(step):

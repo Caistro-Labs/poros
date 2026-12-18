@@ -22,12 +22,17 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-__all__ = ["READ_OVERHEAD_S", "VRAM_HEADROOM", "CacheFit", "grow_expert_cache",
+__all__ = ["READ_OVERHEAD_S", "VRAM_HEADROOM", "CacheFit", "cache_headroom", "grow_expert_cache",
            "grown_capacity", "growth_room", "keep_visit_blocks", "prefetch_depth",
            "repeated_layers", "sticky_layers", "visit_blocks_to_keep", "vram_budget"]
 
 READ_OVERHEAD_S = 100e-6
 VRAM_HEADROOM = 3 << 30
+#: The margin where the allocator maps expandable segments (a segment per stream that grows in
+#: place, so freed transients do not sit in blocks of their own size): VRAM_HEADROOM, or this
+#: share of the budget where larger. 0.2 was set while the peak it sits beside was measured
+#: before update 1's optimizer step made Adam's state (``_headroom_frac``); the peak now holds it.
+EXPANDABLE_HEADROOM_SHARE = 0.10
 
 
 def prefetch_depth(nbytes: float, bandwidth: float, compute_s: float, *,
@@ -96,16 +101,30 @@ def vram_budget(device) -> int | None:
     return min(int(free) + int(torch.cuda.memory_reserved(device)), usable)
 
 
+def cache_headroom(budget: int, expandable: bool = False) -> int:
+    """The VRAM a grown expert cache leaves free beside the run's measured peak: ``max(3 GiB,
+    0.2 x budget)``, or where the allocator maps expandable segments (``expandable``) ``max(3 GiB,
+    0.1 x budget)``; ``POROS_MOE_CACHE_HEADROOM`` sets the share."""
+    import os
+
+    share = EXPANDABLE_HEADROOM_SHARE if expandable else 0.2
+    if os.environ.get("POROS_MOE_CACHE_HEADROOM", "").strip():
+        share = _headroom_frac()
+    return max(VRAM_HEADROOM, int(budget * share))
+
+
 def grow_expert_cache(model, device, max_bytes: int | None = None, *, budget: int | None = None,
-                      longer: int = 0) -> CacheFit | None:
+                      longer: int = 0, expandable: bool = False, credit: int = 0
+                      ) -> CacheFit | None:
     """Grow a prepared MoE model's expert residency into the VRAM the run leaves unused.
 
     ``max_bytes`` caps the residency (moe_expert_cache_gib; None: every expert's bytes);
     ``budget`` is the VRAM this process may hold, measured at setup (None: measured now; the
     lower of the two is used, so memory another process took since counts); ``longer`` is what
-    an update larger than the ones measured would add to the run's peak. The headroom left
-    free is ``max(3 GiB, 0.2 x budget)``. Returns the sizing, or None when there is nothing to
-    grow (no CUDA, no managed blocks). ``ExpertBlockManager`` reads its budget from
+    an update larger than the ones measured would add to the run's peak; ``credit`` what the
+    run released from its measured peak since (the optimizer's state moved to host RAM). The
+    headroom left free is ``max(3 GiB, 0.2 x budget)``. Returns the sizing, or None when there
+    is nothing to grow (no CUDA, no managed blocks). ``ExpertBlockManager`` reads its budget from
     ``_capacity`` on every ``ensure``; the cache decides when bytes move, never which, so this
     cannot change numerics. The budget never shrinks here.
     """
@@ -127,10 +146,11 @@ def grow_expert_cache(model, device, max_bytes: int | None = None, *, budget: in
     budget = now if budget is None else min(int(budget), now)
     target = needed if max_bytes is None else max(min(needed, int(max_bytes)),
                                                   residency._capacity)
-    peak = int(torch.cuda.max_memory_reserved(device))
+    peak = int(torch.cuda.max_memory_reserved(device)) - max(int(credit), 0)
     # at least 3 GiB: a cache grown to within 3 GiB of a 22.5 GiB cap left block-major
-    # transients fragmenting (one 450 s update, SSD store); 0.2 of the budget by default
-    headroom = max(VRAM_HEADROOM, int(budget * _headroom_frac()))
+    # transients fragmenting (one 450 s update, SSD store); 0.2 of the budget by default; with
+    # expandable segments, 0.1 (cache_headroom)
+    headroom = cache_headroom(budget, expandable)
     residency._capacity = grown_capacity(residency._capacity, budget, peak + max(int(longer), 0),
                                          target, headroom=headroom)
     set_sticky = getattr(residency, "set_sticky", None)
@@ -155,7 +175,8 @@ def visit_blocks_to_keep(blocks: Sequence[tuple[int, int, int]], room: int) -> l
     return sorted(keep)
 
 
-def growth_room(device, *, budget: int | None = None, longer: int = 0) -> int | None:
+def growth_room(device, *, budget: int | None = None, longer: int = 0,
+                expandable: bool = False, credit: int = 0) -> int | None:
     """The VRAM a run leaves for what it grows after update 1 (the expert cache's terms,
     ``grow_expert_cache``): ``budget - peak_reserved - longer - headroom``, the budget the lower
     of the one measured at setup and now. None off CUDA."""
@@ -166,8 +187,8 @@ def growth_room(device, *, budget: int | None = None, longer: int = 0) -> int | 
         return None
     now = vram_budget(device)
     budget = now if budget is None else min(int(budget), now)
-    headroom = max(VRAM_HEADROOM, int(budget * _headroom_frac()))
-    peak = int(torch.cuda.max_memory_reserved(device))
+    headroom = cache_headroom(budget, expandable)
+    peak = int(torch.cuda.max_memory_reserved(device)) - max(int(credit), 0)
     return budget - peak - max(int(longer), 0) - headroom
 
 
@@ -177,7 +198,7 @@ KEEP_STOPPED = ("GPU ran out of memory while caching attention block {block}; ke
 
 
 def keep_visit_blocks(model, device, *, budget: int | None = None, longer: int = 0,
-                      max_bytes: int | None = None) -> int:
+                      max_bytes: int | None = None, credit: int = 0) -> int:
     """Keep a looped decoder's streamed attention blocks on the device where the VRAM the run
     leaves unused holds them (``visit_blocks_to_keep``), before the expert cache is grown into the
     rest: room is ``budget - peak_reserved - longer - headroom``, the expert cache's own terms
@@ -202,7 +223,7 @@ def keep_visit_blocks(model, device, *, budget: int | None = None, longer: int =
     visits = runner.block_visits()
     blocks = [(b.block_id, int(b.weight_size_bytes), visits.get(b.block_id, 0))
               for b in manager.blocks if b.block_id not in kept]
-    room = growth_room(device, budget=budget, longer=longer) or 0
+    room = growth_room(device, budget=budget, longer=longer, credit=credit) or 0
     if max_bytes is not None:
         room = min(room, int(max_bytes))
     kept_now = []

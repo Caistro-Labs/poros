@@ -60,6 +60,43 @@ def test_prefetch_neighbor_takes_layers_ahead_until_no_room():
                                                                   False]
 
 
+
+def test_a_layer_done_for_its_pass_makes_room_for_the_next_in_a_one_layer_cache():
+    """``path: efficient``'s one-layer cache: while a layer computes, the next cannot come without
+    evicting it; once the pass is done with it (``done``), the next layer's copy starts, forward
+    and backward, and the bytes moved are the same: each layer once a pass."""
+    store, res = _residency(layers=4, capacity_layers=1)
+    res.ensure(_keys(0))
+    block = types.SimpleNamespace(layer_idx=0, num_experts=2, store=store, residency=res)
+    prefetch_neighbor(block, +1)  # still in use: no room
+    assert [res.layer_resident(layer) for layer in range(4)] == [True, False, False, False]
+    moved = res.bytes_transferred
+    for layer in range(4):  # a forward pass
+        res.ensure(_keys(layer))
+        prefetch_neighbor(types.SimpleNamespace(layer_idx=layer, num_experts=2, store=store,
+                                                residency=res), +1, done=True)
+    assert [res.layer_resident(layer) for layer in range(4)] == [False, False, False, True]
+    for layer in reversed(range(4)):  # its backward: the last layer is still there
+        res.ensure(_keys(layer))
+        prefetch_neighbor(types.SimpleNamespace(layer_idx=layer, num_experts=2, store=store,
+                                                residency=res), -1, done=True)
+    assert [res.layer_resident(layer) for layer in range(4)] == [True, False, False, False]
+    per_layer = 2 * store.slice_nbytes((0, 0))
+    assert res.bytes_transferred - moved == 3 * per_layer + 3 * per_layer  # 1-3, then 2-0
+
+
+def test_a_done_layer_goes_least_recently_used_first_in_a_larger_cache():
+    store, res = _residency(layers=6, capacity_layers=3)
+    for layer in range(3):
+        res.ensure(_keys(layer))
+    block = types.SimpleNamespace(layer_idx=2, num_experts=2, store=store, residency=res)
+    prefetch_neighbor(block, +1)  # in use: layers 0 and 1 go, for 3 and 4
+    assert [res.layer_resident(layer) for layer in range(6)] == [False, False, True, True, True,
+                                                                  False]
+    prefetch_neighbor(block, +1, done=True)  # done: it goes too, last, for 5
+    assert [res.layer_resident(layer) for layer in range(6)] == [False, False, False, True, True,
+                                                                  True]
+
 def test_sticky_layers_spread_and_leave_room_to_stream():
     from poros.sss.tune import sticky_layers
 
@@ -150,3 +187,84 @@ def test_prefetch_neighbor_skips_a_source_that_cannot_say_what_it_holds():
     block = types.SimpleNamespace(layer_idx=1, num_experts=2, store=store, residency=res)
     prefetch_neighbor(block, +1)
     assert reads == []
+
+
+def test_a_backward_s_end_starts_the_next_forward_s_layers_in_the_room_granted():
+    """At the backward's last layer (0, done) the next forward's first streamed layers start
+    crossing in the room ``boundary_room`` grants beyond the budget; the forward then uses them
+    and evicts back down to the budget, each layer copied once a pass, as before."""
+    store, res = _residency(layers=6, capacity_layers=3)
+    per_layer = 2 * store.slice_nbytes((0, 0))
+    for layer in reversed(range(6)):  # a backward pass: 2, 1, 0 left resident
+        res.ensure(_keys(layer))
+    res.boundary_room = lambda: 2 * per_layer
+    block = types.SimpleNamespace(layer_idx=0, num_experts=2, store=store, residency=res)
+    prefetch_neighbor(block, -1, done=True)
+    assert [res.layer_resident(layer) for layer in range(6)] == [True] * 5 + [False]
+    assert res._capacity == 3 * per_layer and res._resident_bytes == 5 * per_layer
+    moved = res.bytes_transferred
+    for layer in range(6):  # the next forward: only layer 5 still to copy (once 0-2 are done)
+        res.ensure(_keys(layer))
+        if layer < 2:
+            assert res.bytes_transferred == moved
+        prefetch_neighbor(types.SimpleNamespace(layer_idx=layer, num_experts=2, store=store,
+                                                residency=res), +1, done=True)
+    assert res.bytes_transferred - moved == per_layer
+    assert res._resident_bytes <= res._capacity
+    for key in _keys(5):
+        assert torch.equal(res.resident_qbytes(key), store.source._slab(key))
+
+
+def test_no_room_granted_starts_nothing(monkeypatch):
+    store, res = _residency(layers=6, capacity_layers=3)
+    for layer in reversed(range(6)):
+        res.ensure(_keys(layer))
+    moved = res.bytes_transferred
+    block = types.SimpleNamespace(layer_idx=0, num_experts=2, store=store, residency=res)
+    prefetch_neighbor(block, -1, done=True)  # CPU: boundary_room grants nothing
+    res.boundary_room = lambda: 10 * 2 * store.slice_nbytes((0, 0))
+    monkeypatch.setenv("POROS_MOE_BOUNDARY_PREFETCH", "0")
+    prefetch_neighbor(block, -1, done=True)  # turned off
+    assert res.bytes_transferred == moved
+
+
+def test_boundary_room_is_what_the_measured_peak_held_and_shrinks_when_it_rose(monkeypatch):
+    from poros.moe import residency as rmod
+
+    store, res = _residency(layers=40, capacity_layers=3)
+    layer = res._layer_nbytes()
+    res._engine._stream = object()  # as on CUDA
+    stats = {"alloc": 10 * layer, "peak": 20 * layer, "rpeak": 22 * layer}
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d=None: stats["alloc"])
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda d=None: stats["peak"])
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda d=None: stats["rpeak"])
+    monkeypatch.setattr(rmod, "BOUNDARY_ALLOWANCE", layer)
+    assert res.boundary_room() == 0  # the first end: measured, nothing granted
+    assert res.boundary_room() == rmod.BOUNDARY_LAYERS * layer  # 20 - 10 - 1 layers, capped
+    stats["alloc"] = 16 * layer
+    assert res.boundary_room() == 3 * layer  # 20 - 16 - 1
+    stats["peak"] += layer // 2  # the peak rose after a grant of 3: at most 3 - 1 - 1 from now
+    stats["alloc"] = 10 * layer
+    assert res.boundary_room() == 1 * layer
+    res._capacity += layer  # the budget moved: measure again first
+    assert res.boundary_room() == 0
+    assert res.boundary_room() == 1 * layer
+
+
+def test_the_boundary_grant_leaves_a_layer_out(monkeypatch):
+    """A cache that holds all but two layers: the grant at a backward's end makes at most one
+    more resident, so the next forward still misses a layer and evicts back down to the budget
+    (a grant that made every layer resident would hold the run over its budget for good)."""
+    from poros.moe import residency as rmod
+
+    store, res = _residency(layers=6, capacity_layers=4)
+    layer = res._layer_nbytes()
+    for i in range(4):
+        res.ensure(_keys(i))
+    res._engine._stream = object()  # as on CUDA
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d=None: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda d=None: 40 * layer)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda d=None: 40 * layer)
+    monkeypatch.setattr(rmod, "BOUNDARY_ALLOWANCE", layer)
+    assert res.boundary_room() == 0  # the first end: measured
+    assert res.boundary_room() == 1 * layer
