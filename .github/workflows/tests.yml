@@ -223,7 +223,8 @@ jobs:
           # TorchAudio 2.11 uses the stable PyTorch ABI on 2.11 and later.
           python -m pip install torch==2.14.1 torchaudio==2.11.1 --index-url https://download.pytorch.org/whl/cpu
           bash scripts/media_voice_qualification/install_voxcpm2.sh "$RUNNER_TEMP/vox" cpu
-          "$RUNNER_TEMP/vox/vox-env/bin/python" -m pytest -q tests/diffusion/test_direct_vox.py
+          # The worker's own huggingface_hub is older than the runner's, whose pytest plugin it lacks.
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$RUNNER_TEMP/vox/vox-env/bin/python" -m pytest -q tests/diffusion/test_direct_vox.py
 
   check:
     # The one required status check from this workflow.
