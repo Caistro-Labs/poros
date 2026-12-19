@@ -133,15 +133,22 @@ def test_the_library_never_imports_the_cli():
 
 def _needs_absent(path: Path) -> bool:
     """A module that imports an optional dependency this machine lacks at its top (triton off
-    CUDA): it cannot import here, by design."""
+    CUDA), itself or through a poros module it imports at its top: it cannot import here, by
+    design."""
     for n in ast.parse(path.read_text()).body:
         names = ([a.name for a in n.names] if isinstance(n, ast.Import)
                  else [n.module or ""] if isinstance(n, ast.ImportFrom) and n.level == 0 else [])
         for name in names:
             top = name.split(".")[0]
-            if top in ("triton", "mlx") and importlib.util.find_spec(top) is None:
+            if top in OPTIONAL and importlib.util.find_spec(top) is None:
+                return True
+            if name in MODULES and MODULES[name] != path and _needs_absent(MODULES[name]):
                 return True
     return False
+
+
+# Packages that only an extra installs (CUDA kernels, the Mac, the voice extra's F5 code).
+OPTIONAL = ("triton", "mlx", "torchdiffeq", "x_transformers", "rjieba", "pypinyin")
 
 
 @needs_ml

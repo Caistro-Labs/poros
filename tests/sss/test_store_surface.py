@@ -101,8 +101,8 @@ def test_a_moe_run_short_of_host_ram_hears_of_the_ssd_store_first():
     assert isinstance(got.host, PorosHostRamError)
     ssd = _plan("ssd").peak_host_ram.value
     assert got.host.info.remediation.startswith(
-        "store: ssd keeps the experts in a .sss file on a local SSD instead, which the check does "
-        "not refuse for the host RAM here")
+        "store: ssd keeps the frozen weights (a MoE model's experts, a dense model's layers) in "
+        "a .sss file on a local SSD instead, which the check does not refuse for the host RAM here")
     assert str(ssd) not in got.host.info.remediation and "GiB" not in got.host.info.remediation
     tight = fit.check(cfg.model_copy(), planner(ssd - 1))  # neither fits: no SSD advice
     assert isinstance(tight.host, PorosHostRamError)
@@ -152,15 +152,109 @@ def test_train_cli_store_flag_refuses_a_store_nothing_provides(tmp_path):
     assert "store 'nvme' is not built in" in error["message"]
 
 
-def test_trainer_refuses_ssd_for_a_dense_model(tmp_path, monkeypatch):
+def test_trainer_refuses_the_ssd_store_with_the_standard_loader_for_a_dense_model(
+        tmp_path, monkeypatch):
+    """store: ssd writes a dense model's layers during the streamed load: the standard loader,
+    which does not, is refused before anything downloads."""
     pytest.importorskip("torch")
     from poros.core.errors import PorosConfigError
     from poros.train.trainer import PorosTrainer
 
     monkeypatch.setattr("poros.preflight.arch.cheap_model_type", lambda *a: "qwen2")
-    with pytest.raises(PorosConfigError, match="not a MoE model"):
+    with pytest.raises(PorosConfigError, match="nf4_load_strategy: gpu"):
         PorosTrainer.from_pretrained("org/dense", store="ssd", store_path=str(tmp_path),
-                                     output_dir=str(tmp_path / "o"))
+                                     nf4_load_strategy="gpu", output_dir=str(tmp_path / "o"))
+
+
+QWEN2_72B = {"model_type": "qwen2", "hidden_size": 8192, "num_hidden_layers": 80,
+             "num_attention_heads": 64, "num_key_value_heads": 8, "vocab_size": 152064,
+             "intermediate_size": 29568, "tie_word_embeddings": False}
+GPU_24 = PlanGpu(name="NVIDIA GeForce RTX 4090", total_gib=24.0, free_gib=23.5, source="torch")
+
+
+def _dense_plan(store, host_free=64.0, probe=None, **kw):
+    cfg = PorosConfig(model_name_or_path="org/dense-72b-unmeasured", dataset="synthetic",
+                      max_seq_length=512, max_steps=10, gradient_accumulation_steps=1,
+                      offload_embeddings_and_head=False, **kw,
+                      **({"store": "ssd", "store_path": "/nvme"} if store == "ssd" else {}))
+    return make_plan(cfg, model_type="qwen2", support="validated", entry="dense", gpu=GPU_24,
+                     model_config=QWEN2_72B, host_free_gib=host_free, probe=probe)
+
+
+def test_plan_a_dense_model_on_the_ssd_store_holds_the_ring_not_the_layers():
+    """72B: its RAM store's 45.5 GiB (a 3090 receipt of this shape) does not fit 32 GiB of host
+    RAM; on the SSD store the 33.7 GiB of NF4 layers give way to the 4 GiB ring, and the plan says
+    how much disk the file takes."""
+    layers = 80 * (8192 * 128 * (2 * 64 + 2 * 8) + 3 * 8192 * 29568) * 33 / 64 / 2**30
+    ram = _dense_plan("ram", host_free=32.0)
+    assert ram.host_fits is False
+    probe = ProbeResult(directory="/nvme", b_ssd=3e9, direct=True, b_h2d=20e9)
+    ssd = _dense_plan("ssd", host_free=32.0, probe=probe)
+    assert ssd.host_fits is True and ssd.host_floor_gib is None
+    assert [r.store for r in ssd.stores] == ["ram", "ssd"]
+    assert ssd.stores[0].peak_host_ram.value == ram.peak_host_ram.value
+    # the RAM store holds the 4-bit codes alone (32/64): the states stay on the GPU on both
+    assert ssd.peak_host_ram.value == pytest.approx(
+        ram.peak_host_ram.value - layers * 32 / 33 + 4.0, abs=0.15)
+    assert "read ring" in ssd.peak_host_ram.method
+    disk = ssd.stores[1].disk_gib
+    assert disk == pytest.approx(layers, rel=0.02)  # 33/64 bytes a weight
+    assert any(f"about {disk} GiB at store_path" in w for w in ssd.warnings)
+    # no RAM-store speed at these settings: the disk floor, the layers in NF4 (half a byte a
+    # weight) read twice an update, block-major, at 3 GB/s
+    assert ram.s_per_step.value is None and ssd.stores[1].bound_by == "disk"
+    assert ssd.s_per_step.value == pytest.approx(2 * layers * 2**30 * 32 / 33 / 3e9, rel=0.02)
+    # the 4 GiB ring, a shard and the process, where no RAM-store figure sizes the rest
+    from poros.plan.estimate import _sizes, dense_ssd_host_ram
+
+    unknown = ram.peak_host_ram.model_copy(update={"value": None})
+    cfg = PorosConfig(store="ssd", store_path="/nvme", offload_embeddings_and_head=False)
+    assert dense_ssd_host_ram(cfg, _sizes(QWEN2_72B), unknown).value == pytest.approx(
+        4.0 + 4.66 + 1.5, abs=0.15)
+    offloaded = cfg.model_copy(update={"offload_embeddings_and_head": True})  # bf16 tables too
+    assert dense_ssd_host_ram(offloaded, _sizes(QWEN2_72B), unknown).value == pytest.approx(
+        4.0 + 4.66 + 1.5 + 4.64, abs=0.15)
+
+
+def test_a_dense_run_short_of_host_ram_hears_of_the_ssd_store():
+    """The 72B's frozen layers do not fit 32 GiB on the RAM store; on the SSD store they would:
+    the refusal names store: ssd first. With too little RAM for either it says nothing of it."""
+    from poros.core.errors import PorosHostRamError
+    from poros.preflight import fit
+
+    def planner(host_free):
+        return lambda cfg: make_plan(cfg, model_type="qwen2", support="validated",
+                                     entry="dense", gpu=GPU_24, model_config=QWEN2_72B,
+                                     host_free_gib=host_free)
+
+    cfg = PorosConfig(model_name_or_path="org/dense-72b-unmeasured", dataset="synthetic",
+                      max_seq_length=512, max_steps=10, gradient_accumulation_steps=1)
+    got = fit.check(cfg.model_copy(), planner(32.0))
+    assert isinstance(got.host, PorosHostRamError)
+    assert got.host.info.remediation.startswith("store: ssd keeps the frozen weights")
+    assert "--store ssd" in got.host.info.remediation
+    tight = fit.check(cfg.model_copy(), planner(8.0))
+    assert isinstance(tight.host, PorosHostRamError)
+    assert tight.host.info.remediation.startswith("Run on a machine")
+    on_ssd = cfg.model_copy(update={"store": "ssd", "store_path": "/nvme"})
+    assert fit.check(on_ssd, planner(32.0)).host is None
+
+
+def test_a_dense_ssd_plan_without_config_json_quotes_no_ram_store_host_ram(monkeypatch):
+    """No config.json to size the SSD store: its host RAM is unknown, never the RAM store's
+    receipt (a 72B's 45 GiB, which would refuse a run the SSD store fits)."""
+    monkeypatch.setattr("poros.plan.configs.read_model_config", lambda model, revision=None: None)
+    cfg = PorosConfig(model_name_or_path="Qwen/Qwen2.5-72B-Instruct", dataset="synthetic",
+                      max_seq_length=512, path="sequential")
+    card = PlanGpu(name="NVIDIA GeForce RTX 3090", total_gib=24.0, free_gib=23.5, source="torch")
+
+    def plan(c):
+        return make_plan(c, model_type="qwen2", support="validated", entry="dense",
+                         gpu=card, host_free_gib=32.0)
+
+    assert plan(cfg).host_fits is False
+    ssd = plan(cfg.model_copy(update={"store": "ssd", "store_path": "/nvme"}))
+    assert ssd.peak_host_ram.value is None and ssd.host_fits is None
 
 
 @needs_fadvise
@@ -363,3 +457,30 @@ def test_plan_ssd_fast_cache_from_a_receipt_on_this_card():
     assert with_cache.value == pytest.approx(1.4, abs=0.05)  # the RAM store's: nothing read
     # the higher of the two efficient receipts (2.498, 2.98 s), plus the one-layer cache's reads
     assert plan(path="efficient").s_per_step.value == pytest.approx(2.98 + 9.25, abs=0.15)
+
+
+def test_the_dense_store_disk_sizes_linear_attention_and_gated_query_layers():
+    """A Qwen3.5-family model's Gated DeltaNet and gated-query layers: the store's disk figure is
+    the builder's (DenseStore.prepare) over its layers' own linears."""
+    torch = pytest.importorskip("torch")
+    from transformers import AutoModelForCausalLM, Qwen3_5TextConfig
+
+    from poros.plan.estimate import _sizes, dense_store_bytes
+    from poros.sss.format import ALIGNMENT, HEADER_NBYTES
+
+    config = Qwen3_5TextConfig(
+        vocab_size=128, hidden_size=256, intermediate_size=512, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=64, linear_num_key_heads=2,
+        linear_key_head_dim=32, linear_num_value_heads=4, linear_value_head_dim=48,
+        layer_types=["linear_attention"] * 3 + ["full_attention"])
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(config)
+    weights = [sum(m.weight.numel() for m in layer.modules() if isinstance(m, torch.nn.Linear))
+               for layer in model.model.layers]
+    sizes = _sizes(json.loads(config.to_json_string()))
+    assert list(sizes.layer_weights) == weights
+    slabs = [sum(-(-w // 2 // 512) * 512 for w in [m.weight.numel() for m in layer.modules()
+                                                   if isinstance(m, torch.nn.Linear)])
+             for layer in model.model.layers]
+    need = HEADER_NBYTES + sum(-(-n // ALIGNMENT) * ALIGNMENT + -(-n // 32) for n in slabs)
+    assert dense_store_bytes(sizes) >= need

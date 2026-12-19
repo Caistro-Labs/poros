@@ -139,13 +139,16 @@ CLAIMS = [
                                       gradient_accumulation_steps=8), 7.63, 8.54),
     ("Qwen/Qwen2.5-7B", "dense", dict(path="sequential", block_size=4, per_device_batch_size=1,
                                       gradient_accumulation_steps=8), 7.89, 9.36),
+    # the MoE receipts trained the experts alone (lora_target_modules: experts since 1.0.5)
     ("Qwen/Qwen3-30B-A3B", "moe", dict(path="efficient", per_device_batch_size=8,
-                                       gradient_accumulation_steps=1), 7.49, 8.94),
+                                       gradient_accumulation_steps=1,
+                                       lora_target_modules="experts"), 7.49, 8.94),
     ("Qwen/Qwen3-30B-A3B", "moe", dict(path="fast", per_device_batch_size=8,
-                                       gradient_accumulation_steps=1), 10.80, 13.04),
+                                       gradient_accumulation_steps=1,
+                                       lora_target_modules="experts"), 10.80, 13.04),
     ("Qwen/Qwen3-30B-A3B", "moe", dict(path="fast", per_device_batch_size=8,
-                                       gradient_accumulation_steps=1, moe_expert_cache_gib=9.0),
-     16.33, 17.55),
+                                       gradient_accumulation_steps=1, moe_expert_cache_gib=9.0,
+                                       lora_target_modules="experts"), 16.33, 17.55),
 ]
 
 
@@ -276,7 +279,8 @@ def test_a_cache_grown_to_its_card_neither_refuses_nor_understates_another_free(
     gpu = PlanGpu(name="NVIDIA GeForce RTX 4090", total_gib=23.99, free_gib=free, source="spec")
     cfg = PorosConfig(model_name_or_path="Qwen/Qwen3-30B-A3B", dataset="synthetic",
                       max_seq_length=512, lora_dropout=0.0, path="fast",
-                      per_device_batch_size=8, gradient_accumulation_steps=1)
+                      per_device_batch_size=8, gradient_accumulation_steps=1,
+                      lora_target_modules="experts")  # as the receipt ran
     p = _plan(cfg, "moe", gpu)
     alloc = p.peak_vram_allocated
     assert p.fits is not False and p.bound is None or p.bound.fits is True

@@ -100,7 +100,8 @@ a Mac, see [A model Poros has not validated](mac.md#a-model-poros-has-not-valida
 
 Every table entry is a measured `poros train` run from the benchmark logs, with no estimates. In the
 Setting column, `defaults` means plain `poros train MODEL --data FILE`, recipe `name` refers to a
-built-in recipe from `poros recipes`, and `linear_attention=kernel` marks the opt-in kernel. GPU
+built-in recipe from `poros recipes`, and `linear_attention=kernel` marks a run that set the kernel
+by name. GPU
 memory shows peak memory allocated by the run (rounded up to one decimal place as Poros prints it),
 while System RAM shows peak host RAM and appears as a dash on Macs where memory is shared. NVIDIA
 runs train 8 rows per update, while most Mac runs train 1.

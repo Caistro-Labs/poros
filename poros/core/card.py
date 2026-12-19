@@ -558,11 +558,24 @@ def _with_own_cache(gpu: PlanGpu, index: int = 0) -> PlanGpu:
         mine = str(torch.cuda.get_device_properties(index).uuid).lower().removeprefix("gpu-")
         if gpu.uuid is not None and gpu.uuid.lower().removeprefix("gpu-") != mine:
             return gpu  # not the card torch numbers ``index``
-        free, _ = torch.cuda.mem_get_info(index)
+        free, total = torch.cuda.mem_get_info(index)
         spare = torch.cuda.memory_reserved(index) - torch.cuda.memory_allocated(index)
     except Exception:  # advice for a fit check: the driver's figure stands
         return gpu
-    return gpu.model_copy(update={"free_gib": round((free + max(0, spare)) / 2**30, 2)})
+    try:
+        frac = float(torch.cuda.get_per_process_memory_fraction(index))
+    except Exception:  # a torch without the query: no cap read
+        frac = 1.0
+    free_gib = round((free + max(0, spare)) / 2**30, 2)
+    if not 0 < frac < 1:
+        return gpu.model_copy(update={"free_gib": free_gib})
+    # a per-process cap (torch.cuda.set_per_process_memory_fraction): the plan reads the memory
+    # this process's allocator may hold, as poros.sss.tune.vram_budget sizes within it, not the
+    # card's (a check that read the card passed runs the cap then stopped at their first step)
+    cap = frac * total
+    mine = max(0.0, cap - torch.cuda.memory_allocated(index))
+    return gpu.model_copy(update={"free_gib": round(min(free_gib, mine / 2**30), 2),
+                                  "total_gib": round(min(gpu.total_gib, cap / 2**30), 2)})
 
 
 def nvidia_smi(query: str, *, units: bool = False, on: Sequence[str] = (), timeout: float = 10.0,

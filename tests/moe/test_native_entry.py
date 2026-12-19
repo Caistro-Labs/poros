@@ -61,7 +61,9 @@ def test_trainer_trains_moe_through_the_streamed_loader(checkpoint, tmp_path):
     assert model._poros_moe_store is not None  # quantized while loading, not after
     assert sum(isinstance(m, ManagedMoeBlock) for m in model.modules()) == 2
     assert trainer.trainable_parameter_names
-    assert all(".mlp.adapter.lora_" in n for n in trainer.trainable_parameter_names)
+    names = trainer.trainable_parameter_names  # the experts' and, by default, the attention's
+    assert any(".mlp.adapter.lora_" in n for n in names)
+    assert any(".self_attn.q_proj.lora_A" in n for n in names)
     metrics = trainer.train(_loader())
     assert metrics["total_steps"] == 2
     assert all(torch.isfinite(torch.tensor(trainer.history.losses)))
@@ -71,7 +73,7 @@ def test_trainer_trains_moe_through_the_streamed_loader(checkpoint, tmp_path):
 @pytest.mark.parametrize(
     "knob",
     [
-        {"lora_target_modules": ["q_proj"]},
+        {"lora_target_modules": ["lm_head"]},
         {"lora_bias": "all"},
         {"block_size": 2},
         {"torch_dtype": "float16"},  # fp16 expert adapters: no optimizer or kernel takes them
@@ -137,7 +139,8 @@ def test_export_merges_the_experts_into_a_plain_checkpoint(tmp_path, monkeypatch
     base = tmp_path / "base"
     _model().float().save_pretrained(base, max_shard_size="100KB")
     run = tmp_path / "run"
-    trainer = _trainer(base, run, torch_dtype="float32", learning_rate=1e-2, warmup_steps=0)
+    trainer = _trainer(base, run, torch_dtype="float32", learning_rate=1e-2, warmup_steps=0,
+                       lora_target_modules="experts")  # the default: test_layer_adapters.py
     trainer.train(_loader())
     trainer.save(str(run))
 

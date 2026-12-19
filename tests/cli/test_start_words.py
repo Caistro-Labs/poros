@@ -83,8 +83,9 @@ def test_eval_refused_for_host_ram_is_told_what_eval_can_do(monkeypatch):
         evaluate_pass.engine(_cfg())
     info = found.value.info
     assert found.value.code == "E_HOST_OOM_PREDICTED" and "9.37 GiB available" in info.message
-    assert info.remediation == ("Free host RAM (9.37 GiB is available now): close other "
-                                "programs, then run poros eval again.")
+    assert info.remediation == ("Free host RAM (9.37 GiB is available now; no measurement of "
+                                "this run says how much eval takes) (close other programs), then "
+                                "run `poros eval` again.")
     assert "9.7" not in info.message + info.remediation  # the plan's figure is not said
 
 

@@ -1127,7 +1127,7 @@ def test_a_cap_on_the_sequential_loop_may_still_lower_the_block_and_says_so():
     found = F.check(cap, _planner(free=12.0))
     assert found.p.path == "sequential" and cap.block_size == 1
     assert cap.offload_suffix_inputs_to_cpu is True
-    assert "set block_size: 4 to keep the 1.0.0 placement" in cap.block_size_reason
+    assert "set block_size: 4 to keep the default placement" in cap.block_size_reason
     assert "set offload_suffix_inputs_to_cpu: false" in cap.inputs_reason
     assert "set block_size: 4" in found.cap
 
@@ -1588,11 +1588,15 @@ def test_an_moe_cap_keeps_the_release_refusal():
     gpu = PlanGpu(name="NVIDIA GeForce RTX 3090 Ti", total_gib=23.99, free_gib=3.7,
                   source="nvidia-smi", capability=(8, 6))
     plan = F.run_planner("olmoe", gpu=gpu, model_config=None, host_free_gib=64.0)
-    cfg = PorosConfig(model_name_or_path="allenai/OLMoE-1B-7B-0924", max_seq_length=512,
-                      lora_dropout=0.0, gradient_accumulation_steps=8, dataset="synthetic",
-                      path="sequential", moe_expert_compute="reference")
-    cfg.tell_loop("dpo")
-    assert F.check(cfg, plan).vram is not None
+    # the default targets too, with no config.json to size the adapters beside the experts: the
+    # experts alone's measured peak stays a floor, so the refusal stands
+    for targets in ("experts", None):
+        cfg = PorosConfig(model_name_or_path="allenai/OLMoE-1B-7B-0924", max_seq_length=512,
+                          lora_dropout=0.0, gradient_accumulation_steps=8, dataset="synthetic",
+                          path="sequential", moe_expert_compute="reference",
+                          lora_target_modules=targets)
+        cfg.tell_loop("dpo")
+        assert F.check(cfg, plan).vram is not None, targets
 
 
 def test_a_reached_run_lifts_nothing_where_its_own_fit_is_unknown():
@@ -1770,12 +1774,24 @@ def test_the_plan_takes_the_head_the_run_chooses(chunked_head, want):
         assert p.value >= 3 * one / 2**30
 
 
+def _ungraphed(config: dict) -> dict:
+    """``config`` with no Gated DeltaNet layer: the size rule's model (a dense Qwen3.5's head is
+    chunked at every length since 1.0.5: compute.HEAD_GRAPHED)."""
+    mc = json.loads(json.dumps(config))
+    t = mc.get("text_config", mc)
+    t["layer_types"] = ["full_attention"] * len(t["layer_types"])
+    return mc
+
+
 def test_a_short_run_head_takes_the_full_logits_as_the_run_does():
     """At 512 tokens one pass's logits are far under an eighth of a 24 GB card: poros.Run takes
-    the full logits there, and so does the plan."""
+    the full logits there, and so does the plan; a dense Qwen3.5 (the 27B itself) takes the
+    chunked head at every length, in both."""
     cfg = _told(_cfg(512, loop=None), loop="sft")
-    assert make.run_head(cfg, Q27, _gpu()) == "full"
-    assert make._effective_head(cfg, Q27, _gpu()) == "full"
+    assert make.run_head(cfg, _ungraphed(Q27), _gpu()) == "full"
+    assert make._effective_head(cfg, _ungraphed(Q27), _gpu()) == "full"
+    assert make.run_head(cfg, Q27, _gpu()) == "chunked"
+    assert make._effective_head(cfg, Q27, _gpu()) == "run-chunked"
 
 
 def test_a_decision_at_the_load_hands_back_only_placement(tmp_path, monkeypatch):
@@ -1996,7 +2012,7 @@ def test_the_plan_and_the_run_decide_poros_runs_head_alike(tmp_path):
     from poros.plan.estimate import _head_bytes, _sizes
     from poros.preflight.resume import adopt_recorded
 
-    base = json.loads(json.dumps(Q27))
+    base = _ungraphed(Q27)  # the rules a model without Gated DeltaNet layers takes
     text = base.get("text_config", base)
     vocab, hidden = int(text["vocab_size"]), int(text["hidden_size"])
     cells = held_more = 0
@@ -2074,7 +2090,7 @@ def test_on_the_one_eighth_line_the_plan_takes_the_head_that_holds_more():
     """24,560 MiB total, a vocabulary of 131,072 and one 6,140-token row: one pass's logits are
     exactly an eighth of the card, which the run (its exact bytes) keeps on the full logits. The
     plan's card total is a rounded figure: within that rounding it takes the full logits."""
-    mc = json.loads(json.dumps(Q27))
+    mc = _ungraphed(Q27)
     t = mc.get("text_config", mc)
     t["vocab_size"] = 131072
     cfg = _told(_cfg(6140, loop=None), loop="sft")
@@ -2415,7 +2431,7 @@ def test_outside_the_measured_runs_no_placement_is_leaner_than_the_releases(monk
     assert cfg._measured_placement == ("efficient", 4, False, False)
     cfg, f = _grid_cell("Qwen/Qwen3.8-27B", Q27, "qwen3_5", card, 1024, "dpo", True)
     assert f.p.path == "sequential" and cfg.path == "sequential"
-    assert "so Poros kept the 1.0.0 placement" in (cfg.path_reason or "")
+    assert "so Poros kept the default placement" in (cfg.path_reason or "")
     at = cfg.model_copy(update={"max_seq_length": 4096})
     at._reached_length = 4096
     at.tell_loop("classic")
@@ -2560,6 +2576,7 @@ def _memory_values():
         "memory_efficient_attention": True, "chunked_head": True,
         "cuda_expandable_segments": False, "packed_block_transfers": None,
         "bf16_cuda_graph_blocks": None, "debug_memory": True, "attn_implementation": "eager",
+        "precision": "fast",
     }
 
 
@@ -2666,10 +2683,10 @@ def test_a_path_null_or_decided_before_the_gate_is_floored(monkeypatch, how):
     cfg.tell_loop("dpo")
     f = F.check(cfg, F.run_planner("qwen3_5", gpu=named_card("24GB")[1], model_config=Q27,
                                    host_free_gib=64.0))
-    assert f.p.path == "sequential" and "so Poros kept the 1.0.0 placement" in cfg.path_reason
+    assert f.p.path == "sequential" and "so Poros kept the default placement" in cfg.path_reason
     said = []
     F.tell(f, cfg, lambda fmt, *a: said.append(fmt % a))
-    assert any("so Poros kept the 1.0.0 placement" in line for line in said)
+    assert any("so Poros kept the default placement" in line for line in said)
 
 
 def test_a_two_row_classic_batch_is_not_labelled_calibrated(monkeypatch):
@@ -4513,7 +4530,7 @@ def test_the_ceiling_row_says_so_and_a_row_has_no_room_without_a_card():
 EFF_GPU = ("efficient", 4, False, False)  # the classic 1,024 run made with path=efficient
 FAST_HOST = ("fast", 4, True, False)  # the classic 1,024 run made with path=fast
 EFF_HOST = ("efficient", 4, True, False)  # the classic 1,024 run with the tables set to host RAM
-FLOOR_KEPT = "so Poros kept the 1.0.0 placement"
+FLOOR_KEPT = "so Poros kept the default placement"
 
 
 @pytest.mark.parametrize("free, covered", [
@@ -4678,3 +4695,35 @@ def test_wsl2_reads_expandable_segments_as_off(monkeypatch):
     assert compute.allocator_env_expandable() is False
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     assert compute.allocator_env_expandable() is True
+
+
+@pytest.mark.parametrize("length,rows,accum", [(1024, 1, 4), (1024, 4, 1), (2048, 1, 4)])
+def test_a_dense_qwen35_run_left_unset_takes_block_1_on_a_cuda_card(length, rows, accum,
+                                                                    monkeypatch):
+    """1.0.5: block_size left unset on the 27B (its layers replay from layer graphs) is 1 on an
+    RTX 4090, said in block_size_reason, at a cap or reached; one you set, the sequential loop,
+    the graphs off or a model without Gated DeltaNet layers keep it unset."""
+    monkeypatch.delenv("POROS_LAYER_GRAPHS", raising=False)
+    for reach in (False, True):
+        cfg = _cfg(length, reach=reach, loop="rows", per_device_batch_size=rows,
+                   gradient_accumulation_steps=accum)
+        found = F.check(cfg, _planner())
+        assert cfg.block_size == F.GRAPHED_BLOCK == 1
+        assert cfg.block_size_reason == F.GRAPHED_BLOCK_REASON and not found.block  # not lowered
+    # the graphs serve a micro-batch of at most MAX_TOKENS (4 x 1,024 runs eagerly), which the
+    # reason says; block 1 is chosen for its measured speed
+    assert "at most 1,024 tokens replays" in F.GRAPHED_BLOCK_REASON
+    assert "faster one layer a block" in F.GRAPHED_BLOCK_REASON
+    cfg = _cfg(length, loop="rows", block_size=2)
+    F.check(cfg, _planner())
+    assert cfg.block_size == 2
+    cfg = _cfg(length, loop="rows", path="sequential")
+    assert F.graphed_block(cfg, _planner()) is None and cfg.block_size is None
+    monkeypatch.setenv("POROS_LAYER_GRAPHS", "0")
+    cfg = _cfg(length, loop="rows")
+    assert F.graphed_block(cfg, _planner()) is None and cfg.block_size is None
+    monkeypatch.delenv("POROS_LAYER_GRAPHS")
+    plain = {**Q27, "text_config": {**Q27["text_config"],
+                                    "layer_types": ["full_attention"] * 64}}
+    cfg = _cfg(length, loop="rows")
+    assert F.graphed_block(cfg, _planner(config=plain)) is None and cfg.block_size is None

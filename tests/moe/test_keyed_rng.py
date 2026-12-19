@@ -242,7 +242,7 @@ def test_every_expert_recompute_draws_its_forward_s_masks(checkpoint, tmp_path, 
     for name in ("streamed", "resident"):
         if name == "resident":
             _resident(monkeypatch)
-        tr = _trainer(checkpoint, tmp_path / name,
+        tr = _trainer(checkpoint, tmp_path / name, lora_target_modules="experts",
                       **({} if compute is None else {"moe_expert_compute": compute}))
         fused = tr.config.ran_compute["moe_expert_compute"] == "fused"
         if compute is None and not fused:

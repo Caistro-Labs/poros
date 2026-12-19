@@ -1,0 +1,16 @@
+media: video
+data: clips/train.jsonl
+validation_data: clips/validation.jsonl
+output: runs/motion
+device: cuda
+execution: streamed
+train_dtype: bf16
+kernel: reference
+image_size: 512
+video_frames: 16
+video_fps: 8
+rank: 16
+learning_rate: 0.0001
+gradient_accumulation: 4
+steps: 500
+seed: 82

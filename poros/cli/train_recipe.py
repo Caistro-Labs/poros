@@ -69,6 +69,10 @@ def train_recipe(trainer: Any, cfg: Any, choice: Any, resume_from: Optional[str]
     trainer._data_record = data_record(data)  # beside each checkpoint: a resume reads the same
     data, held = training_split(cfg, data, held, resume_from)
     data.group_by_length = bool(cfg.group_by_length)  # after the split: the rows that train
+    if (compute := getattr(trainer, "compute", None)) is not None:  # no pass is longer
+        rows = (x for part in (data, held) if part is not None for x in part.items)
+        compute.data_longest(max(len(d) for x in rows
+                                 for d in (x if isinstance(x, tuple) else (x,))))
     noted = []
     if choice.shape == "chats" and (end_id := turn_end(tok)) is not None:
         from poros.preflight.data import degenerate_end_row

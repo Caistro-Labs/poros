@@ -113,14 +113,18 @@ The agent passes a path to `train` as `key=value`, such as `path=fast`.
 
 ### Choose where the weights wait
 
-A dense model's base waits in host RAM. A MoE model's experts wait in host RAM by default, or in a
-file on an SSD with `--store ssd`, so host RAM doesn't have to hold them. When host RAM won't hold
-the experts, `train` refuses before the download and its remedy names `--store ssd`. On a dense model, `--store ssd` is refused.
+The frozen weights wait in host RAM by default: a dense model's layers, a MoE model's experts.
+With `--store ssd` they wait in a file on an SSD instead, so host RAM holds a few GiB. When host RAM
+won't hold them, `train` refuses before the download and its remedy names `--store ssd` where the
+check passes it. `train --check` gives the store's host RAM and disk in `plan.store`. The file is
+written once and reused.
 
 ### Set block size, rank and length
 
-- `--block-size N` sets how many layers sit on the GPU at once on a dense model, 4 by default.
-  Lower it to 2 or 1 when VRAM is short. A MoE model refuses it.
+- `--block-size N` sets how many layers sit on the GPU at once on a dense model. Left unset, it is
+  1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models with rows up to 2,048 tokens on an NVIDIA
+  GPU (where 1 is faster), and 4 otherwise. Where 4 is the default, lower it to 2 or 1 when VRAM is
+  short. A MoE model on a GPU refuses it.
 - `--rank N` sets the adapter's rank, 16 by default, with `lora_alpha=` beside it. A lower rank
   takes less VRAM.
 - `--seq-len N` sets the tokens per row. Left unset, `train` takes the length that holds 95% of your rows

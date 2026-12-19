@@ -99,13 +99,20 @@ def _undrop(g: torch.Tensor, mask: Optional[torch.Tensor], lin: Lin) -> torch.Te
 
 def _frozen(lin: Lin, xb: torch.Tensor) -> torch.Tensor:
     """The frozen GEMM: bitsandbytes' ``Linear4bit.forward`` on an input already in its compute
-    dtype (PEFT calls it on the fp32 input, which it casts to the same bf16 first)."""
+    dtype (PEFT calls it on the fp32 input, which it casts to the same bf16 first). In a layer
+    graph's capture (poros.core.fused.layer_graphs) the weight is its dequantized slot."""
+    w = lin.base.__dict__.get("_poros_wslot")
+    if w is not None:
+        return torch.nn.functional.linear(xb, w)
     return lin.base(xb)
 
 
 def _frozen_grad(lin: Lin, gb: torch.Tensor) -> torch.Tensor:
     """``MatMul4Bit.backward``'s input grad: ``gb @ dequantize_4bit(W)`` (via the block visit's
-    dequantization cache when one is active)."""
+    dequantization cache when one is active, or a layer graph's slot in its capture)."""
+    slot = lin.base.__dict__.get("_poros_wslot")
+    if slot is not None:
+        return torch.matmul(gb, slot)
     w = lin.base.weight
     return torch.matmul(gb, dequantized_weight(w, w.quant_state, gb.dtype))
 
@@ -113,6 +120,14 @@ def _frozen_grad(lin: Lin, gb: torch.Tensor) -> torch.Tensor:
 def _a_product(xd: torch.Tensor, A: torch.Tensor, rp: int) -> torch.Tensor:
     """``xd @ A^T`` [M, rp], fp32 (the padded columns are zero)."""
     return xd @ _pad_a(A, rp).t()
+
+
+def _lda(a: torch.Tensor) -> int:
+    """The kernels' ``LDA`` for an A product ``a`` [M, R]: its rows' stride beyond R (0 where
+    contiguous; a column slice of a group's products is read in place, not copied)."""
+    if a.stride(1) != 1:
+        raise RuntimeError("an A product's columns must be contiguous")
+    return a.stride(0) - a.shape[1] if a.shape[0] > 1 else 0
 
 
 def _out_fwd(K: Any, yb: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: float,
@@ -123,7 +138,8 @@ def _out_fwd(K: Any, yb: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: flo
     out = torch.empty(M, N, dtype=torch.float32, device=yb.device)
     K.launch(K._lora_out_fwd, (K.cdiv(M, bm), K.cdiv(N, bn)),
         yb, a, Bp, out, res if res is not None else out, M, N, s, R=a.shape[1], BLOCK_M=bm,
-        BLOCK_N=bn, RESIDUAL=res is not None, enable_fp_fusion=True, num_warps=warps)
+        BLOCK_N=bn, RESIDUAL=res is not None, LDA=_lda(a), enable_fp_fusion=True,
+        num_warps=warps)
     return out
 
 
@@ -164,7 +180,7 @@ def _out_bwd(K: Any, g: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: floa
         da = torch.empty(nt, M, rp, dtype=torch.float32, device=g.device)
         db = torch.empty(ns, N, rp, dtype=torch.float32, device=g.device)
         K.launch(K._lora_out_bwd, (nt, ns),
-            g, a, Bp, gb, da, db, M, N, rows, R=rp, BLOCK_M=bm, BLOCK_N=bn,
+            g, a, Bp, gb, da, db, M, N, rows, R=rp, BLOCK_M=bm, BLOCK_N=bn, LDA=_lda(a),
             enable_fp_fusion=True, num_warps=warps, num_stages=stages)
         return gb, da.sum(0).mul_(s), db.sum(0).mul_(s)
     da_rows = torch.empty(M, rp, dtype=torch.float32, device=g.device)
@@ -177,7 +193,7 @@ def _out_bwd(K: Any, g: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: floa
         db = torch.empty(ns, N, rp, dtype=torch.float32, device=g.device)
         K.launch(K._lora_out_bwd, (nt, ns),
             g[m0:m1], a[m0:m1], Bp, gb[m0:m1], da, db, m1 - m0, N, rows, R=rp, BLOCK_M=bm,
-            BLOCK_N=bn, enable_fp_fusion=True, num_warps=warps, num_stages=stages)
+            BLOCK_N=bn, LDA=_lda(a), enable_fp_fusion=True, num_warps=warps, num_stages=stages)
         torch.sum(da, 0, out=da_rows[m0:m1])
         db_sum = db.sum(0) if db_sum is None else db_sum.add_(db.sum(0))
         del da, db
@@ -257,7 +273,7 @@ class LoraLinears(torch.autograd.Function):
             a_all = x2 @ _stacked_a(lins).t()
             avals, c = [], 0
             for lin in lins:
-                avals.append(a_all[:, c:c + lin.rp].contiguous())
+                avals.append(a_all[:, c:c + lin.rp])  # read in place (the kernels' LDA)
                 c += lin.rp
         outs = []
         for i, lin in enumerate(lins):
@@ -349,7 +365,7 @@ def _rope_fwd(K: Any, yb: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: fl
     out = torch.empty(M, N, dtype=torch.float32, device=yb.device)
     K.launch(K._lora_rope_fwd, (K.cdiv(M, bm), N // rope.D),
         yb, a, Bp, out, rope.cos, rope.sin, M, N, rope.S, rope.BC, s, R=rp, BLOCK_M=bm,
-        HALF=rope.D // 2, enable_fp_fusion=True, num_warps=warps)
+        HALF=rope.D // 2, LDA=_lda(a), enable_fp_fusion=True, num_warps=warps)
     return out
 
 
@@ -366,7 +382,7 @@ def _rope_bwd(K: Any, g: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: flo
     db = torch.empty(ns, N, rp, dtype=torch.float32, device=g.device)
     K.launch(K._lora_rope_bwd, (nt, ns),
         g, a, Bp, gb, da, db, rope.cos, rope.sin, M, N, rope.S, rope.BC, rows, R=rp,
-        BLOCK_M=bm, HALF=rope.D // 2, enable_fp_fusion=True, num_warps=warps,
+        BLOCK_M=bm, HALF=rope.D // 2, LDA=_lda(a), enable_fp_fusion=True, num_warps=warps,
         num_stages=stages)
     return gb, da.sum(0).mul_(s), db.sum(0).mul_(s)
 
@@ -398,7 +414,7 @@ class SwiGLUMLP(torch.autograd.Function):
             xg = xu = x2
             mg = mu = None
             a_all = x2 @ _stacked_a([gate, up]).t()
-            ag, au = a_all[:, :gate.rp].contiguous(), a_all[:, gate.rp:].contiguous()
+            ag, au = a_all[:, :gate.rp], a_all[:, gate.rp:]  # read in place (LDA)
         bg = _frozen(gate, xb)
         bu = _frozen(up, xb)
         del xb
@@ -489,6 +505,9 @@ def swiglu_fwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
     the down LoRA's A product ([M, R] fp32), summed over the column tiles' partials."""
     M, N = bg.shape
     rp = ag.shape[1]
+    lda = _lda(ag)
+    if _lda(au) != lda:
+        raise RuntimeError("gate's and up's A products must share a layout")
     t = K.tiles(rp)
     bm, bn, warps = t.swiglu_fwd
     grid = (K.cdiv(M, bm), K.cdiv(N, bn))
@@ -496,13 +515,15 @@ def swiglu_fwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
         hf = torch.empty(M, N, dtype=torch.float32, device=bg.device)
         K.launch(K._swiglu_fwd, grid,
             bg, bu, ag, au, Bg, Bu, hb, hf, hf, Ad, M, N, s, R=rp, BLOCK_M=bm,
-            BLOCK_N=bn, WRITE_HF=True, DOWN_A=False, enable_fp_fusion=True, num_warps=warps)
+            BLOCK_N=bn, WRITE_HF=True, DOWN_A=False, LDA=lda, enable_fp_fusion=True,
+            num_warps=warps)
         return hf
     if not t.chunk:
         part = torch.empty(grid[1], M, rp, dtype=torch.float32, device=bg.device)
         K.launch(K._swiglu_fwd, grid,
             bg, bu, ag, au, Bg, Bu, hb, hb, part, down_a, M, N, s, R=rp, BLOCK_M=bm,
-            BLOCK_N=bn, WRITE_HF=False, DOWN_A=True, enable_fp_fusion=True, num_warps=warps)
+            BLOCK_N=bn, WRITE_HF=False, DOWN_A=True, LDA=lda, enable_fp_fusion=True,
+            num_warps=warps)
         return part.sum(0)
     # above rank 32 the rows in chunks: [column tiles, chunk, R] partials (K.row_chunk)
     ad = torch.empty(M, rp, dtype=torch.float32, device=bg.device)
@@ -513,7 +534,7 @@ def swiglu_fwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
         K.launch(K._swiglu_fwd, (K.cdiv(m1 - m0, bm), grid[1]),
             bg[m0:m1], bu[m0:m1], ag[m0:m1], au[m0:m1], Bg, Bu, hb[m0:m1], hb[m0:m1],
             part, down_a, m1 - m0, N, s, R=rp, BLOCK_M=bm, BLOCK_N=bn, WRITE_HF=False,
-            DOWN_A=True, enable_fp_fusion=True, num_warps=warps)
+            DOWN_A=True, LDA=lda, enable_fp_fusion=True, num_warps=warps)
         torch.sum(part, 0, out=ad[m0:m1])
         del part
     return ad
@@ -529,6 +550,9 @@ def swiglu_bwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
     [M, R]; dg^T @ ag and du^T @ au [N, R]; dad^T @ dropout(h) [R, N]), all unscaled by ``s``."""
     M, N = bg.shape
     rp = ag.shape[1]
+    lda = _lda(ag)
+    if _lda(au) != lda:
+        raise RuntimeError("gate's and up's A products must share a layout")
     t = K.tiles(rp)
     bm, bn, warps, stages = t.swiglu_bwd
     dev = bg.device
@@ -549,8 +573,8 @@ def swiglu_bwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
         K.launch(K._swiglu_bwd, (nt, ns),
             bg[r], bu[r], ag[r], au[r], Bg, Bu, dzb[r], dad[r], Ad,
             md[r] if drop else dzb[r], dgb[r], dub[r], *parts, mc, N, s, pscale, rows, R=rp,
-            BLOCK_M=bm, BLOCK_N=bn, HAS_DROP=drop, enable_fp_fusion=True, num_warps=warps,
-            num_stages=stages)
+            BLOCK_M=bm, BLOCK_N=bn, HAS_DROP=drop, LDA=lda, enable_fp_fusion=True,
+            num_warps=warps, num_stages=stages)
         return parts
 
     if not t.chunk:
@@ -574,10 +598,12 @@ def swiglu_bwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
 
 class RMSNorm(torch.autograd.Function):
     """HF's RMSNorm on an fp32 input with a frozen weight: ``w * (x * rsqrt(mean(x^2) + eps))``,
-    one kernel per pass (the row's mean is a tree sum instead of PyTorch's)."""
+    one kernel per pass (the row's mean is a tree sum instead of PyTorch's). ``one``: the weight
+    is ``1 + w`` (Qwen3.5's zero-centred norm), formed in the kernels."""
 
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor, eps: float,
+                one: bool = False) -> torch.Tensor:
         K = kernels()
         H = x.shape[-1]
         x2 = x.reshape(-1, H).contiguous()
@@ -586,10 +612,10 @@ class RMSNorm(torch.autograd.Function):
         rstd = torch.empty(M, dtype=torch.float32, device=x.device)
         block = 1 << (H - 1).bit_length()
         K.launch(K._rmsnorm_fwd, (M,),
-            x2, w, y, rstd, H, eps, BLOCK=block, enable_fp_fusion=True,
+            x2, w, y, rstd, H, eps, BLOCK=block, ONE=one, enable_fp_fusion=True,
             num_warps=_norm_warps(block))
         ctx.save_for_backward(x2, w, rstd)
-        ctx.shape = x.shape
+        ctx.shape, ctx.one = x.shape, one
         return y.view(x.shape)
 
     @staticmethod
@@ -601,9 +627,9 @@ class RMSNorm(torch.autograd.Function):
         dx = torch.empty_like(x2)
         block = 1 << (H - 1).bit_length()
         K.launch(K._rmsnorm_bwd, (M,),
-            dy2, x2, w, rstd, dx, H, BLOCK=block, enable_fp_fusion=True,
+            dy2, x2, w, rstd, dx, H, BLOCK=block, ONE=ctx.one, enable_fp_fusion=True,
             num_warps=_norm_warps(block))
-        return dx.view(ctx.shape), None, None
+        return dx.view(ctx.shape), None, None, None
 
 
 def _norm_warps(block: int) -> int:

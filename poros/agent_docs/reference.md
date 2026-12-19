@@ -11,11 +11,17 @@ people: https://caistrolabs.com/docs (`poros docs` offline).
 | Command | Does | JSON result |
 |---|---|---|
 | `version` | Poros's version; `latest` and `update_available` once the daily check has read PyPI | `poros.version.v1` |
-| `update [--yes]` | update Poros to the latest release, the way it was installed; asks first without `--yes`; refused while a run is going | `poros.update.v1` |
+| `update [--yes\|--check]` | update Poros to the latest release, the way it was installed; asks first without `--yes`; refused while a run is going; `--check` changes nothing | `poros.update.v1` |
 | `machine` | whether this machine is ready to train: the GPU, driver, host RAM, disk and installed stack checked, a verdict (not ready: exit 5) with its `reason` and `next` | `poros.machine.v1` |
 | `model list [SUBSTRING]` | the catalog, each model with `certified_here`: the built-in recipes certified on this machine for it | `poros.models.v1` |
 | `data <path> [--fix [-o FILE]]` | a file's shape, `rows` and `lines`, samples, problems and what it trains; `--convert` writes chats; `--fix` writes a clean copy | `poros.data.v1` |
 | `train <model> --data <data> [--steps N] [--check]` | fine-tune; returns a run id at once, or waits with `--wait`; `--check` checks readiness without starting | `poros.job.v1` (`--wait`: `poros.train.v1`; `--check`: `poros.train_check.v1`) |
+| `media models [audio\|visual] [MODEL]` | the media models: dataset adapters and the stages each lab model runs | `poros.media-models.v1` |
+| `media lab list` or `media lab run FAMILY STAGE -- ...` | discover and run experimental media qualification stages | `poros.media-lab.v1` |
+| `media train FAMILY --data FILE -o DIR [--yes]` | train a media adapter in the foreground, or pass a recipe YAML for the original five trainers | `poros.media.v1` |
+| `media sample RUN --prompt TEXT -o FILE [--yes]` | render a WAV, PNG or MP4 with the saved adapter | `poros.media.v1` |
+| `media transcribe RUN AUDIO [--yes]` | transcribe with a speech-recognition adapter; a JSONL of audio and text gives the word error rate with and without it | `poros.media.v1` |
+| `media repair SAMPLE --criteria RULE.json [--yes]` | check a generated sample against a rule, with an optional retry that renders one new candidate | `poros.media-repair.v1` |
 | `run list [--limit N]` | the runs, newest first (default 20, 0 for all) | `poros.runs.v1` |
 | `run info <id>` | one run | `poros.runs.v1` |
 | `run watch <id> [--wait N] [--frame]` | its live state, once N steps further or ended; `--frame` adds its loss curve | `poros.run_live.v1` |
@@ -50,9 +56,10 @@ every `save_steps` steps: 500
 on CUDA; on a Mac the Mac table sets it (Poros's settings for each model on each kind of Mac), 25
 to 1000 by model, so a short run there may keep only its end. A field after the flags sets it on
 both: `poros agents train <model> --data <file> save_steps=50`. `train`'s `plan` says the value it
-uses, and `keeps` which checkpoints that leaves the run. It saves one when it is stopped, and one
-at its end, beside its finished adapter (your own loop saves at its end where it calls
-`run.save()`). `checkpoint delete` alone takes only the whole run id, in a path and in `--run-id`,
+uses, and `keeps` which checkpoints that leaves the run. It saves one when stopped with
+`poros runs stop` or `poros jobs cancel`, and one at its end, beside its finished adapter (your own
+loop saves at its end where it calls `run.save()`). Ctrl-C stops at once and saves no checkpoint.
+`checkpoint delete` alone takes only the whole run id, in a path and in `--run-id`,
 so it cannot reach the wrong run; its question's command names each path.
 Dates are ISO 8601, in UTC.
 
@@ -104,7 +111,7 @@ names the next rung, with no consent flag. The ladder: `poros agents docs models
 
 ## Rules
 
-- Without a terminal, stdout is exactly one JSON object and everything else goes to stderr. `-f json`
+- At a terminal or not, stdout is exactly one JSON object and everything else goes to stderr. `-f json`
   and `-f table` choose. Switch on `schema`, not on the exit code alone. `-h` is on every command.
 - Nothing prompts, at a terminal or not. When Poros needs an answer it prints `poros.needs_input.v1`
   and exits 2: run one choice's `command`, whole. Each question's `id` is its own and says what
@@ -212,16 +219,18 @@ nothing fetched or at full precision. Where Poros keeps the base outside the def
 
 - Inkling: ask the person before `--store ssd` (slow, large file). Never pass `path=fast` or
   `path=efficient`.
-- Dense Qwen3.5/3.6/3.8 on NVIDIA: suggest `linear_attention=kernel` at 2,048+ tokens and tell
-  them results differ.
+- Dense Qwen3.5/3.6/3.8 on NVIDIA: leave `linear_attention` unset so the faster GPU kernel runs.
+  Use `linear_attention=reference` only when the user needs the standard implementation or the
+  same adapter across `sequential` and `efficient`/`fast`.
 - Docs: `poros agents docs training linear attention` and `poros agents docs moe`.
 
 ## Training without a config file
 
 `train` reads the data and picks the recipe: chats train SFT (2 epochs of the rows it trains on,
 answers only; held-out rows never train), `prompt`/`chosen`/`rejected` pairs train DPO (lr 5e-6, 1
-epoch, beta 0.1). Both run at the settings
-Poros's certified runs use (rank 16, alpha 32, dropout 0). On CUDA that is NF4, block 4 and 1 row x 8 accumulated, and SFT's lr is 2e-4. On a Mac
+epoch, beta 0.1). Both run at the settings Poros's certified runs use (rank 16, alpha 32, dropout
+0). On CUDA that is NF4, 1 row x 8 accumulated, and block 4 (block 1 on dense Qwen3.5/3.6/3.8 up to
+2,048 tokens). CUDA SFT uses lr 2e-4. On a Mac
 it is one row a step, the rest from the Mac table, and SFT's lr is 2e-5. Your flags and `key=value`
 fields win. `--from <run>` starts at its adapter with a fresh optimizer (DPO after SFT, new data);
 `--recipe my_loop.py` runs your own `main(run, data, ...)`. A csv, Alpaca or prompt/completion file trains as chats. Every run folder has
@@ -311,3 +320,17 @@ answers differ a little.
 6. SFT, then DPO on top of it:
 
        poros agents train --from <id> --data prefs.jsonl
+
+## Media training
+
+`poros agents media models audio` and `poros agents media models visual` return
+`poros.media-models.v1`. Choose a dataset adapter and pass `--data FILE -o NEW_DIR` to
+`poros agents media train MODEL`. For lab families, select a listed stage and put
+its flags after `--`. For example, `poros agents media lab run wan prepare -- --help`
+shows the upstream inputs. Media runs in the foreground and reports its exit status.
+The first media command that needs packages Poros does not have yet exits 2 with
+`poros.needs_input.v1`. Its choice's `command` is the same command with `--yes`, which
+installs them into the environment Poros runs in and then runs. VoxCPM2 also gets its
+own environment in the Poros data folder, made in the same step.
+FLUX, Wan and VoxCPM2 support direct training and individual stages. LTX-2 trains
+on clips with synchronized audio. Use `--settings FILE.json` to pass family settings.

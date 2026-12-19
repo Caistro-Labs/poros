@@ -15,7 +15,7 @@ modeling = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
 from poros.train.trainer import PorosTrainer  # noqa: E402
 
 
-def _backbone():
+def _backbone(attn=None):
     torch.manual_seed(0)
     config = transformers.models.qwen3_5.configuration_qwen3_5.Qwen3_5TextConfig(
         vocab_size=64,
@@ -37,6 +37,8 @@ def _backbone():
         ],
         tie_word_embeddings=False,
     )
+    if attn is not None:
+        config._attn_implementation = attn
     return modeling.Qwen3_5TextModel(config).eval()
 
 
@@ -88,3 +90,63 @@ def test_padding_reaches_the_gated_deltanet_layers():
     unmasked = _drive(backbone, input_ids, torch.ones_like(input_ids))
     assert not torch.equal(masked, unmasked)
     assert torch.equal(masked[1], unmasked[1])
+
+
+@pytest.fixture
+def graphs_on_cpu(monkeypatch):
+    """The dense layer graphs' forward on ``backbone``'s layers, as on a card (CPU rows: no graph
+    serves them, but a micro-batch tagged as right-padded still runs row by row)."""
+    from poros.core.fused import layer_graphs
+
+    monkeypatch.delenv(layer_graphs.ENV, raising=False)
+
+    def install(backbone):
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "is_available", lambda: True)
+            assert layer_graphs.install(backbone) == 4
+
+    return install
+
+
+def _padded_rows():
+    input_ids = torch.randint(0, 64, (2, 12), generator=torch.Generator().manual_seed(1))
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[0, 7:] = 0
+    return input_ids, attention_mask
+
+
+@torch.no_grad()
+def test_eager_attention_keeps_its_causal_mask_beside_the_layer_graphs(graphs_on_cpu):
+    """The rows of a right-padded micro-batch run one at a time with no mask only where the
+    attention takes no mask as causal (SDPA): eager attention keeps the batch and its mask."""
+    backbone = _backbone("eager")
+    input_ids, attention_mask = _padded_rows()
+    expected = backbone(input_ids, attention_mask=attention_mask).last_hidden_state
+    graphs_on_cpu(backbone)
+    assert torch.equal(_drive(backbone, input_ids, attention_mask), expected)
+
+
+@torch.no_grad()
+def test_a_layer_whose_dropout_draws_runs_its_padded_micro_batch_whole(graphs_on_cpu):
+    """LoRA dropout drawing: a right-padded micro-batch's layer is not split into its rows
+    (each row would draw other masks than the batch), so it draws as the plain layer does."""
+    peft = pytest.importorskip("peft")
+
+    def model():
+        backbone = _backbone().train()
+        torch.manual_seed(2)
+        peft.inject_adapter_in_model(
+            peft.LoraConfig(r=4, lora_alpha=8, lora_dropout=0.3,
+                            target_modules=["out_proj", "o_proj", "down_proj"]), backbone)
+        for name, p in backbone.named_parameters():
+            if "lora_B" in name:
+                p.normal_(0, 0.5)
+        return backbone
+
+    input_ids, attention_mask = _padded_rows()
+    plain, graphed = model(), model()
+    graphs_on_cpu(graphed)
+    torch.manual_seed(3)
+    want = _drive(plain, input_ids, attention_mask)
+    torch.manual_seed(3)
+    assert torch.equal(_drive(graphed, input_ids, attention_mask), want)

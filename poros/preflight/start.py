@@ -109,6 +109,7 @@ def on_cuda(config: Any, device: Any, model_name_or_path: str, *, check_fit: boo
             raise err
         if config.offload_embeddings_and_head is None:  # no CUDA GPU the plan could read: off
             config.decide_offload(False)
+        store_room(config, model_json)  # store: ssd: room for the layers, before the download
     return start
 
 
@@ -188,17 +189,46 @@ def route(trainer: Any, model_name_or_path: str, start: Startup) -> str:
         # A family no one has validated still runs as what it is, on the user's assertion.
         require_arch(pre_mt, config.blockwise_arch_check)
         return "metal_moe"
-    if config.store != "ram" and not trainer._metal:
+    if config.store not in ("ram", "ssd") and not trainer._metal:
         raise PorosConfigError(
-            f"store={config.store!r} streams MoE experts from an SSD; "
+            f"store={config.store!r} is a plugin's MoE expert store; "
             f"{model_name_or_path} is not a MoE model this release routes to poros.moe.",
-            remediation="Use store='ram' (the default) for dense models.",
+            remediation="Use store='ram' (the default) or store='ssd' for dense models.",
         )
+    if (err := ssd_loader_refusal(config, trainer._metal)) is not None:
+        raise err
     if pre_mt is not None and not (start.arch_checked and pre_mt == start.dense_mt):
         require_arch(pre_mt, config.blockwise_arch_check)
     if (said := tied_tables_note(config)) is not None:
         logger.warning(said)
     return "dense"
+
+
+def _built_here(target: Any) -> bool:
+    """Whether the .sss at ``target`` was built by this Poros and torch, the part of its reuse
+    key read before the download (torch-free: its index): one from another release is rebuilt,
+    and needs the room."""
+    import json
+    from importlib.metadata import PackageNotFoundError, version
+    from pathlib import Path
+
+    from poros import __version__
+
+    try:
+        built = json.loads(Path(f"{target}.idx").read_text())["meta"]["versions"]
+        return built["poros"] == __version__ and built["torch"] == version("torch").split("+")[0]
+    except (OSError, ValueError, KeyError, TypeError, PackageNotFoundError):
+        return False
+
+
+def ssd_loader_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]:
+    """A dense run on the SSD store with the standard loader, which writes no store."""
+    if config.store == "ssd" and not metal and config.nf4_load_strategy == "gpu":
+        return PorosConfigError(
+            "store: ssd writes a dense model's layers to the SSD during the streamed NF4 load; "
+            "nf4_load_strategy: gpu is the standard loader, which does not.",
+            remediation="Leave nf4_load_strategy unset, or use store: ram.")
+    return None
 
 
 # The table modules a lora_target_modules entry can name (the last part of a module name).
@@ -230,9 +260,11 @@ def tied_tables_note(config: Any) -> Optional[str]:
             "for both). To merge, train without the tables in lora_target_modules.")
 
 
-def moe_settings_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]:
-    """What the MoE path does not support (target modules, a LoRA bias, the PEFT backend... ),
-    refused before its load; None where it runs."""
+def moe_settings_refusal(config: Any, metal: bool,
+                         model_type: Optional[str] = None) -> Optional[PorosConfigError]:
+    """What the MoE path does not support (a LoRA bias, the PEFT backend, a block size... ),
+    refused before its load; None where it runs. ``model_type``, where the route read it: a
+    looped decoder (Inkling 2 Mini) adapts its own attention and takes no lora_target_modules."""
     if config.torch_dtype == "float16":
         # The expert adapters are made in the store's dtype: fp16 ones would reach an optimizer
         # that updates bf16 and fp32 only (poros.train.expert_adamw), and the fused expert
@@ -265,10 +297,45 @@ def moe_settings_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]
             f"{config.adam_beta2:g} (2**-39 / sqrt(1 - adam_beta2)).",
             remediation=f"Set adam_epsilon to at least {least:.3g} (the default 1e-8 is).",
         )
+    from poros.moe.arch import EXPERTS_ONLY, layer_targets
+
+    targets = config.lora_target_modules
+    from poros.moe.carried import declares_visits
+
+    if targets is not None and model_type is not None and declares_visits(model_type):
+        return PorosConfigError(
+            f"{config.model_name_or_path} ({model_type}) adapts its experts and its own "
+            f"attention, and takes no lora_target_modules (got {targets!r}).",
+            remediation="Remove lora_target_modules.")
+    names = [targets] if isinstance(targets, str) else list(targets or ())
+    if metal and targets is not None and layer_targets(targets):
+        # the Mac's MoE route trains the experts alone (poros.metal.experts), unset or not
+        return PorosConfigError(
+            f"{config.model_name_or_path} is a MoE model, and on a Mac the MoE path trains its "
+            f"experts alone in this release: lora_target_modules {targets!r} is refused there.",
+            remediation="Leave lora_target_modules unset (or set it to experts) on a Mac.")
+    tables = [n for n in names if n.rsplit(".", 1)[-1] in ("lm_head", "embed_tokens")]
+    if tables:
+        return PorosConfigError(
+            f"{config.model_name_or_path} is a MoE model, and the MoE path adapts the decoder "
+            f"layers' linears only, not {', '.join(tables)}.",
+            remediation=MOE_TARGETS_FIX)
+    from poros.moe.arch import LAYER_TARGETS, targets_of
+
+    named = [n for n in names if n != EXPERTS_ONLY]  # names given: this model's own linears
+    has = targets_of(config.model_name_or_path,
+                     getattr(config, "model_revision", None)) if named else LAYER_TARGETS
+    unknown = [n for n in named if n.rsplit(".", 1)[-1] not in has]
+    if unknown and not tables:
+        return PorosConfigError(
+            f"{config.model_name_or_path} is a MoE model, and lora_target_modules names "
+            f"{', '.join(map(repr, unknown))}, which no linear it adapts is called. Unset trains "
+            f"the experts and {', '.join(has)}; experts trains the experts alone.",
+            remediation="Leave lora_target_modules unset, set it to experts, or name some of "
+                        "those linears.")
     unsupported = [
         f"{name}={getattr(config, name)!r}"
         for name, ok in (
-            ("lora_target_modules", config.lora_target_modules is None),
             ("lora_bias", config.lora_bias == "none"),
             ("adapter_backend", config.adapter_backend != "peft"),
             ("block_size", config.block_size is None or metal),
@@ -282,9 +349,17 @@ def moe_settings_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]
             f"does not support {', '.join(unsupported)}.",
             remediation="Remove these settings: MoE training quantizes the "
             "experts to NF4, streams them per expert and trains native LoRA on "
-            "every expert projection.",
+            "every expert projection and, unless lora_target_modules says otherwise, on the "
+            "attention, linear-attention, hyper-connection and shared-expert linears.",
         )
     return None
+
+
+#: What a MoE run's lora_target_modules may say (poros.moe.adapters.layer_targets).
+MOE_TARGETS_FIX = ("Leave lora_target_modules unset (the experts, attention, linear attention, "
+                   "hyper-connections and shared expert), set it to experts for the experts "
+                   "alone, or list the layers' linears to adapt beside the experts (e.g. "
+                   "[q_proj, k_proj, v_proj, o_proj]).")
 
 
 def moe_on_cuda(config: Any, *, check_fit: bool = True, check_host_ram: bool = True,
@@ -319,16 +394,25 @@ def store_room(config: Any, model_config: Optional[dict]) -> None:
     if config.store != "ssd" or not config.store_path:
         return
     from poros.moe.load import sss_file_path
+    from poros.plan.estimate import dense_store_bytes
+    from poros.sss.dense import dense_file_path
     from poros.sss.format import ALIGNMENT, HEADER_NBYTES
 
     target = sss_file_path(config.store_path, config.model_name_or_path)
     from poros.moe.inkling2.formats import expected
 
     sizes = _sizes(model_config, expected(config, model_config)[0])
-    if target.exists() or sizes is None or not sizes.experts_nf4:
+    if sizes is not None and not sizes.experts_nf4:  # a dense model: its layers in NF4
+        target = dense_file_path(config.store_path, config.model_name_or_path)
+        need = dense_store_bytes(sizes)
+        what = "frozen layers"
+    else:
+        what = "experts"
+    if (target.exists() and _built_here(target)) or sizes is None:
         return
-    slab = -(-sizes.experts_nf4 // sizes.expert_slabs)  # one (layer, expert) in NF4
-    need = HEADER_NBYTES + sizes.expert_slabs * (-(-slab // ALIGNMENT) * ALIGNMENT)
+    if sizes.experts_nf4:
+        slab = -(-sizes.experts_nf4 // sizes.expert_slabs)  # one (layer, expert) in NF4
+        need = HEADER_NBYTES + sizes.expert_slabs * (-(-slab // ALIGNMENT) * ALIGNMENT)
     probe = target.parent
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
@@ -336,5 +420,5 @@ def store_room(config: Any, model_config: Optional[dict]) -> None:
     if need > free:
         raise PorosDiskError(
             f"The SSD store needs {need / 2**30:.1f} GiB at {target.parent} for "
-            f"{config.model_name_or_path}'s experts in NF4: {free / 2**30:.1f} GiB free.",
+            f"{config.model_name_or_path}'s {what} in NF4: {free / 2**30:.1f} GiB free.",
             remediation="Free some space there, or name another store_path (a local SSD).")

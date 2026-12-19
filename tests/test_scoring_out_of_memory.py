@@ -4,6 +4,8 @@ batch and the length, never a shorter held-out file. The error is forced with a 
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from tests.test_classic_evals import _held, _rows, _trainer
@@ -69,7 +71,10 @@ def test_a_recipes_run_says_it_the_same_way(ml, tmp_path, monkeypatch):
     said = _said(caught.value)
     assert "while scoring the held-out rows" in said
     assert "here 1 row of up to" in said and "A shorter held-out file" in said
-    assert caught.value.info.fix.get("max_seq_length")  # one row: the length is what to lower
+    # one row: the length is what to lower, and only ever to a shorter one than the row's
+    length = int(re.search(r"of up to (\d+) tokens", said)[1])
+    shorter = max(128, length // 2)
+    assert caught.value.info.fix.get("max_seq_length") == (shorter if shorter < length else None)
 
 
 def test_an_error_that_is_not_out_of_memory_is_left_as_it_is(ml, tmp_path, monkeypatch):

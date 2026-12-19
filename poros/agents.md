@@ -25,6 +25,9 @@ settings after flags as `key=value`: `learning_rate=1e-5`, `save_steps=50`, `dpo
 Data format selects the objective: chats (`{"messages": [...]}`) train SFT; pairs (`prompt`,
 `chosen`, `rejected`) train DPO, or `--recipe ipo|kto|orpo|simpo`. `--from RUN` starts from a
 finished run's adapter (DPO after SFT). Defaults are certified settings; keep them unless asked.
+NVIDIA MoE LoRA defaults to experts, attention, linear attention, Qwen4 hyper-connections, shared
+expert, dense MLP (routers frozen). `lora_target_modules=experts` trains experts only. Inkling 2
+Mini: experts and attention. Mac: other MoEs, experts only.
 
 ## Models and readiness
 
@@ -58,3 +61,12 @@ More: `poros agents <command> --help`, `poros agents schema NAME` (field meaning
 docs via `poros agents docs [TOPIC [WORDS]]`: `docs reference` is the full guide
 (`docs reference did it learn`, `docs reference on a mac`), `docs cli after training`,
 `docs models any other model`.
+
+## Media
+
+`poros agents media models [audio|visual]` lists media models and lab stages. Train with
+`poros agents media train sdxl --data images.jsonl -o run` (or `voxcpm2`, `wan-t2v`), then
+render with `poros agents media sample run --prompt "..." -o out.png`. A first run that needs
+packages exits 2 with the command to run with `--yes`.
+`poros agents media repair SAMPLE --criteria rule.json` scores an output.
+Media runs in the foreground. Use a new output directory per job.

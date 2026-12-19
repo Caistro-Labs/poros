@@ -211,7 +211,7 @@ CELL_KEY = {"model": MODEL, "gpu": "RTX 4090", "quantization": "nf4", "seq_len":
             "batch": 1, "grad_accum": 8, "lora_rank": 16, "lora_dropout": 0.0, "selfcheck": False,
             "entry": "moe", "path": "sequential", "moe_compute": "fused", "fused_compute": False,
             "offload": False, "host_inputs": False, "attention": "math", "loss": "chunked",
-            "head": "full", "pair": False, "looped_attention": "fused"}
+            "head": "full", "pair": False, "looped_attention": "fused", "state": "device"}
 CELL_NULL = ["block_size", "load_strategy", "expert_cache", "dequant_cache"]
 FIELDS = ("peak_vram_allocated", "peak_vram_reserved", "peak_host_ram", "s_per_step")
 LOOP = {"start": 6, "end": 18, "passes": 3, "gate_rank": 64}

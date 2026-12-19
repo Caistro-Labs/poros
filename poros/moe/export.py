@@ -1,4 +1,5 @@
-"""Merged export for ``poros.moe``: the LoRA folded into the experts one at a time.
+"""Merged export for ``poros.moe``: the LoRA folded into the experts one at a time, and into
+the decoder layers' other adapted linears (``poros.moe.adapters``).
 
 A MoE checkpoint is mostly experts. This merge walks the base checkpoint's
 safetensors shards on CPU, one tensor at a time, through the reader and
@@ -7,7 +8,9 @@ expert tensors plus the adapter. Each expert tensor becomes the weight
 training saw (its NF4 round trip through ``poros.moe.quant``, with gate and
 up fused as the loader fuses them) plus its LoRA delta ``scaling * B @ A``,
 added in fp32 and rounded once to the checkpoint dtype, the rule dense
-export follows too. Every other tensor is copied unchanged (the MoE load
+export follows too. An adapted non-expert linear is its weight in the training dtype (the MoE
+load keeps those unquantized) plus its delta, by the same rule. Every other tensor is copied
+unchanged (the MoE load
 keeps them unquantized), and the output keeps the base's tensor names,
 shards and index, so it loads wherever the base model does.
 """
@@ -79,6 +82,18 @@ def _merge(
     return merge_weight(seen, a, b, scaling, weight.dtype)
 
 
+def _model_names(config: Any):
+    """Checkpoint name -> the name the model has it under, as the loader maps it (a wrapped
+    family's checkpoint names its decoder otherwise), from the model's skeleton."""
+    from accelerate import init_empty_weights
+    from transformers import AutoModelForCausalLM
+
+    from poros.train.streamed_load import _key_remapper
+
+    with torch.random.fork_rng(devices=[]), init_empty_weights(include_buffers=False):
+        return _key_remapper(AutoModelForCausalLM.from_config(config))
+
+
 def _fused_in(names, config: Any, layers: set[str]) -> dict[str, tuple[str, tuple[str, str]]]:
     """Each fused expert tensor the model reads -> its block and its LoRA factors. A draft head may
     hold others, and a checkpoint its own prefix, so the model's skeleton names them."""
@@ -129,9 +144,13 @@ def export_merged(
     arch = MoeArch.from_config(config)
     layers = [arch.block_module(i) for i in arch.moe_layer_indices]
     expected = {f"{layer}.adapter.{factor}" for layer in layers for factor in _FACTORS}
+    # the decoder layers' other adapted linears (poros.moe.adapters), each a lora_A and lora_B
+    linears = {k.removesuffix(".lora_A") for k in adapter.keys() - expected
+               if k.endswith(".lora_A")}
+    expected |= {f"{m}.{f}" for m in linears for f in ("lora_A", "lora_B")}
     if adapter.keys() != expected:
         raise ValueError(
-            f"the adapter does not match {model_name_or_path}'s expert LoRA: missing "
+            f"the adapter does not match {model_name_or_path}'s LoRA: missing "
             f"{sorted(expected - adapter.keys())[:3]}, unexpected "
             f"{sorted(adapter.keys() - expected)[:3]}"
         )
@@ -159,7 +178,19 @@ def export_merged(
         a, b = (adapter[f"{layer}.adapter.{f}"][expert] for f in _FACTORS[:2])
         return _merge(fused, a, b, scaling, dtype).split(len(gate))
 
+    model_name = _model_names(config) if linears else None
+    merged: set[str] = set()
+
     def transform(name: str) -> Optional[torch.Tensor]:
+        # an expert is never an adapted linear (and its per-expert names are not renamed)
+        expert = name in fused or _EXPERT_KEY.match(name) is not None
+        module = (model_name(name).removesuffix(".weight") if model_name and not expert
+                  else None)
+        if module in linears:  # an adapted linear: the weight training saw plus its delta
+            merged.add(module)
+            weight = reader.get(name)
+            return merge_weight(weight.to(dtype), adapter[f"{module}.lora_A"],
+                                adapter[f"{module}.lora_B"], scaling, weight.dtype)
         if name in fused:
             layer, proj = fused[name]
             a, b = (adapter[f"{layer}.adapter.{f}"] for f in proj)
@@ -179,4 +210,8 @@ def export_merged(
 
     with staged_output(output_dir) as stage:
         write_rewritten(reader, str(stage), transform)
+        if merged != linears:  # an adapted linear the checkpoint does not hold: nothing lands
+            raise ValueError(
+                f"the adapter does not match {model_name_or_path}: no weight in its checkpoint "
+                f"for {sorted(linears - merged)[:3]}")
         copy_base_files(source, stage)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Optional
 
 import pytest
@@ -107,7 +108,10 @@ def test_a_config_runs_ctrl_c_names_its_own_resume_command(home, capsys, monkeyp
     assert res.exit_code == 130, res.output
     assert "Stopped after 7 steps" in res.output
     assert "checkpoint-5" in res.output and "it holds 6 steps" in res.output
-    assert "--resume-from latest" in res.output and "no checkpoint" not in res.output
+    # the command as it pastes: a long temp path wraps it with shell continuations (the width
+    # is capped at components.CAP whatever the terminal), which join it back
+    pasted = re.sub(r" \\\n\s+", " ", res.output)
+    assert "--resume-from latest" in pasted and "no checkpoint" not in res.output
 
 
 # ── one convention for a step on screen ─────────────────────────────────────────────────────────

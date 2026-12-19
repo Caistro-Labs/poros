@@ -71,6 +71,11 @@ def test_a_pairs_runs_learned_says_how_many_pairs_could_count(home):
 # Short Mac runs keep only their end
 
 
+# what the plan says a short run keeps: its end, and a save when it is stopped, never on Ctrl-C
+STOP = "only at its end, or on poros runs stop or poros jobs cancel, not on Ctrl-C: "
+AGENT_STOP = "only at its end, or on poros agents run stop, not on Ctrl-C: "  # an agent's command
+
+
 def test_the_plan_says_which_checkpoints_a_run_keeps(home):
     """A 284-step run on a Mac, whose table row saves every 1000, kept only its end: the plan says
     so, and how to set it."""
@@ -83,27 +88,27 @@ def test_the_plan_says_which_checkpoints_a_run_keeps(home):
                model="Qwen/Qwen2.5-0.5B-Instruct")
     mac = plan_said(Bag(config={}, preset={"save_steps": 1000}, **run))
     assert (mac["save_steps"], mac["keeps"]) == (1000, (
-        "only at its end (and at a stop): it saves every 1,000 steps and runs 284; save_steps=N "
-        "sets it"))
+        STOP + "it saves every 1,000 steps and runs 284; save_steps=N sets it"))
     off = plan_said(Bag(config={"save_steps": "0"}, preset={"save_steps": 1000}, **run))
-    assert off["keeps"] == ("only at its end (and at a stop): save_steps=0 saves none between; "
-                            "save_steps=N sets it")
+    assert off["keeps"] == STOP + "save_steps=0 saves none between; save_steps=N sets it"
     _chats(home / "work" / "d.jsonl", 200)
     # a CUDA card's run, simulated: on a Mac its presets are the Mac's (one row a step, no
     # accumulation), so 200 rows are 380 steps there, not 48
     if sys.platform != "darwin":
         cuda = _agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl")["plan"]
         assert (cuda["steps"], cuda["save_steps"]) == (48, 500)
-        assert cuda["keeps"].startswith("only at its end (and at a stop): it saves every 500 steps")
+        assert cuda["keeps"].startswith(AGENT_STOP + "it saves every 500 steps")
         mine = _agent("train", "qwen2.5-0.5b-instruct", "--data", "d.jsonl",
                       "save_steps=10")["plan"]
         assert (mine["save_steps"], mine["keeps"]) == (10, (  # 5 saves, and 3 kept on disk
-            "every 10 steps, at a stop and at its end, the newest 3 kept (save_total_limit=N); "
-            "save_steps=N sets it"))
+            "every 10 steps, at its end, and on poros agents run stop, not on "
+            "Ctrl-C, the newest 3 kept (save_total_limit=N); save_steps=N sets it"))
     from poros.cli.verbs.train_run import keeps
 
-    assert keeps(10, 48, 0) == "every 10 steps, at a stop and at its end; save_steps=N sets it"
-    assert keeps(50, 120, 3) == "every 50 steps, at a stop and at its end; save_steps=N sets it"
+    usual = ("every {} steps, at its end, and on poros runs stop or poros jobs cancel, not on "
+             "Ctrl-C; save_steps=N sets it")
+    assert keeps(10, 48, 0) == usual.format(10)
+    assert keeps(50, 120, 3) == usual.format(50)
 
 
 def test_the_guide_says_when_a_run_saves_on_both_platforms_and_how_to_set_it():

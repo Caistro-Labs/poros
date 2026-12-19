@@ -80,6 +80,15 @@ _TOP = {
     "updated": _date_rule,
 }
 SHARED_ONLY = ("title", "about", "by", "updated")
+_TARGET = re.compile(r"[\w.-]{1,64}")
+
+
+def _targets(names: Any) -> bool:
+    """lora_target_modules as a recipe may hold it: experts, or up to 64 module names."""
+    return isinstance(names, list) and 0 < len(names) <= 64 and all(
+        isinstance(n, str) and _TARGET.fullmatch(n) is not None for n in names)
+
+
 SETTINGS = {
     "max_seq_length": (1, 1 << 20),
     "max_steps": (1, 10**8),
@@ -105,6 +114,9 @@ SETTINGS = {
     # a MoE model's device expert cache, GiB: a set one is the same size on every card
     "moe_expert_cache_gib": (0.0, 1024.0),
     "train_on": ("answers", "last", "all"),
+    # the linears a run adapts: experts (a MoE model's alone), or module names; and precision
+    "lora_target_modules": lambda v: _targets(v.split(",") if isinstance(v, str) else v),
+    "precision": ("full", "fast"),
     "dpo_beta": (1e-6, 1e3),
     "eval_split": (0.0, 0.49),
     "eval_rows": (0, 10**6),
@@ -299,6 +311,11 @@ def from_run(model: str, told: Mapping[str, Any], receipt: Mapping[str, Any],
         raise ValueError("It trained with a loop file of yours, and a recipe uses a built-in loop.")
     data = {"convertible": "qa", "chats": "chats", "pairs": "pairs", "text": "text"}.get(shape)
     config = receipt.get("config") or {}
+    if "lora_target_modules" in told:  # as train read it: [q_proj,v_proj] is two names
+        from poros.core.config import PorosConfig
+
+        told = {**told, "lora_target_modules": PorosConfig._split_names(
+            told["lora_target_modules"])}
     fields: Dict[str, Any] = {
         "model": model,
         "data": data or ("any" if loop == "sft" else "pairs"),

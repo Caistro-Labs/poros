@@ -143,9 +143,12 @@ def test_the_choice_says_which_set_it():
         "kernel", core.LINEAR_ATTENTION_SET_FIELD.format(mode="kernel"), True)
     by_env = core.linear_attention_choice(_cfg(), forced="kernel", **cuda)
     assert by_env.reason == core.LINEAR_ATTENTION_SET.format(mode="kernel")  # as before
-    unset = core.linear_attention_choice(_cfg(), forced=None, **cuda)
+    unset = core.linear_attention_choice(_cfg(), forced=None, **cuda)  # 1.0.5: the default
     assert (unset.mode, unset.reason, unset.forced) == (
-        "reference", core.LINEAR_ATTENTION_UNSET, False)
+        "kernel", core.LINEAR_ATTENTION_DEFAULT, False)
+    no_gpu = core.linear_attention_choice(_cfg(), forced=None, model_type="qwen3_5", cuda=False)
+    assert (no_gpu.mode, no_gpu.reason, no_gpu.forced) == (
+        "reference", core.LINEAR_ATTENTION_NO_CUDA, False)
     moe = core.linear_attention_choice(_cfg(linear_attention="kernel"), forced="kernel",
                                        model_type="qwen3_5_moe", cuda=True)
     assert moe.mode == "reference" and moe.reason == core.LINEAR_ATTENTION_MOE_ONLY

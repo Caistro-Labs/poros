@@ -414,12 +414,6 @@ def shorter_that_fits(seq_len: int, floor: int, plan: Callable[[int], Any]) -> O
     (length, that plan), or None. The device-independent half of every "what fits"
     (``poros train``'s question on CUDA and on a Mac); ``plan`` holds the rest of the run's
     settings."""
-    from poros.plan.make import over_card
-
-    def runs_unasked(q: Any) -> bool:  # poros train asks before an estimate past a card too
-        unified = q.gpu is not None and getattr(q.gpu, "unified", False)
-        return q.fits is not False and not (q.fits is None and not unified and over_card(q))
-
     seq = seq_len // 2
     while seq >= floor:
         q = plan(seq)
@@ -429,10 +423,13 @@ def shorter_that_fits(seq_len: int, floor: int, plan: Callable[[int], Any]) -> O
     return None
 
 
-def fits_said(flag: str, value: Any, q: Any) -> str:
-    """``shorter_that_fits``'s answer in words: "--seq-len 2048 is not refused", what the check
-    knows (never that it fits: only a certified run says that)."""
-    return f"{flag} {value} is not refused"
+def runs_unasked(q: Any) -> bool:
+    """Whether ``poros train`` starts plan ``q`` without asking: the check neither refuses it
+    nor, on a card, puts it past the card by an estimate."""
+    from poros.plan.make import over_card
+
+    unified = q.gpu is not None and getattr(q.gpu, "unified", False)
+    return q.fits is not False and not (q.fits is None and not unified and over_card(q))
 
 
 def disk_refusal(size: Optional[tuple]) -> Optional[Refusal]:

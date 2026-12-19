@@ -30,9 +30,13 @@ RNG discipline.
 
 from __future__ import annotations
 
+import functools
 import os
+import threading
 from collections import OrderedDict, deque
 from collections.abc import Sequence
+from itertools import groupby
+from operator import itemgetter
 
 import torch
 
@@ -61,6 +65,12 @@ COPY_AHEAD_LOOPED = 2
 #: off (for measurements). A residency asked for none runs unbounded, the variable set or not, as
 #: released.
 COPY_AHEAD_ENV = "POROS_MOE_COPY_AHEAD"
+#: ``boundary_room``: whole layers at most, and the bytes left for the optimizer step's and the
+#: next forward's first transients beside them
+BOUNDARY_LAYERS = 6
+BOUNDARY_ALLOWANCE = 1 << 30
+#: ``POROS_MOE_BOUNDARY_PREFETCH=0`` turns the copies at an update's end off (for measurements)
+BOUNDARY_ENV = "POROS_MOE_BOUNDARY_PREFETCH"
 
 
 def copy_ahead_bound(asked: int) -> int:
@@ -77,6 +87,17 @@ def copy_ahead_bound(asked: int) -> int:
         except ValueError:
             pass
     return asked
+
+
+def _locked(method):
+    """``method`` under the residency's lock: a backward on a worker thread
+    (poros.train.block_major._backward_overlapped) and the host's rematerialization may both ask
+    for slabs."""
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return call
 
 
 def _capturing(device: torch.device) -> bool:
@@ -253,11 +274,9 @@ class _TransferEngine:
         default = torch.cuda.default_stream(self._device)
         if compute != default:
             buf.record_stream(default)
-        views, start = [], 0
-        for key, slab in run:
-            views.append(buf[start:start + slab.numel()])
-            self._events[key] = event
-            start += slab.numel()
+        # one call for the run's views (a slice each, as before): a layer's 256 slabs
+        views = list(buf.split([slab.numel() for _, slab in run]))
+        self._events.update(dict.fromkeys((key for key, _ in run), event))
         return views
 
     def _transfer_source_run(self, run, nbytes: Sequence[int]) -> list[torch.Tensor]:
@@ -290,6 +309,19 @@ class _TransferEngine:
         event = self._events.pop(key, None)
         if event is not None:
             stream = torch.cuda.current_stream(self._device)
+            if self._waited != (event, stream):
+                stream.wait_event(event)
+                self._waited = (event, stream)
+
+    def wait_keys(self, keys: Sequence[ExpertKey]) -> None:
+        """``wait`` for each of ``keys`` in order, the current stream looked up once (a layer's
+        keys share their run's event: one wait)."""
+        events = self._events
+        pending = [e for e in map(events.pop, keys, [None] * len(keys)) if e is not None]
+        if not pending:
+            return
+        stream = torch.cuda.current_stream(self._device)
+        for event in dict.fromkeys(pending):  # each distinct event once, in order
             if self._waited != (event, stream):
                 stream.wait_event(event)
                 self._waited = (event, stream)
@@ -341,6 +373,7 @@ class ExpertBlockManager(ExpertResidency):
     ) -> None:
         if look_ahead < 0:
             raise ValueError(f"look_ahead must be >= 0, got {look_ahead}")
+        self._lock = threading.RLock()
         self._store = store
         self._streamed = bool(streamed)
         self._capacity = int(capacity_bytes)
@@ -358,6 +391,7 @@ class ExpertBlockManager(ExpertResidency):
         self._run_of: dict[ExpertKey, tuple[ExpertKey, ...]] = {}
         # layers whose slices stay once resident (set_sticky); the others cycle through the rest
         self._sticky: frozenset[int] = frozenset()
+        self._whole_nbytes: dict[int, int] = {}  # a whole layer's slab bytes (_nbytes)
         self._bytes_transferred = 0
         if not self._streamed:
             layout = store.layout
@@ -375,6 +409,15 @@ class ExpertBlockManager(ExpertResidency):
                     f"{self._capacity}. Raise capacity_bytes or use streamed=True."
                 )
 
+    def __getstate__(self) -> dict:
+        state = dict(self.__dict__)
+        state.pop("_lock", None)  # a lock is per process: a copy makes its own
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
     @property
     def copy_ahead(self) -> int:
         """The bulk copies the host may queue ahead of the compute stream (0: no bound)."""
@@ -386,6 +429,7 @@ class ExpertBlockManager(ExpertResidency):
         a residency without a CUDA copy stream runs unbounded (``copy_ahead`` reads 0)."""
         self._engine.set_copy_ahead(copy_ahead)
 
+    @_locked
     def ensure(self, keys: Sequence[ExpertKey]) -> None:
         """Block until every requested key is resident on the compute device.
 
@@ -398,8 +442,18 @@ class ExpertBlockManager(ExpertResidency):
         ordered = sorted(set(keys))
         if not ordered:
             return
+        resident = self._resident
+        if self._whole_layer_resident(ordered):
+            # every key of one layer resident (a layer's call, the common case): each moves to
+            # the LRU end in order and its copy is waited on, as _ensure_one does key by key; the
+            # look-ahead's keys are this layer's own, already moved in this order
+            move = resident.move_to_end
+            for key in ordered:
+                move(key)
+            self._engine.wait_keys(ordered)
+            return
         protected = {layer for layer, _ in ordered}
-        self._bulk([k for k in ordered if k not in self._resident], protected, required=True)
+        self._bulk([k for k in ordered if k not in resident], protected, required=True)
         for key in ordered:
             self._ensure_one(key, protected, required=True)
         if self._look_ahead:
@@ -409,6 +463,7 @@ class ExpertBlockManager(ExpertResidency):
                 for nxt in range(expert + 1, stop + 1):
                     self._ensure_one((layer, nxt), protected, required=False)
 
+    @_locked
     def set_sticky(self, layers: Sequence[int]) -> None:
         """Keep these layers' slices once resident: eviction takes the other layers' first
         (a slice that is required, or an OOM, still takes any). Spread evenly over a pass, a
@@ -426,6 +481,7 @@ class ExpertBlockManager(ExpertResidency):
         """Whether every expert slice of ``layer`` is resident (or in flight)."""
         return self._layer_keys.get(layer, 0) == self._store.layout.experts_per_layer
 
+    @_locked
     def prefetch(self, keys: Sequence[ExpertKey], keep: Sequence[int] = ()) -> bool:
         """Start moving ``keys``' slabs to the device without waiting for them.
 
@@ -439,15 +495,80 @@ class ExpertBlockManager(ExpertResidency):
             return all(k in self._resident for k in keys)
         ordered = sorted(set(keys))
         protected = {layer for layer, _ in ordered} | set(keep)
-        missing = [k for k in ordered if k not in self._resident]
-        if missing and sum(self._store.slice_nbytes(k) for k in missing) > self._room(protected):
+        resident = self._resident
+        missing = [k for k in ordered if k not in resident]
+        if missing and self._nbytes(missing) > self._room(protected):
             return False  # no room without evicting what must stay: nothing to try
         if self._bulk(missing, protected, required=False) and any(
-                k not in self._resident for k in missing):
+                k not in resident for k in missing):
             return False  # no room for the run: the experts one by one would find none either
+        if ordered and self._whole_layer_resident(ordered):
+            move = resident.move_to_end  # each moves up, as _ensure_one moves a resident key
+            for key in ordered:
+                move(key)
+            return True
         for key in ordered:
             self._ensure_one(key, protected, required=False)
-        return all(k in self._resident for k in ordered)
+        return all(k in resident for k in ordered)
+
+    @_locked
+    def prefetch_over(self, keys: Sequence[ExpertKey], keep: Sequence[int], extra: int) -> bool:
+        """``prefetch`` with the budget ``extra`` bytes larger for this call alone
+        (``boundary_room`` grants them). What it copies stays resident past the budget until
+        later requests evict down to it, least recently used first: a pass that reaches those
+        layers uses them, and the copies it would have waited on are already made. Decides when
+        bytes move, never which."""
+        saved = self._capacity
+        self._capacity = saved + max(int(extra), 0)
+        try:
+            return self.prefetch(keys, keep)
+        finally:
+            self._capacity = saved
+
+    @_locked
+    def boundary_room(self) -> int:
+        """Bytes ``prefetch_over`` may add when a backward pass ends, to start the next forward's
+        first streamed layers while the optimizer steps and the next update begins (the copy
+        engine waits there otherwise). Measured, never guessed: the room is what this run's own
+        peak (``max_memory_allocated`` and ``max_memory_reserved``) already held above what is
+        allocated now, less ``BOUNDARY_ALLOWANCE`` for the step's and the next forward's first
+        transients, in whole layers, at most ``BOUNDARY_LAYERS``. None until the budget has
+        held still through an update, and where a grant was followed by a higher peak, the
+        grants shrink by what it rose (one layer more) for the rest of the run: so the copies
+        fill only memory the run's peak already reached, and never raise it."""
+        if self._engine._stream is None or not self._streamed:
+            return 0
+        dev = self._device
+        layer = self._layer_nbytes()
+        peak = int(torch.cuda.max_memory_allocated(dev))
+        rpeak = int(torch.cuda.max_memory_reserved(dev))
+        state = getattr(self, "_boundary", None)
+        if state is None:
+            state = self._boundary = {"mark": None, "cap": BOUNDARY_LAYERS, "granted": 0}
+        mark = state["mark"]
+        state["mark"] = (peak, rpeak, self._capacity)
+        if mark is None or mark[2] != self._capacity:  # the budget moved: measure an update first
+            state["granted"] = 0
+            return 0
+        rose = max(peak - mark[0], rpeak - mark[1])
+        if rose > 0 and state["granted"]:
+            state["cap"] = max(0, state["granted"] - 1 - (rose + layer - 1) // layer)
+        room = peak - int(torch.cuda.memory_allocated(dev)) - BOUNDARY_ALLOWANCE
+        # a layer left out: a grant that made every layer resident would never be evicted down
+        missing = sum(not self.layer_resident(i) for i in range(self._store.layout.num_layers))
+        n = max(0, min(state["cap"], room // layer, missing - 1)) if layer > 0 else 0
+        state["granted"] = n
+        return n * layer
+
+    def _nbytes(self, keys: list[ExpertKey]) -> int:
+        """The slab bytes of ``keys`` (sorted, distinct); a whole layer's are summed once."""
+        layer = keys[0][0]
+        if keys[-1][0] == layer and len(keys) == self._store.layout.experts_per_layer:
+            total = self._whole_nbytes.get(layer)
+            if total is None:
+                total = self._whole_nbytes[layer] = sum(map(self._store.slice_nbytes, keys))
+            return total
+        return sum(map(self._store.slice_nbytes, keys))
 
     def _bulk(self, missing: list[ExpertKey], protected: set[int], *, required: bool) -> bool:
         """Make ``missing`` resident in as few copies as the host layout allows: one device
@@ -485,13 +606,18 @@ class ExpertBlockManager(ExpertResidency):
                     raise
                 continue  # the per-expert path makes room or fails as before
             mates = tuple(key for key, _ in run)
-            for (key, _), view, n in zip(run, views, nbytes):
-                self._run_of[key] = mates
-                self._resident[key] = view
-                self._resident_bytes += n
-                self._layer_keys[key[0]] = self._layer_keys.get(key[0], 0) + 1
-                self._layer_bytes[key[0]] = self._layer_bytes.get(key[0], 0) + n
-                self._bytes_transferred += n
+            self._run_of.update(dict.fromkeys(mates, mates))
+            self._resident.update(zip(mates, views))  # in run order, as one by one
+            self._resident_bytes += total
+            self._bytes_transferred += total
+            layer = mates[0][0]
+            if mates[-1][0] == layer and all(key[0] == layer for key in mates):
+                self._layer_keys[layer] = self._layer_keys.get(layer, 0) + len(mates)
+                self._layer_bytes[layer] = self._layer_bytes.get(layer, 0) + total
+            else:
+                for key, n in zip(mates, nbytes):
+                    self._layer_keys[key[0]] = self._layer_keys.get(key[0], 0) + 1
+                    self._layer_bytes[key[0]] = self._layer_bytes.get(key[0], 0) + n
         return True
 
     def _layer_nbytes(self) -> int:
@@ -502,6 +628,7 @@ class ExpertBlockManager(ExpertResidency):
             return int(largest)
         return self._store.layout.experts_per_layer * self._store.slice_nbytes((0, 0))
 
+    @_locked
     def resident_qbytes(self, key: ExpertKey) -> torch.Tensor:
         """The resident flat uint8 slab for ``key`` on the compute device.
 
@@ -516,6 +643,24 @@ class ExpertBlockManager(ExpertResidency):
             )
         self._engine.wait(key)
         return slab
+
+    @_locked
+    def resident_slabs(self, keys: Sequence[ExpertKey]) -> list[torch.Tensor]:
+        """``resident_qbytes`` of each of ``keys``, in order, with one pass of waits."""
+        resident = self._resident
+        try:
+            slabs = [resident[key] for key in keys]
+        except KeyError:
+            missing = next(k for k in keys if k not in resident)
+            return [self.resident_qbytes(missing)]  # raises: not resident
+        self._engine.wait_keys(keys)
+        return slabs
+
+    def _whole_layer_resident(self, ordered: list[ExpertKey]) -> bool:
+        """Whether ``ordered`` (sorted, distinct) is one layer's every expert, all resident."""
+        layer = ordered[0][0]
+        return (ordered[-1][0] == layer and len(ordered) == self._store.layout.experts_per_layer
+                and self._layer_keys.get(layer, 0) == len(ordered))
 
     @property
     def bytes_transferred(self) -> int:
@@ -561,6 +706,7 @@ class ExpertBlockManager(ExpertResidency):
         if required:
             self._engine.wait(key)
 
+    @_locked
     def shrink_to_floor(self) -> int:
         """Give back everything above the configured budget: evict LRU slices down to it, drop
         the sticky set, and return the memory to the driver. Between passes only (no layer is
@@ -619,20 +765,31 @@ class ExpertBlockManager(ExpertResidency):
                     victims.append(mate)
                     freed += self._resident[mate].numel()
 
-        for k in self._resident:
+        # the LRU order a layer's run of keys at a time (groupby walks the keys in C): a layer
+        # passed over is skipped whole, not key by key (a cache of Qwen4-35B-A3B's layers holds
+        # thousands of keys, most of them protected or sticky); the victims are the same
+        for layer, keys in groupby(self._resident, key=itemgetter(0)):
             if freed >= need:
                 break
-            if k[0] in protected or k[0] in self._sticky or k in chosen or (
-                    not runs and k in self._run_of):
+            if layer in protected or layer in self._sticky:
                 continue
-            take(k)
-        if freed < need and required and self._sticky:  # a required slice takes sticky ones too
-            for k in self._resident:
+            for k in keys:
                 if freed >= need:
                     break
-                if k[0] in protected or k in chosen:
+                if k in chosen or (not runs and k in self._run_of):
                     continue
                 take(k)
+        if freed < need and required and self._sticky:  # a required slice takes sticky ones too
+            for layer, keys in groupby(self._resident, key=itemgetter(0)):
+                if freed >= need:
+                    break
+                if layer in protected:
+                    continue
+                for k in keys:
+                    if freed >= need:
+                        break
+                    if k not in chosen:
+                        take(k)
         if freed < need:
             if not required:
                 return False
@@ -643,14 +800,28 @@ class ExpertBlockManager(ExpertResidency):
                 f"({self._resident_bytes} B resident, slice needs {nbytes} B). "
                 "Raise capacity_bytes: a layer's full slice set must be resident at once."
             )
-        for victim in victims:
-            self._evict(victim)
+        self._evict_many(victims)
         return True
 
     def _mates(self, key: ExpertKey) -> tuple[ExpertKey, ...]:
         """``key`` and, for a bulk run's key, the run's other keys still resident."""
         run = self._run_of.get(key)
         return (key,) if run is None else tuple(k for k in run if k in self._resident)
+
+    def _evict_many(self, victims: list[ExpertKey]) -> int:
+        """``_evict`` each of ``victims`` in order; the bytes they held."""
+        resident, run_of, events = self._resident, self._run_of, self._engine._events
+        layer_keys, layer_bytes = self._layer_keys, self._layer_bytes
+        freed = 0
+        for victim in victims:
+            n = resident.pop(victim).numel()
+            run_of.pop(victim, None)
+            layer_keys[victim[0]] -= 1
+            layer_bytes[victim[0]] -= n
+            events.pop(victim, None)  # the engine's discard
+            freed += n
+        self._resident_bytes -= freed
+        return freed
 
     def _evict(self, victim: ExpertKey) -> int:
         """Drop ``victim``'s slab and its accounting; the bytes it held."""

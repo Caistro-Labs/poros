@@ -273,8 +273,12 @@ def _more_options(values: Dict[str, Value], a=None, ctx=None) -> Callable[[], Li
     def opts() -> List[Option]:
         out = [Option(k, label, about, sets="", group=group, now=now)
                for k, label, group, about, now in FLAG_ROWS if k not in values]
+        from poros.moe.carried import declares_visits
+
+        # a looped decoder (Inkling 2 Mini) takes no lora_target_modules: no row offers one
+        looped = declares_visits(getattr(getattr(a, "plan", None), "model_type", None))
         for n, f in config_fields(ctx).items():
-            if f"{n}=" in values or f"{n}=" in OWN_ROWS:
+            if f"{n}=" in values or f"{n}=" in OWN_ROWS or (looped and n == "lora_target_modules"):
                 continue
             st = setting(n, f.description or "")
             now = _now(n, f, a, values)
@@ -313,6 +317,9 @@ def _setting_rows(values: Dict[str, Value], a=None, ctx=None) -> List[Field]:
         words = _choices(f) if f is not None else None
         now = _now(name, f, a, {}) if f is not None else ""
         picks = list(st.choices) or [(w, "") for w in (words or ())]
+        moe = getattr(getattr(a, "plan", None), "entry", "") == "moe"
+        if name == "lora_target_modules" and moe:  # all-linear is refused there
+            picks = [("", "the experts and the layers' linears"), ("experts", "the experts alone")]
         if picks and now not in [v for v, _ in picks]:
             picks.insert(0, (now, ""))
         v = values[key]
@@ -534,34 +541,28 @@ def _disk_rows(a, values: Dict[str, Value]) -> List[Field]:
 
 
 def _store_rows(a, values: Dict[str, Value], ctx: Context) -> List[Field]:
-    """Where a MoE model's experts live: RAM, or streamed from a file on an SSD.
-    A dense model's row says it trains from RAM: the choice is always in view."""
+    """Where the frozen weights live (a MoE model's experts, a dense model's layers): RAM, or
+    streamed from a file on an SSD. The choice is always in view."""
     if ctx.unified:
         return _disk_rows(a, values)
     if a is None or a.plan is None:
         return []
-    if a.plan.entry != "moe" and values.get("--store") in (None, "", "ram"):  # no experts here
-        return [Field(
-            "--store", "experts", value=values.get("--store") or None, shown="in RAM", quiet=True,
-            source="dense model: SSD streaming is for MoE",
-            options=lambda: [Option(None, "in RAM", "dense models train from RAM")],
-            hint="only a MoE model's experts stream from an SSD",
-        )]
+    what = "experts" if a.plan.entry == "moe" else "layers"
     ssd = a.config.get("store") == "ssd"
     where = str(a.config.get("store_path") or "")
     home = str(Path.home())
     where = "~" + where[len(home):] if where.startswith(home) else where
-    short = a.plan.host_fits is False  # the run's own check: its experts would not fit host RAM
+    short = a.plan.host_fits is False  # the run's own check: its weights would not fit host RAM
     if ssd:
         said = f"streams a .sss file · {where}"
     elif short:
-        said = "not enough host RAM for the experts: use SSD"
+        said = f"not enough host RAM for the {what}: use SSD"
     else:
-        said = "every expert in host RAM"
+        said = f"every {what[:-1]} in host RAM"
     return [Field(
-        "--store", "experts", value=values.get("--store"), free=True,
+        "--store", what, value=values.get("--store"), free=True,
         shown="from SSD" if ssd else "in RAM", source=said, quiet=not values.get("--store"),
-        options=lambda: [Option(None, "in RAM", "fastest · every expert in host RAM"),
+        options=lambda: [Option(None, "in RAM", f"fastest · every {what[:-1]} in host RAM"),
                          Option("ssd", "from SSD", "less host RAM · streams a .sss file")],
         check=_store_check,
         hint="in RAM, from SSD, or type a folder on a fast SSD for the .sss file",

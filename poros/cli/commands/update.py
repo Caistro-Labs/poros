@@ -138,24 +138,54 @@ def notice() -> None:
         term.err([[S(said, "dm")]])
 
 
-def upgrade_command() -> list[str]:
-    """The upgrade for how this Poros was installed: a uv tool, a pipx venv, else this Python's
-    pip."""
+def _installed_by() -> str:
+    """How this Poros was installed: "uv tool", "pipx", "pip", or "uv" (a venv uv made, with no
+    pip)."""
     home = Path(sys.prefix)
     where = (home.parent.parent.name, home.parent.name, home.name)
     if where == ("uv", "tools", "poros-train"):
-        return ["uv", "tool", "upgrade", "poros-train"]
+        return "uv tool"
     if where == ("pipx", "venvs", "poros-train"):
+        return "pipx"
+    import importlib.util
+
+    return "uv" if importlib.util.find_spec("pip") is None else "pip"
+
+
+def upgrade_command() -> list[str]:
+    """The upgrade for how this Poros was installed: a uv tool, a pipx venv, this Python's pip,
+    else (a venv uv made, with no pip) uv's."""
+    by = _installed_by()
+    if by == "uv tool":
+        return ["uv", "tool", "upgrade", "poros-train"]
+    if by == "pipx":
         return ["pipx", "upgrade", "poros-train"]
+    if by == "uv":  # a `uv venv` has no pip: uv installs into it
+        return ["uv", "pip", "install", "-U", "--python", sys.executable, "poros-train"]
     return [sys.executable, "-P", "-m", "pip", "install", "-U", "poros-train"]
 
 
-def _upgrade(argv: list[str]) -> int:
-    """Runs the upgrade, its output shown line by line as it comes; its exit code."""
+def install_command(packages: list[str], index: Optional[str] = None) -> list[str]:
+    """The install of ``packages`` into the environment this Poros runs in, by the tool that
+    installed it (``upgrade_command``'s): a uv tool's environment and a uv venv by uv's pip.
+    ``index``: an extra package index, looked in first (PyTorch's, for a build of its own)."""
+    extra = ["--extra-index-url", index] if index else []
+    by = _installed_by()
+    if by in ("uv tool", "uv"):  # uv, as pip: each package's newest from either index (uv would
+        # take an old certifi from PyTorch's otherwise)
+        best = ["--index-strategy", "unsafe-best-match"] if index else []
+        return ["uv", "pip", "install", "--python", sys.executable, *extra, *best, *packages]
+    if by == "pipx":
+        return ["pipx", "runpip", "poros-train", "install", *extra, *packages]
+    return [sys.executable, "-P", "-m", "pip", "install", *extra, *packages]
+
+
+def stream(argv: list[str], title: str) -> int:
+    """Runs ``argv``, its output shown line by line as it comes; its exit code."""
     from poros.cli.ui import live, screens, term  # noqa: F401 (loaded before pip replaces them)
 
     t = term.get()
-    t.print([c.event("Updating", shlex.join(argv))])
+    t.print([c.event(title, shlex.join(argv))])
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, text=True, errors="replace")
@@ -165,6 +195,10 @@ def _upgrade(argv: list[str]) -> int:
         for line in proc.stdout:
             t.print([c.rail(S(line.rstrip(), "dm"))])
     return proc.returncode
+
+
+def _upgrade(argv: list[str]) -> int:
+    return stream(argv, "Updating")
 
 
 def run(*, yes: bool, check: bool = False) -> UpdateOutput:
@@ -177,6 +211,9 @@ def run(*, yes: bool, check: bool = False) -> UpdateOutput:
                         context=["try again when online"])
     _keep(checked_at=time.time(), latest=latest, noticed_at=time.time())
     said = UpdateOutput(from_=__version__, to=latest, command=command)
+    if newer(__version__, latest):  # a release PyPI does not have yet: never a downgrade
+        said = said.model_copy(update={"command": "", "note": f"Poros {__version__} is newer "
+                                       f"than PyPI's latest release, {latest}: nothing to do"})
     if check:
         return said
     if not newer(latest, __version__):
@@ -205,9 +242,12 @@ def run(*, yes: bool, check: bool = False) -> UpdateOutput:
 
 
 def view(r: UpdateOutput, w: int) -> list[Line]:
-    if r.ok is None:  # --check
-        rows = (("installed", r.from_), ("latest", r.to), ("command", r.command))
+    if r.ok is None:  # --check: the upgrade command only where there is one to run
+        rows = (("installed", r.from_), ("latest", r.to),
+                *((("command", r.command),) if newer(r.to, r.from_) else ()))
         return [c.rail(S(k.ljust(10), "dm"), S(v, "tx")) for k, v in rows]
+    if r.note:
+        return [c.event("Up to date", r.note)]
     if not newer(r.to, r.from_):
         return [c.event("Up to date", f"Poros {r.from_}", f"the latest release is {r.to}")]
     # in the session the old code stays loaded until it starts again

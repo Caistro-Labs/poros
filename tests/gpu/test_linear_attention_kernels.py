@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 
 import pytest
@@ -727,3 +728,140 @@ def test_gpu_install_kernel_and_uninstall(level):
 
     assert la.uninstall(model) is True
     assert la.uninstall(model) is False
+
+
+@pytest.mark.parametrize("B,T", [(1, 600), (2, 450), (4, 300)])
+def test_the_default_window_widens_for_few_rows_and_changes_no_bit(B, T):
+    """At the default window the kernel takes up to KERNEL_WINDOW_TOKENS tokens across the batch
+    a window (one row: 1,024): the same output, final state and every gradient, bit for bit, as
+    windows of 256 and 4,096."""
+    gen = torch.Generator(device=DEV).manual_seed(3)
+    q, k, v = (torch.randn(B, T, 4, 128, device=DEV, generator=gen) for _ in range(3))
+    g = -F.softplus(torch.randn(B, T, 4, device=DEV, generator=gen)) * 0.5
+    beta = torch.sigmoid(torch.randn(B, T, 4, device=DEV, generator=gen))
+    s0 = torch.randn(B, 4, 128, 128, device=DEV, generator=gen) * 0.1
+    up = torch.randn(B, T, 4, 128, device=DEV, generator=gen)
+
+    def run(**kw):
+        xs = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta, s0)]
+        out, fin = la.kernel_chunk_gated_delta_rule(
+            *xs[:5], initial_state=xs[5], output_final_state=True,
+            use_qk_l2norm_in_kernel=True, **kw)
+        grads = torch.autograd.grad((out * up).sum() + fin.sum(), xs)
+        return [out.detach(), fin.detach(), *grads]
+
+    default = run()
+    for w in (256, 4096):
+        assert all(torch.equal(a, b) for a, b in zip(default, run(window_size=w))), w
+
+
+@pytest.mark.parametrize("B,T,W,with_init", [(1, 2048, 1024, False), (4, 300, 256, True),
+                                             (1, 137, 64, True), (2, 450, 1024, False)])
+def test_the_backward_takes_the_forwards_states_and_gives_the_recomputes_bits(B, T, W, with_init):
+    """In a rematerialization (keeping_forward) the backward takes the windows' preparation and
+    states from its forward (kept, up to KEEP_TOKENS tokens: all of these calls') instead of
+    computing them again: the same output, final state and every gradient, bit for bit, as the
+    backward that recomputes them (and as a call outside, which keeps none), and the kept
+    buffers are gone after it."""
+    gen = torch.Generator(device=DEV).manual_seed(5)
+    q, k, v = (torch.randn(B, T, 4, 128, device=DEV, generator=gen) for _ in range(3))
+    g = -F.softplus(torch.randn(B, T, 4, device=DEV, generator=gen)) * 0.5
+    beta = torch.sigmoid(torch.randn(B, T, 4, device=DEV, generator=gen))
+    s0 = torch.randn(B, 4, 128, 128, device=DEV, generator=gen) * 0.1 if with_init else None
+    up = torch.randn(B, T, 4, 128, device=DEV, generator=gen)
+
+    def run():
+        xs = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        init = s0.clone().requires_grad_(True) if s0 is not None else None
+        with la.keeping_forward():
+            out, fin = la.kernel_chunk_gated_delta_rule(
+                *xs, initial_state=init, output_final_state=True, use_qk_l2norm_in_kernel=True,
+                window_size=W)
+        kept = out.grad_fn.kept
+        assert len(kept) == len(la._window_bounds(T, W, 64)) and all(kept)  # <= KEEP_TOKENS
+        grads = torch.autograd.grad((out * up).sum() + fin.sum(),
+                                    xs + ([init] if init is not None else []))
+        assert out.grad_fn.kept is None
+        return [out.detach(), fin.detach(), *grads]
+
+    kept = run()
+    orig = la._kernel_window_forward
+
+    def recompute(*a, keep=None, **kw):
+        return orig(*a, **kw)  # nothing kept: the backward computes the forward again
+
+    def run_recompute():
+        xs = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        init = s0.clone().requires_grad_(True) if s0 is not None else None
+        out, fin = la.kernel_chunk_gated_delta_rule(
+            *xs, initial_state=init, output_final_state=True, use_qk_l2norm_in_kernel=True,
+            window_size=W)
+        assert not any(out.grad_fn.kept)
+        grads = torch.autograd.grad((out * up).sum() + fin.sum(),
+                                    xs + ([init] if init is not None else []))
+        return [out.detach(), fin.detach(), *grads]
+
+    try:
+        la._kernel_window_forward = recompute
+        want = run_recompute()
+    finally:
+        la._kernel_window_forward = orig
+    assert all(torch.equal(a, b) for a, b in zip(kept, want))
+    assert all(torch.equal(a, b) for a, b in zip(kept, run_recompute()))  # outside: none kept
+
+
+def test_a_long_call_keeps_only_its_last_windows_up_to_keep_tokens():
+    """A call longer than KEEP_TOKENS keeps only its last windows within it (what a call keeps
+    does not grow with its length), and its gradients are still the recompute's bits."""
+    gen = torch.Generator(device=DEV).manual_seed(9)
+    T = la.KEEP_TOKENS + 700
+    q, k, v = (torch.randn(1, T, 2, 128, device=DEV, generator=gen) for _ in range(3))
+    g = -F.softplus(torch.randn(1, T, 2, device=DEV, generator=gen)) * 0.5
+    beta = torch.sigmoid(torch.randn(1, T, 2, device=DEV, generator=gen))
+
+    def run(keep):
+        xs = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        with la.keeping_forward() if keep else torch.enable_grad():
+            out, _ = la.kernel_chunk_gated_delta_rule(*xs, use_qk_l2norm_in_kernel=True,
+                                                      window_size=1024)
+        bounds = la._window_bounds(T, 1024, 64)
+        kept = [bool(x) for x in out.grad_fn.kept]
+        grads = torch.autograd.grad(out.sum(), xs)
+        return kept, bounds, [out.detach(), *grads]
+
+    kept, bounds, got = run(True)
+    tokens = sum(e - s for (s, e), x in zip(bounds, kept) if x)
+    assert kept[-1] and not all(kept) and tokens <= la.KEEP_TOKENS
+    _, _, want = run(False)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+@pytest.mark.parametrize("B,T,W", [(1, 2048, 1024), (2, 300, 1024), (1, 137, 64)])
+def test_query_and_key_heads_read_in_place_give_the_repeats_bits(B, T, W):
+    """q and k of fewer heads than v (a dense Qwen3.5's 16 of 48), read by the kernel at head
+    h // 3 instead of repeat_interleave'd: the same output and every gradient, bit for bit (q's
+    and k's summed back as the repeat's backward sums them), forward and in a
+    rematerialization."""
+    gen = torch.Generator(device=DEV).manual_seed(9)
+    q, k = (torch.randn(B, T, 2, 128, device=DEV, generator=gen) for _ in range(2))
+    v = torch.randn(B, T, 6, 128, device=DEV, generator=gen)
+    g = -F.softplus(torch.randn(B, T, 6, device=DEV, generator=gen)) * 0.5
+    beta = torch.sigmoid(torch.randn(B, T, 6, device=DEV, generator=gen))
+    up = torch.randn(B, T, 6, 128, device=DEV, generator=gen)
+
+    def run(grouped, keeping):
+        xs = [t.clone().requires_grad_(True) for t in (q, k, v, g, beta)]
+        qq, kk = (xs[0], xs[1]) if grouped else (t.repeat_interleave(3, dim=2) for t in xs[:2])
+        with la.keeping_forward() if keeping else contextlib.nullcontext():
+            out, _ = la.kernel_chunk_gated_delta_rule(
+                qq, kk, *xs[2:], use_qk_l2norm_in_kernel=True, window_size=W)
+        return [out.detach(), *torch.autograd.grad((out * up).sum(), xs)]
+
+    for keeping in (False, True):
+        want = run(False, keeping)
+        got = run(True, keeping)
+        assert all(torch.equal(a, b) for a, b in zip(got, want)), keeping
+    with torch.no_grad():
+        out, _ = la.kernel_chunk_gated_delta_rule(q, k, v, g, beta, use_qk_l2norm_in_kernel=True,
+                                                  window_size=W)
+    assert torch.equal(out, want[0])

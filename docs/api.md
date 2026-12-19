@@ -56,6 +56,109 @@ Details that change what you write:
 - `run.evaluate` leaves the RNG as it was; `run.reference` is what DPO, IPO and KTO compare
   against.
 
+## poros.media
+
+The terminal, agent commands and Python use the same media catalog and trainers.
+Read a model's `workflow` to choose the entry point. Discovery works on a light install.
+
+```python
+import poros
+
+for model in poros.media.models("audio"):
+    print(model.id, model.workflow, model.base, model.stages)
+```
+
+| Workflow | Python entry point | What the family supplies |
+| --- | --- | --- |
+| `adapter` | `poros.media.train(model_id, data=..., output=..., **settings)` | A pinned base, dataset format, objective, adapter export and sampler |
+| `lab` | `poros.media.run_stage(model_id, stage, args)` | The model-specific stages listed in `poros.media.model(model_id).stages` |
+| `extension` | `poros.media.run_stage(model_id, stage, args)` | The stages declared by an installed Python package |
+
+Use `poros.media.repair("carton.png", criteria={"kind": "labels", "targets": ["ORIGINAL"]})`
+to inspect an existing output. Pass `retry={"run": "runs/sku", "prompt": "Front view of the carton", "seed": 42}`
+and `output="revision.png"` to render once on failure and apply the same check. The result
+includes the original and candidate hashes, measurements and verdict. Speech and camera motion
+use the same function. [Criteria and retry options](media.md#check-and-retry-a-generated-sample)
+
+F5-TTS takes a JSONL file with `audio` and `text` strings. Paths to audio files resolve
+relative to that manifest. The voice dependencies are in the `voice` extra.
+
+```python
+from poros import media
+
+metrics = media.train("f5-tts", data="actor.jsonl", output="runs/actor",
+                      steps=100, device="cuda", execution="streamed")
+media.sample("runs/actor", prompt="A new line for this voice.", output="new-line.wav",
+             reference_audio="reference.wav", reference_text="Words spoken in the reference.")
+```
+
+`train` returns metrics and writes a reusable adapter and its run metadata. The original five trainers also accept
+a configured `poros.media.Recipe` as the sole argument. `sample` writes a WAV, PNG or MP4
+and returns the media kind. For an image dataset, use `sd15` and supply `image` and `caption`.
+The same calls accept `flux` for FLUX.2 Klein Base 4B, `wan` for first-frame video, `voxcpm2` for directed speech and `ltx-2` for joint audiovisual generation. Sample from the run directory. The saved descriptor selects the backend.
+
+```python
+from poros import media
+
+media.train("ltx-2", data="clips.jsonl", output="runs/cap", execution="streamed")
+media.sample("runs/cap", prompt="A cap snaps open.", output="cap.mp4", seed=7)
+media.sample("runs/cap", prompt="A cap snaps open.", output="base.mp4", seed=7, base=True)
+```
+
+For a Wan run pass `first_frame="heldout.png"`. For VoxCPM2 pass `reference_audio="actor.wav"` and `direction="quietly"`. For LTX-2, train with `audio_mode="audio-to-video"` to keep audio fixed, then pass `reference_audio="new.wav"` at sampling. The [media guide](media.md) covers datasets, runtimes and timing evaluation.
+
+A family can also expose qualification stages. Inspect its runner's options before supplying its inputs.
+
+```python
+from poros import media
+
+code = media.run_stage("flux", "parallel", ["--help"])
+```
+
+### Use the engine with another architecture
+
+A new architecture supplies its own decoding, conditioning, target, loss and export.
+For a custom PyTorch loop, load the model on CPU, freeze the base and attach trainable
+adapters. Pass the paths to the blocks that the model calls in its forward pass.
+Poros parks their frozen weights in host RAM, loads a block when called and
+recomputes it for backward. Unselected layers, buffers and trainable parameters stay
+on the target device during the loop. For example, for an encoder named `acoustic`:
+
+```python
+from poros import media
+
+paths = [f"acoustic.{i}" for i in range(len(model.acoustic))]
+with media.stream_blocks(model, paths, device="cuda") as manager:
+    for batch in batches:
+        optimizer.zero_grad()
+        loss = training_loss(model, batch)
+        loss.backward()
+        optimizer.step()
+```
+
+Blocks must be disjoint and safe to recompute. Shared frozen storage across names is refused.
+The model's original block names return on context exit. Export the adapter from the
+unwrapped model. Compare gradients, a resumed update and a reloaded sample against upstream
+at the intended precision and input shape before distributing a new port.
+
+### Expose a port to the CLI and agents
+
+Publish the stages in the port's Python package metadata. Choose `poros.media.audio` for
+audio or `poros.media.visual` for image and video. Each key is `model-id.stage`.
+
+```toml
+[project.entry-points."poros.media.audio"]
+"studio-voice.train" = "studio_voice.commands:train"
+"studio-voice.sample" = "studio_voice.commands:sample"
+```
+
+Each callable receives the argument list after `--` and returns an integer exit status
+or `None` for success. Implement `--help` for each stage. Once the package is installed,
+the human picker, the agent model catalog and Python discover its stages from metadata.
+Only the selected stage imports the provider, in a child process. Its adapter format and
+hardware support come from that provider. Built-in model IDs take precedence.
+The command form is `poros agents media lab run studio-voice train -- --help`.
+
 ## poros.data
 
 `poros.data` renders rows into batches from a `.jsonl`, `.json` or `.csv` file, a list of dicts,
@@ -167,7 +270,7 @@ config` prints every field. The ones you are most likely to set:
 | `max_steps`, `num_epochs` | steps, or with `max_steps` -1, passes over the data | -1, 1 |
 | `per_device_batch_size`, `gradient_accumulation_steps` | rows in a micro-batch, and micro-batches in a step | 1, 8 |
 | `max_seq_length` | tokens per row | 2048 |
-| `block_size` | layers on the GPU at once | None (4; check can lower to 2, then 1 on dense NVIDIA GPU runs) |
+| `block_size` | layers on the GPU at once | None (1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 NVIDIA runs up to 2,048 tokens, 4 otherwise; check can lower a chosen 4 to 2, then 1) |
 | `path` | `efficient`, `fast` or `sequential` | None (`efficient`; `sequential` for Inkling 2 Mini) |
 | `memory_efficient_attention` | dense models on an NVIDIA GPU: attention through the memory-efficient kernel in deterministic mode | None (on where the math kernel's score matrix at `max_seq_length` would take over a tenth of the GPU's total memory, off otherwise; True always, False never) |
 | `chunked_head` | dense models on an NVIDIA GPU (chats, pairs and `poros.Run`): LM head per-token log probabilities a chunk of rows at a time | None (on where one pass's fp32 logits would take over an eighth of the GPU's total memory, off otherwise) |
@@ -176,7 +279,7 @@ config` prints every field. The ones you are most likely to set:
 | `resident_blocks` | blocks kept on the GPU for the whole run | 0 |
 | `offload_embeddings_and_head` | the embedding table and LM head in host RAM | None: where the run needs it |
 | `fused_compute` | `False` takes the reference compute | None: on where it can run |
-| `store`, `store_path`, `store_options`, `sss_ram` | where a MoE model's experts wait ([SSD store](streaming.md#the-ssd-expert-store)) | `"ram"`, None, `{}`, 4 GiB |
+| `store`, `store_path`, `store_options`, `sss_ram` | where the frozen weights wait, a MoE model's experts or a dense model's layers ([SSD store](streaming.md#the-ssd-expert-store)) | `"ram"`, None, `{}`, 4 GiB |
 | `save_steps`, `save_total_limit` | how often to save, and how many checkpoints to keep | 500, 3 |
 | `eval_split`, `eval_rows` | rows held out of the data, on the recipe paths | 0.05, 0 |
 | `eval_dataset`, `eval_steps`, `eval_checkpoints` | a file of held-out rows, and when it is scored, on every loop | None, 500, True |

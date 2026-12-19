@@ -4,6 +4,7 @@ and the live GPU gauges (pure functions from data to ``Line`` lists)."""
 from __future__ import annotations
 
 import os
+import textwrap
 from typing import Any, List, Optional, Sequence, Tuple
 
 from poros.cli.ui import components as c
@@ -454,7 +455,7 @@ def _machine_tail(r: Any, ww: int) -> List[Line]:
     """The command to run next, unless the row it fixes already says it."""
     nxt = _machine_next(r)
     said = nxt == _ML_FIX and any(ch.name == "torch" and ch.status == "ok" for ch in r.checks)
-    return [] if said else [[]] + c.continue_with(nxt, ww)
+    return [] if said or not nxt else [[]] + c.continue_with(nxt, ww)
 
 
 def _os(platform: str) -> str:
@@ -536,7 +537,11 @@ def _machine_body(r: Any, ww: int, show: bool = False) -> List[Line]:
         if (ch.status in ("warn", "error") and ch.name not in _ML and ch.name not in _INFO
                 and not ch.name.startswith("Disk ")):
             mark = "✕" if ch.status == "error" else "!"
-            out.append(row(mark, S(ch.name, "tx"), S(f"  {ch.value}", "dm")))
+            # the whole reason, on as many rows as it takes: cut, it would stop mid-word
+            room = max(20, ww - len(c.RAIL) - lw - len(ch.name) - 2)
+            first, *more = textwrap.wrap(str(ch.value), room) or [""]
+            out.append(row(mark, S(ch.name, "tx"), S(f"  {first}", "dm")))
+            out += [row("", S(" " * (len(ch.name) + 2) + x, "dm")) for x in more]
     if not show:
         out.append(c.rail())
 
@@ -548,6 +553,8 @@ def _machine_next(r: Any) -> str:
 
     if any(ch.name in _ML for ch in _problems(r)):
         return _ML_FIX
+    if any(ch.status == "error" for ch in r.checks):  # what it says to fix comes first
+        return ""
     if r.gpu is None:  # as the result's `next` says it: the machines the recipes ran on
         return "recipes"
     if getattr(r, "busy", None):

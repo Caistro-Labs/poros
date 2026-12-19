@@ -12,7 +12,7 @@ ML symbols without torch raises a clear ``ImportError`` with install instruction
 # on the path it cleans.
 from poros import _path_rule  # noqa: F401
 
-__version__ = "1.0.3.1"
+__version__ = "1.0.6"
 
 import os as _os
 import sys as _sys
@@ -84,7 +84,7 @@ def __getattr__(name: str):
         "enforce_determinism": ("poros.core.determinism", "enforce_determinism"),
     }
 
-    if name in ("data", "losses", "recipes"):  # torch-free until a step runs
+    if name in ("data", "losses", "recipes", "media"):  # torch-free until a step runs
         import importlib
 
         return importlib.import_module(f"poros.{name}")
@@ -130,6 +130,7 @@ __all__ = [
     "PorosStackUnsupportedError",
     "BenchmarkSpec",
     "RunArtifact",
+    "media",
     # Extension API (pure-python: register new families)
     "register_architecture",
     "architectures",

@@ -1,6 +1,7 @@
 """models: the catalog, and the recipes certified for each on this machine. Download one.
 
     poros models
+    poros media models visual  # speech, music, image and video models
     poros models get qwen2.5-7b-instruct
 
 Flags:

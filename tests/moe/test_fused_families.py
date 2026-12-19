@@ -211,7 +211,7 @@ def test_export_merges_fused_experts_and_copies_the_rest(name, tmp_path):
     reference = _hub_checkpoint(source, name)
     arch = MoeArch.from_config(reference.config)
     model = load_moe_streamed(str(source), torch.bfloat16)
-    prepare_moe(model, MoeConfig(streamed=False, look_ahead=0))
+    prepare_moe(model, MoeConfig(streamed=False, look_ahead=0, lora_target_modules="experts"))
     torch.manual_seed(3)
     adapter = {
         n: torch.randn_like(p) * 0.01 for n, p in model.named_parameters() if p.requires_grad

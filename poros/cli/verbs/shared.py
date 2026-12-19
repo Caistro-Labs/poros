@@ -97,7 +97,9 @@ PLAN_KEYS = ("path", "per_device_batch_size", "gradient_accumulation_steps", "bl
              # the run head's and the soft-capped loss's settings (poros.Run's head)
              "chunked_head", "chunked_softcap_loss",
              # a dense Qwen3.5 model's linear attention: read by the plan's note alone
-             "linear_attention")
+             "linear_attention",
+             # the SSD store's read ring, Inkling 2 Mini's experts, and the optimizer's state
+             "sss_ram", "moe_expert_format", "precision")
 
 
 def _plan_keys(said: Optional[dict]) -> dict:
@@ -476,7 +478,10 @@ def resolve_model(words: list[str], ctx: "Context", *, verb: str):
     from pathlib import Path
 
     said = " ".join(words)
-    hits = model_words.matching(said) if words and not model_words.looks_local(said) else []
+    # a Hub id (owner/name) is itself, never part of another model's name
+    hub = len(words) == 1 and model_words.looks_like_hub_id(said)
+    hits = model_words.matching(said) if words and not hub and not model_words.looks_local(
+        said) else []
     hits = trainable(ctx, hits) or hits  # a Mac asks only among what it trains
     if hits and (len(words) != 1 or model_words.by_name(words[0]) is None):
         return None, said, _model_choice(hits, said, ctx)
@@ -554,11 +559,13 @@ def pick_model_question(ctx: "Context") -> Question:
     """No model named at all: five of the catalog's validated families, the one to start with
     first, then instruct models (what chats train), smallest first; `poros models` lists the
     rest."""
+    from poros.cli.contract import as_agent
+
     entries = sorted((e for e in trainable(ctx) if ctx.unified or e.evidence != "none"),
                      key=lambda e: (e.id != START_WITH, e.variant != "instruct", size_of(e)))
     return Question(
         id="model",
-        prompt="Which model? See all with poros models.",
+        prompt=f"Which model? See all with {as_agent('poros models')}.",
         default=None,
         choices=[
             Choice(

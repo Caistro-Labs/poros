@@ -62,6 +62,11 @@ class RunArtifact(BaseModel):
     # Speed (headline s_per_step = median across passes for official runs)
     s_per_step: float = 0.0  # seconds per optimizer step (median)
     tok_per_sec: Optional[float] = None  # tokens per second
+    # Parent-clock elapsed through process exit, including imports, load, warmup,
+    # training and teardown. For a failed cell this is the time to failure.
+    wall_seconds: Optional[float] = None
+    pass_wall_seconds: Optional[List[float]] = None  # each attempted pass, including a failure
+    workload_sha256: Optional[str] = None  # training and LoRA settings shared across methods
 
     # Multi-pass official-run aggregates (None on a single-pass run)
     n_passes: int = 1  # how many passes produced this cell
@@ -106,6 +111,18 @@ class RunArtifact(BaseModel):
     # Host + software provenance (driver, PCIe link, CPU, host RAM, WSL, package
     # versions, poros commit), stamped by the runner on every cell.
     env: Optional[Dict[str, Any]] = None
+
+    def wall_delta_from(self, earlier: RunArtifact) -> Optional[float]:
+        """Wall-time change for two completed runs of a matching workload."""
+        if (
+            self.status == earlier.status == "ok"
+            and self.workload_sha256
+            and self.workload_sha256 == earlier.workload_sha256
+            and self.wall_seconds is not None
+            and earlier.wall_seconds is not None
+        ):
+            return self.wall_seconds - earlier.wall_seconds
+        return None
 
 
 # ---------------------------------------------------------------------------

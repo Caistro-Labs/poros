@@ -123,3 +123,22 @@ def test_a_recipes_run_keeps_its_start_only_for_the_same_rows(ml, tmp_path):
         else:
             assert "eval_loss_start" not in out, name
         assert out.get("eval_start_note") == (ROWS_CHANGED if start is False else None)
+
+
+def test_the_moe_cache_is_sized_for_the_longest_row_held_out_too():
+    """sft's longest row, which sizes a MoE run's expert cache (Run.rows_at_most), counts the
+    held-out rows: they are scored before the first step."""
+    import types
+
+    from poros.recipes import sft
+
+    def rows(*lengths):
+        return types.SimpleNamespace(items=[types.SimpleNamespace(tokens=[0] * n)
+                                            for n in lengths])
+
+    said = []
+    run = types.SimpleNamespace(rows_at_most=said.append, step=1, steps=lambda n, stop: [],
+                                save=lambda: None, metrics={},
+                                evaluate=lambda data, ends=None: None)
+    sft.main(run, rows(100, 300), steps=1, eval_data=rows(900))
+    assert said == [900]

@@ -1642,3 +1642,17 @@ def test_the_welcome_names_the_mac():
     from poros.cli import banner
 
     assert banner._gpu_line() == M4.name
+
+
+@pytest.mark.parametrize("said", ["precision=fast", "lora_target_modules=q_proj,v_proj",
+                                  "lora_target_modules=bogus"])
+def test_check_refuses_what_this_mac_cannot_honour(ctx, said):
+    """`train --check` on a Mac (the card's settings, read before it) refuses a setting the start
+    refuses (poros.metal.validate), in its words, never passing it on in `next`."""
+    from poros.cli.verbs import train as verb
+    from poros.cli.words.grammar import parse
+    from poros.core.errors import PorosConfigError
+
+    s = parse(["train", BASE7, "--data", "notes.jsonl", said])
+    with pytest.raises(PorosConfigError, match="This Mac cannot honour"):
+        verb.inspect(verb.resolve(s, ctx).action, ctx)

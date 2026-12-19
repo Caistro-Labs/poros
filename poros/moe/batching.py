@@ -120,6 +120,20 @@ class BatchState:
             block._checks = None
             block._fwd_counts = None
 
+    @staticmethod
+    def layer_done(modules: Sequence[torch.nn.Module], step: int) -> None:
+        """A streamed block's work for every micro-batch of a pass is queued (``step``: +1 in the
+        forward, -1 in the backward): its MoE layers' experts are not used again in the pass, so
+        the next layers' copies start now, in room this layer's slices may give up
+        (``poros.moe.modules.prefetch_neighbor``, ``done``). Decides when bytes move, never
+        which."""
+        from poros.moe.modules import ManagedMoeBlock, prefetch_neighbor
+
+        for module in modules:
+            for block in module.modules():
+                if isinstance(block, ManagedMoeBlock) and block.residency is not None:
+                    prefetch_neighbor(block, step, done=True)
+
     def reset(self) -> None:
         """Drop the checks of an update that did not reach ``verify`` (it failed)."""
         self.checks.clear()

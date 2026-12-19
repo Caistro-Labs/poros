@@ -9,8 +9,9 @@ poros train qwen2.5-0.5b-instruct --data chats.jsonl
 ## How it works
 
 Poros trains LoRA adapters on a frozen 4-bit (NF4) base, streamed to the GPU a block of layers at
-a time (`block_size`, 4 by default). The backward pass recomputes each block; Poros restores the
-random state saved before it, so dropout draws the same masks both times.
+a time. `block_size` defaults to 4 layers, or 1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models
+with rows up to 2,048 tokens on an NVIDIA GPU. The backward pass recomputes each block; Poros
+restores the random state saved before it, so dropout draws the same masks both times.
 [Streaming and memory](streaming.md) explains where the base waits and which settings to pick.
 
 ## Objectives
@@ -26,8 +27,9 @@ random state saved before it, so dropout draws the same masks both times.
 | ORPO | pairs; no reference model, no SFT first | 8e-6 | 1 | 0.1 |
 | SimPO | pairs; no reference model | 5e-6 | 1 | 2.0 |
 
-Under `poros train` every objective also trains at NF4, block 4, rank 16, alpha 32, no dropout, and
-8 micro-batches of one row a step. A flag or `key=value` you give wins, such as `dpo_beta=0.2` or
+Under `poros train` every objective also trains at NF4, rank 16, alpha 32, no dropout, and 8
+micro-batches of one row a step. Block size is 4, or 1 on dense Qwen3.5, 3.6, and 3.8 models at
+up to 2,048 tokens on an NVIDIA GPU. A flag or `key=value` you give wins, such as `dpo_beta=0.2` or
 `learning_rate=1e-4`. On a Mac every objective trains one row a step at block 1, and SFT at lr
 2e-5. In Python each objective is a loop, `poros.recipes.<name>.main`, at the settings you create
 the run with ([Python API](api.md#porosrecipes)).
@@ -68,15 +70,17 @@ and `sequential`. On the SSD expert store, `fast+cache` is also available. You c
 the `path` setting, covered in [the training paths](streaming.md#the-training-paths). Normally, all
 paths train the same adapter, as explained in [Reproducibility](#reproducibility). Two exceptions
 apply. Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) always runs on `sequential`, and asking
-for `fast` or `efficient` stops with `E_CONFIG` before download. When you opt into the linear
-attention GPU kernel with `POROS_LINEAR_ATTENTION=kernel`, `sequential` can end on a different
+for `fast` or `efficient` stops with `E_CONFIG` before download. With the default linear-attention
+kernel (dense Qwen3.5, 3.6, and 3.8 models on an NVIDIA GPU), `sequential` can end on a different
 adapter from `efficient` or `fast`. Resuming across that boundary stops with `E_CONFIG`, as
 detailed in [Linear attention](#linear-attention).
 
 Set a path with `path=fast` on the command line, `path: fast` in a config, or `path="fast"` in
 `Run.create`. `fast+cache` is a command-line name; elsewhere write `path: fast` with
-`store_options: {cache: 4G}`. `block_size: 1` holds one layer, not four: a lower peak, slower
-steps.
+`store_options: {cache: 4G}`. `block_size: 1` holds one layer instead of four. On dense Qwen3.5,
+3.6, and 3.8 models with rows up to 2,048 tokens on an NVIDIA GPU, 1 is the default and runs faster
+with CUDA graphs. Where 4 is the default, `block_size: 1` lowers peak GPU memory at the cost of
+slower steps.
 
 A run that leaves `path` unset takes `efficient`. If the check finds its block inputs past the
 host RAM available, it takes `fast`, else `sequential`: the first the check does not turn down for
@@ -126,11 +130,11 @@ What holds less GPU memory: a lower `block_size` (4, 2, 1), shorter rows (`--seq
 
 The frozen base and the default path's block inputs wait in host RAM; a run the check finds past
 the host RAM available is refused before the download (`E_HOST_OOM_PREDICTED`). The refusal names
-the host RAM available now, not a planned figure, and offers only what helps that run: for a MoE
-model on the RAM store, the SSD store (`--store ssd`) where the check passes it; for a run that set
+the host RAM available now, not a planned figure, and offers only what helps that run: for a run on
+the RAM store, the SSD store (`--store ssd`) where the check passes it; for a run that set
 `path: efficient` itself, `path=fast` or `path=sequential` where the check refuses neither, by name.
 A path left unset was chosen by the check from all three already, so no path is offered then, and
-none where the frozen base alone is past the host RAM. `--force`, or `check_host_ram=False` in Python, tries anyway.
+none where the frozen base alone is past the host RAM: there the SSD store is the fix. `--force`, or `check_host_ram=False` in Python, tries anyway.
 
 ## Compute
 
@@ -144,41 +148,57 @@ compute.
 
 ### Linear attention
 
-Dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs can use an opt-in GPU kernel for
-linear-attention layers (other models, Macs, and CPUs ignore it). Turn it on with
-`linear_attention=kernel` on the command line, `linear_attention: kernel` in a config, or
-`poros.Run.create(..., linear_attention="kernel")`. `POROS_LINEAR_ATTENTION=kernel` does the
-same, and both are off by default so leaving them unset changes nothing.
+Dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs run Poros's faster GPU kernel for
+linear-attention layers by default. Macs, CPUs, MoE models, and other model families use the
+standard implementation. To run the standard implementation instead, pass
+`linear_attention=reference` on the command line, `linear_attention: reference` in a config, or
+`poros.Run.create(..., linear_attention="reference")`. `POROS_LINEAR_ATTENTION=reference` does
+the same. `windowed` is slower and for testing only.
 
 #### What to expect
 
-Measured on `Qwen/Qwen3.8-27B` on an RTX 4090 at default settings (one row per pass):
+Measured on `Qwen/Qwen3.8-27B` on an RTX 4090 (`efficient` path, 1 row x 4 micro-batches of short
+chats): 2.16 s an update with the kernel, 2.72 s with the standard implementation. At the default
+precision, the kernel stays within about 1e-6 of the standard implementation. Results are close but not identical, as noted in
+[Reproducibility](#reproducibility). With the kernel, `efficient` and `fast` train the same
+adapter, while `sequential` can end on a different one. With `linear_attention: reference`, every
+path trains the same adapter.
 
-| Row length | Compared to the standard implementation |
-| --- | --- |
-| 2,048 tokens | About 12% faster, about 30% less GPU memory |
-| 1,024 tokens | About 14% slower |
-| 512 tokens | No gain |
-
-Across two measured runs (40 updates at 1,024 tokens and 20 at 2,048), held-out loss ended within
-0.15% of the standard implementation's. Results are not identical, as noted in
-[Reproducibility](#reproducibility). Before a new run, Poros suggests the kernel at 2,048 tokens
-or longer when unset, and notes it when set at 1,024 or shorter. Benchmark logs are in
-`Caistro-Labs/poros-benchmarks` under
-`docs/validation/int/4090/qwen38_27b/linear_attention_24317f901/` (not in the main repository).
+Before a new run with `linear_attention=reference` at 2,048 tokens or more, Poros notes that the
+kernel ran faster there. Benchmark logs live in the separate repository
+`Caistro-Labs/poros-benchmarks`.
 
 #### Resuming a kernel run
 
+- A resume always keeps its checkpoint's linear-attention mode (checkpoints from 1.0.3.1 or earlier
+  resume on the standard implementation).
 - A resume keeps the path it trained on (a `fast` run without room resumes on `efficient`, with
   the same results).
 - If the recorded path has no room, Poros stops before loading and says what to do.
-- Poros refuses a path set on the other kind (`sequential` against `efficient` or `fast`). Pass
-  `path=<recorded>`, `--path <recorded>`, or `path:` in a config, or start a new run with
-  `--from` and the kernel unset.
+- Poros refuses a path on the other side of the kernel boundary (`sequential` against `efficient`
+  or `fast`) with `E_CONFIG`. Pass `path=<recorded>`, `--path <recorded>`, or `path:` in a config,
+  or start a new run with `--from` and `linear_attention=reference`.
 - Evaluations are never refused.
 
 If `linear_attention` and `POROS_LINEAR_ATTENTION` are set to different modes, a new run stops,
 while a continued run keeps its checkpoint's mode and warns.
+
+### Precision
+
+`precision` defaults to `full`, which keeps every result bit-exact and deterministic. Opt into
+`fast` for faster steps on dense Qwen3.5, 3.6, and 3.8 models or lower memory use on MoE models.
+Set it with `precision=fast` on the command line, `precision: fast` in a config, or
+`precision="fast"` in `poros.Run.create`.
+
+- On dense Qwen3.5, 3.6, and 3.8 models, `fast` runs single fp16-product kernels in linear
+  attention and full attention (each multiply is one 16-bit product with fp32 sums). It is faster,
+  with error of about 1e-3 against about 1e-6 at `full`.
+- On MoE models, `fast` keeps the expert optimizer's moments in 8 bits instead of bf16. It saves
+  memory and is not faster.
+- `fast` is still deterministic: the same run repeats exactly, and streamed equals resident.
+- A resume keeps its checkpoint's precision and warns if the setting differs.
+- A Mac refuses `fast`. Where no kernel that takes it runs (for example another model family), the
+  run records `full`. Every run records which precision ran in `ran_compute`.
 
 ## Checkpoints and resume
 
@@ -261,13 +281,16 @@ is `E_CONFIG`) and trains on the rows you give it alone.
 ## Reproducibility
 
 Poros gives you the same result however it moves the weights. Change the path or the block size,
-and the trained adapter comes out the same, bit for bit: every step's loss,
-the gradients, the adapter weights and the optimizer state are equal under `torch.equal`. For a model the GPU can hold whole, it is also the same as training with the whole model
-there. Stop a run and resume it, and it ends exactly where it would have.
+and the trained adapter comes out the same, bit for bit: every step's loss, the gradients, the
+adapter weights and the optimizer state are equal under `torch.equal`. For a model the GPU can hold
+whole, it is also the same as training with the whole model there. Stop a run and resume it, and it
+ends exactly where it would have.
 
-This is at NF4, on a supported model family, with `deterministic: true` (the default),
-`POROS_LINEAR_ATTENTION` unset or `reference`, the same settings, one GPU and one software stack. The whole-GPU comparison is for dense models. `deterministic: false` lets
-torch pick faster kernels that don't repeat bit for bit.
+This is at NF4, on a supported model family, with `deterministic: true` (the default), the same
+settings, one GPU and one software stack. With the default linear-attention kernel (dense Qwen3.5,
+3.6, and 3.8 models on an NVIDIA GPU), `efficient` and `fast` match, while `sequential` can differ.
+Set `linear_attention: reference` to keep every path equal. The whole-GPU comparison is for dense
+models. `deterministic: false` lets torch pick faster kernels that don't repeat bit for bit.
 
 `poros prove` checks this on your machine. It trains a dense model marked `validated` in
 `poros models` streamed and with every layer on the GPU by ordinary autograd, and compares every

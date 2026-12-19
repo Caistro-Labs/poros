@@ -67,9 +67,10 @@ def _swiglu(g, u):
 @triton.jit
 def _lora_out_fwd(base, a, b, out, res, M, N, s,
                   R: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                  RESIDUAL: tl.constexpr):
+                  RESIDUAL: tl.constexpr, LDA: tl.constexpr = 0):
     """out[M, N] (fp32) = float(base[M, N]) + s * (a[M, R] @ b[N, R]^T), then (RESIDUAL)
-    res[M, N] + that: the decoder layer's residual add, in its order."""
+    res[M, N] + that: the decoder layer's residual add, in its order. ``LDA``: a's rows R + LDA
+    apart (a column slice of a group's A products, read in place; the LoRA kernels here alike)."""
     pm = tl.program_id(0)
     pn = tl.program_id(1)
     om = (pm * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -77,7 +78,7 @@ def _lora_out_fwd(base, a, b, out, res, M, N, s,
     rr = tl.arange(0, R)
     mm = om < M
     mn = on < N
-    at = tl.load(a + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+    at = tl.load(a + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
     bt = tl.load(b + on[None, :] * R + rr[:, None], mask=mn[None, :], other=0.0)
     m2 = mm[:, None] & mn[None, :]
     off = om[:, None] * N + on[None, :]
@@ -89,7 +90,8 @@ def _lora_out_fwd(base, a, b, out, res, M, N, s,
 
 @triton.jit
 def _lora_out_bwd(g, a, b, gb, da_part, db_part, M, N, rows_per_split,
-                  R: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+                  R: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                  LDA: tl.constexpr = 0):
     """For the grad g[M, N] (fp32) of ``_lora_out_fwd``'s output: gb = g in the compute dtype (the
     frozen GEMM's grad); per column tile, the partial g @ b ([M, R]); per row split, g^T @ a for
     this column tile ([N, R]). The caller reduces the partials and applies the LoRA scale."""
@@ -109,7 +111,7 @@ def _lora_out_bwd(g, a, b, gb, da_part, db_part, M, N, rows_per_split,
         tl.store(gb + om[:, None] * N + on[None, :], gt.to(gb.dtype.element_ty), mask=m2)
         tl.store(da_part + pn.to(tl.int64) * M * R + om[:, None] * R + rr[None, :],
                  tl.dot(gt, bt, input_precision="ieee"), mask=mm[:, None])
-        at = tl.load(a + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+        at = tl.load(a + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
         db += tl.dot(tl.trans(gt), at, input_precision="ieee")
     tl.store(db_part + ps.to(tl.int64) * N * R + on[:, None] * R + rr[None, :], db,
              mask=mn[:, None])
@@ -118,7 +120,7 @@ def _lora_out_bwd(g, a, b, gb, da_part, db_part, M, N, rows_per_split,
 @triton.jit
 def _swiglu_fwd(bg, bu, ag, au, wbg, wbu, hb, hf, ad_part, wad, M, N, s,
                 R: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                WRITE_HF: tl.constexpr, DOWN_A: tl.constexpr):
+                WRITE_HF: tl.constexpr, DOWN_A: tl.constexpr, LDA: tl.constexpr = 0):
     """SwiGLU over LoRA'd gate/up: g = float(bg) + s*(ag @ wbg^T), u likewise, h = silu(g) * u.
     Writes h in the compute dtype (hb, the frozen down GEMM's input); optionally in fp32 (hf); and,
     with DOWN_A, per column tile the partial h @ wad^T (the down LoRA's A product, [M, R])."""
@@ -130,8 +132,8 @@ def _swiglu_fwd(bg, bu, ag, au, wbg, wbu, hb, hf, ad_part, wad, M, N, s,
     mm = om < M
     mn = on < N
     m2 = mm[:, None] & mn[None, :]
-    agt = tl.load(ag + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
-    aut = tl.load(au + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+    agt = tl.load(ag + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
+    aut = tl.load(au + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
     wgt = tl.load(wbg + on[None, :] * R + rr[:, None], mask=mn[None, :], other=0.0)
     wut = tl.load(wbu + on[None, :] * R + rr[:, None], mask=mn[None, :], other=0.0)
     off = om[:, None] * N + on[None, :]
@@ -153,7 +155,7 @@ def _swiglu_bwd(bg, bu, ag, au, wbg, wbu, dzb, dad, wad, dropm,
                 dgb, dub, dag_part, dau_part, dbg_part, dbu_part, dwad_part,
                 M, N, s, pscale, rows_per_split,
                 R: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                HAS_DROP: tl.constexpr):
+                HAS_DROP: tl.constexpr, LDA: tl.constexpr = 0):
     """Backward of ``_swiglu_fwd`` and of the down LoRA's input side, per (column tile, row split).
 
     dh = float(dzb) + mask*pscale * (dad @ wad): the down GEMM's input grad plus its LoRA's, through
@@ -178,8 +180,8 @@ def _swiglu_bwd(bg, bu, ag, au, wbg, wbu, dzb, dad, wad, dropm,
         mm = om < M
         m2 = mm[:, None] & mn[None, :]
         off = om[:, None] * N + on[None, :]
-        agt = tl.load(ag + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
-        aut = tl.load(au + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+        agt = tl.load(ag + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
+        aut = tl.load(au + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
         g = _lora_sum(tl.load(bg + off, mask=m2, other=0.0), agt, wgt, s)
         u = _lora_sum(tl.load(bu + off, mask=m2, other=0.0), aut, wut, s)
         sig, silu, h = _swiglu(g, u)
@@ -233,9 +235,10 @@ def cdiv(a: int, b: int) -> int:
 
 
 @triton.jit
-def _rmsnorm_fwd(x, w, y, rstd, H, eps, BLOCK: tl.constexpr):
+def _rmsnorm_fwd(x, w, y, rstd, H, eps, BLOCK: tl.constexpr, ONE: tl.constexpr = False):
     """One row: y = w * (x * rsqrt(mean(x^2) + eps)), fp32 (HF's RMSNorm on an fp32 input); the
-    row's rsqrt kept for the backward."""
+    row's rsqrt kept for the backward. ``ONE``: the weight is 1 + w (a zero-centred norm), the
+    same fp32 sum torch's ``1.0 + w`` makes, formed here instead of in a kernel of its own."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     m = cols < H
@@ -243,12 +246,14 @@ def _rmsnorm_fwd(x, w, y, rstd, H, eps, BLOCK: tl.constexpr):
     var = tl.sum(xv * xv, axis=0) / H
     r = 1.0 / tl.sqrt(var + eps)
     wv = tl.load(w + cols, mask=m, other=0.0)
+    if ONE:
+        wv = 1.0 + wv
     tl.store(y + row * H + cols, wv * (xv * r), mask=m)
     tl.store(rstd + row, r)
 
 
 @triton.jit
-def _rmsnorm_bwd(dy, x, w, rstd, dx, H, BLOCK: tl.constexpr):
+def _rmsnorm_bwd(dy, x, w, rstd, dx, H, BLOCK: tl.constexpr, ONE: tl.constexpr = False):
     """One row of the input grad of ``_rmsnorm_fwd`` (the weight is frozen: no weight grad)."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -256,6 +261,8 @@ def _rmsnorm_bwd(dy, x, w, rstd, dx, H, BLOCK: tl.constexpr):
     xv = tl.load(x + row * H + cols, mask=m, other=0.0)
     dyv = tl.load(dy + row * H + cols, mask=m, other=0.0)
     wv = tl.load(w + cols, mask=m, other=0.0)
+    if ONE:
+        wv = 1.0 + wv
     r = tl.load(rstd + row)
     xh = xv * r
     wdy = wv * dyv
@@ -275,7 +282,8 @@ def _rope_rows(cos, sin, om, S, BC, HALF: tl.constexpr):
 
 @triton.jit
 def _lora_rope_fwd(base, a, b, out, cos, sin, M, N, S, BC, s,
-                   R: tl.constexpr, BLOCK_M: tl.constexpr, HALF: tl.constexpr):
+                   R: tl.constexpr, BLOCK_M: tl.constexpr, HALF: tl.constexpr,
+                   LDA: tl.constexpr = 0):
     """``_lora_out_fwd`` for one head's columns (program axis 1), then the rotary embedding:
     out = y * cos + rotate_half(y) * sin (transformers' apply_rotary_pos_emb), y the LoRA sum."""
     pm = tl.program_id(0)
@@ -285,7 +293,7 @@ def _lora_rope_fwd(base, a, b, out, cos, sin, M, N, S, BC, s,
     hi = lo + HALF
     rr = tl.arange(0, R)
     mm = om < M
-    at = tl.load(a + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+    at = tl.load(a + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
     blo = tl.load(b + lo[None, :] * R + rr[:, None])
     bhi = tl.load(b + hi[None, :] * R + rr[:, None])
     ylo = _lora_sum(tl.load(base + om[:, None] * N + lo[None, :], mask=mm[:, None], other=0.0),
@@ -299,7 +307,8 @@ def _lora_rope_fwd(base, a, b, out, cos, sin, M, N, S, BC, s,
 
 @triton.jit
 def _lora_rope_bwd(g, a, b, gb, da_part, db_part, cos, sin, M, N, S, BC, rows_per_split,
-                   R: tl.constexpr, BLOCK_M: tl.constexpr, HALF: tl.constexpr):
+                   R: tl.constexpr, BLOCK_M: tl.constexpr, HALF: tl.constexpr,
+                   LDA: tl.constexpr = 0):
     """``_lora_out_bwd`` for one head's columns, the grad first taken back through the rotary
     embedding (its transpose: dy_lo = g_lo*cos_lo + g_hi*sin_hi, dy_hi = g_hi*cos_hi -
     g_lo*sin_lo)."""
@@ -326,7 +335,7 @@ def _lora_rope_bwd(g, a, b, gb, da_part, db_part, cos, sin, M, N, S, BC, rows_pe
         da = tl.dot(dlo, blo, input_precision="ieee") + tl.dot(dhi, bhi, input_precision="ieee")
         tl.store(da_part + ph.to(tl.int64) * M * R + om[:, None] * R + rr[None, :], da,
                  mask=mm[:, None])
-        at = tl.load(a + om[:, None] * R + rr[None, :], mask=mm[:, None], other=0.0)
+        at = tl.load(a + om[:, None] * (R + LDA) + rr[None, :], mask=mm[:, None], other=0.0)
         dblo += tl.dot(tl.trans(dlo), at, input_precision="ieee")
         dbhi += tl.dot(tl.trans(dhi), at, input_precision="ieee")
     tl.store(db_part + ps.to(tl.int64) * N * R + lo[:, None] * R + rr[None, :], dblo)

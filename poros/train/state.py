@@ -97,6 +97,7 @@ class _TrainerState:
     _run_id: str  # stamped on its checkpoints (checkpoints.RUN_MARKER); a resume adopts one
     # the unstamped checkpoint of its output_dir a resume started from (checkpoints.PARENT_MARKER)
     _run_parent: Optional[str] = None
+    _resumed: bool = False  # a checkpoint's run continued here (load_checkpoint)
     _is_setup: bool
     history: "RunHistory"  # losses, grad norms, step times, ... (poros.train.progress owns it)
     _event_writer: Optional["EventWriter"]

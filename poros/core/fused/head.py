@@ -45,6 +45,7 @@ import torch
 
 CHUNK_ROWS = 1024
 MOE_ROWS = 512  # the poros.moe losses' rows per chunk
+F16 = "f16"  # HeadTokenLogprobs' ``dense`` for its fp16 tensor-core GEMMs (poros.core.fused.head16)
 
 
 def chunk_ce_(lc: torch.Tensor, tgt: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -260,31 +261,58 @@ def _fused_ce() -> bool:
     return True
 
 
-def head_loss(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor,
-              ignore_index: int = -100, softcap: float | None = None) -> torch.Tensor:
-    """The causal-LM loss of the LM head ``weight`` over the final norm's output ``hidden``
-    [B, S, H] and ``labels`` [B, S] (shifted left one place, mean over the targets), without the
-    [tokens, vocab] logits (``_HeadLoss``); ``softcap``: of the soft-capped logits."""
-    labels = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+def aligned_head_loss(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor,
+                      ignore_index: int = -100, softcap: float | None = None) -> torch.Tensor:
+    """Cross-entropy of a frozen projection with one already-aligned label per hidden row."""
     target = labels.reshape(-1).to(hidden.device)
     denom = (target != ignore_index).sum().to(torch.float32)
     return _HeadLoss.apply(hidden.reshape(-1, hidden.shape[-1]), weight, target, denom,
                            ignore_index, softcap)
 
 
+def head_loss(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor,
+              ignore_index: int = -100, softcap: float | None = None) -> torch.Tensor:
+    """The causal-LM loss of the LM head ``weight`` over the final norm's output ``hidden``
+    [B, S, H] and ``labels`` [B, S] (shifted left one place, mean over the targets), without the
+    [tokens, vocab] logits (``_HeadLoss``); ``softcap``: of the soft-capped logits."""
+    labels = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    return aligned_head_loss(hidden, weight, labels, ignore_index, softcap)
+
+
 class HeadTokenLogprobs(torch.autograd.Function):
     """``log softmax(c * tanh(h @ W^T / c))[target]`` per row (``softcap`` None: of the logits as
     they come), a chunk of ``MOE_ROWS`` rows at a time: ``poros.Run``'s per-token log
-    probabilities for a head whose loss runs in chunks (``DeviceHead.softcap_loss``), never the
-    [rows, vocab] logits beyond one chunk's. ``h`` [N, H], ``W`` [V, H], ``target`` [N] (-100:
-    no target, log probability 0). ``dense``: the dense fused head's GEMM (fp32 ``h``, ``W``
-    fp32 or exactly-bf16: ``_mm_f32``); else the MoE head's (``linear`` in ``h``'s dtype, then
-    fp32). The backward recomputes each chunk's logits (one more head GEMM) and gives
-    ``(onehot - softmax(z)) * (1 - tanh^2) * grad`` through the head, in the same fixed order:
-    no atomics, the same bits run to run."""
+    probabilities for a head whose loss runs in chunks (``DeviceHead.softcap_loss``) or whose run
+    head is the chunked one, never the [rows, vocab] logits beyond one chunk's. ``h`` [N, H],
+    ``W`` [V, H], ``target`` [N] (-100: no target, log probability 0). ``dense``: the dense fused
+    head's GEMM (fp32 ``h``, ``W`` fp32 or exactly-bf16: ``_mm_f32``); else the MoE head's
+    (``linear`` in ``h``'s dtype, then fp32).
+
+    ``dense`` "f16" (the caller's choice for a bf16-valued table on CUDA, uncapped:
+    ``DeviceHead.head16``): each GEMM is one fp16 product on the tensor cores
+    (poros.core.fused.head16.chunk): the logits from the rows' fp16 rounding, the gradient's
+    product from its own, the cross-entropy between them one Triton kernel a row, and the log
+    probability taken back to the rows' values to first order from that gradient (so a pass
+    without grad runs that GEMM too, as the bf16 halves ran two). ``_logits`` (a few rows' for
+    ``poros.ends``) are the fp16 rounding's, uncorrected (2**-12 of each row value at most).
+
+    Only the rows with a target are computed (the others are 0, and take no gradient whatever
+    comes in). ``grad``: the forward also forms each such row's gradient with respect to its
+    hidden state for an incoming gradient of 1, ``((onehot - softmax(z)) * (1 - tanh^2)) @ W``
+    (one more head GEMM, in the same fixed order), and the backward only scales it by the
+    incoming gradient: no atomics, the same bits run to run."""
 
     @staticmethod
-    def _logits(hc: torch.Tensor, W: torch.Tensor, dense: bool) -> torch.Tensor:
+    def _f16(hc: torch.Tensor, W: torch.Tensor, dense: Any, softcap: float | None) -> bool:
+        return (dense == F16 and softcap is None and hc.is_cuda
+                and W.dtype == torch.bfloat16 and hc.dtype == torch.float32)
+
+    @staticmethod
+    def _logits(hc: torch.Tensor, W: torch.Tensor, dense: Any) -> torch.Tensor:
+        if HeadTokenLogprobs._f16(hc, W, dense, None):
+            from poros.core.fused import head16
+
+            return head16.logits(hc, W)
         if dense:
             return _mm_f32(hc, W.t(), W.dtype == torch.bfloat16)
         return torch.nn.functional.linear(hc, W).float()
@@ -298,55 +326,64 @@ class HeadTokenLogprobs(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, h: torch.Tensor, W: torch.Tensor, target: torch.Tensor,
-                softcap: float | None, dense: bool) -> torch.Tensor:
-        valid = target != -100
-        tgt = torch.where(valid, target, torch.zeros_like(target))
-        out = torch.zeros(h.shape[0], dtype=torch.float32, device=h.device)
-        for r0 in range(0, h.shape[0], MOE_ROWS):
-            z, _ = HeadTokenLogprobs._capped(
-                HeadTokenLogprobs._logits(h[r0:r0 + MOE_ROWS], W, dense), softcap)
+                softcap: float | None, dense: bool, grad: bool = True) -> torch.Tensor:
+        idx = (target != -100).nonzero().squeeze(1)
+        n = int(idx.numel())
+        hv, tv = h.index_select(0, idx), target.index_select(0, idx)
+        lp = torch.empty(n, dtype=torch.float32, device=h.device)
+        rows_grad = torch.empty((n, h.shape[1]), dtype=torch.float32, device=h.device) \
+            if grad else None
+        split = dense and W.dtype == torch.bfloat16
+        f16 = HeadTokenLogprobs._f16(h, W, dense, softcap)
+        for r0 in range(0, n, MOE_ROWS):
+            tc = tv[r0:r0 + MOE_ROWS]
+            if f16:  # the log probability and the row's gradient, the first from the second
+                from poros.core.fused import head16
+
+                lp[r0:r0 + MOE_ROWS], G = head16.chunk(hv[r0:r0 + MOE_ROWS], W, tc)
+                if rows_grad is not None:
+                    rows_grad[r0:r0 + MOE_ROWS] = G
+                del G
+                continue
+            z, th = HeadTokenLogprobs._capped(
+                HeadTokenLogprobs._logits(hv[r0:r0 + MOE_ROWS], W, dense), softcap)
             # log_softmax's way: shifted by the row's maximum first, so a huge logit keeps the
             # answer (two equal logits of 2**26 give -log 2, not the 0 an unshifted sum rounds to)
             z.sub_(z.amax(dim=-1, keepdim=True))
             lse = torch.logsumexp(z, dim=-1)
-            picked = z.gather(1, tgt[r0:r0 + MOE_ROWS, None]).squeeze(1)
-            out[r0:r0 + MOE_ROWS] = torch.where(valid[r0:r0 + MOE_ROWS], picked - lse,
-                                                torch.zeros_like(lse))
-            del z
-        ctx.save_for_backward(h, W, tgt, valid)
-        ctx.softcap, ctx.dense = softcap, dense
+            lp[r0:r0 + MOE_ROWS] = z.gather(1, tc[:, None]).squeeze(1) - lse
+            if rows_grad is not None:
+                z.sub_(lse[:, None]).exp_().neg_()  # -softmax
+                z[torch.arange(z.shape[0], device=z.device), tc] += 1.0  # one target a row
+                if th is not None:
+                    z.mul_(th.mul_(th).neg_().add_(1.0))
+                rows_grad[r0:r0 + MOE_ROWS] = (_mm_f32(z, W, split) if dense
+                                               else (z.to(h.dtype) @ W).float())
+            del z, th
+        out = torch.zeros(h.shape[0], dtype=torch.float32, device=h.device)
+        out.index_copy_(0, idx, lp)
+        if rows_grad is not None:
+            ctx.save_for_backward(rows_grad, idx)
+        ctx.shape, ctx.dtype, ctx.grad = h.shape, h.dtype, grad
         return out
 
     @staticmethod
     def backward(ctx: Any, go: torch.Tensor):  # type: ignore[override]
-        h, W, tgt, valid = ctx.saved_tensors
-        grad = torch.empty(h.shape, dtype=torch.float32, device=h.device)
-        split = ctx.dense and W.dtype == torch.bfloat16
-        for r0 in range(0, h.shape[0], MOE_ROWS):
-            z, th = HeadTokenLogprobs._capped(
-                HeadTokenLogprobs._logits(h[r0:r0 + MOE_ROWS], W, ctx.dense), ctx.softcap)
-            gc = go[r0:r0 + MOE_ROWS].float()  # an ignored row: exact zero, whatever comes in
-            g = torch.where(valid[r0:r0 + MOE_ROWS], gc, torch.zeros_like(gc))
-            z.sub_(z.amax(dim=-1, keepdim=True))  # the forward's shifted values
-            lse = torch.logsumexp(z, dim=-1)
-            z.sub_(lse[:, None]).exp_().mul_(-g[:, None])  # -softmax * grad
-            rows = torch.arange(z.shape[0], device=z.device)
-            z[rows, tgt[r0:r0 + MOE_ROWS]] += g  # one target per row: no index repeats
-            if th is not None:
-                z.mul_(th.mul_(th).neg_().add_(1.0))
-            if ctx.dense:
-                grad[r0:r0 + MOE_ROWS] = _mm_f32(z, W, split)
-            else:
-                grad[r0:r0 + MOE_ROWS] = (z.to(h.dtype) @ W).float()
-            del z, th
-        return grad.to(h.dtype), None, None, None, None
+        if not ctx.grad:
+            raise RuntimeError("HeadTokenLogprobs ran without its gradient (grad=False)")
+        rows_grad, idx = ctx.saved_tensors
+        grad = torch.zeros(ctx.shape, dtype=torch.float32, device=rows_grad.device)
+        # an ignored row's incoming gradient reaches nothing (a NaN there included)
+        grad.index_copy_(0, idx, rows_grad * go.index_select(0, idx).float()[:, None])
+        return grad.to(ctx.dtype), None, None, None, None, None
 
 
 def head_token_logprobs(hidden: torch.Tensor, weight: torch.Tensor, target: torch.Tensor,
-                        softcap: float | None = None, dense: bool = False) -> torch.Tensor:
+                        softcap: float | None = None, dense: Any = False) -> torch.Tensor:
     """``HeadTokenLogprobs`` of ``hidden`` [B, T, H] (the final norm's output) and ``target``
     [B, T] (the token each position predicts; -100 none): [B, T] fp32 log probabilities."""
     B, T, H = hidden.shape
+    grad = torch.is_grad_enabled() and hidden.requires_grad
     out = HeadTokenLogprobs.apply(hidden.reshape(B * T, H), weight,
-                                  target.reshape(B * T).to(hidden.device), softcap, dense)
+                                  target.reshape(B * T).to(hidden.device), softcap, dense, grad)
     return out.view(B, T)

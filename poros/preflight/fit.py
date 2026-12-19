@@ -12,7 +12,8 @@ refusals, from the run's plan (``poros.plan.make.make_plan``). One rule for ``po
 4. ``vram_error``: a plan that says the run cannot fit the GPU refuses (``PorosVramError``, exit
    3, ``E_OOM_PREDICTED``), with what would fit (``what_would_fit``).
 5. ``host_ram_error``: a peak host RAM past what is available refuses (``PorosHostRamError``);
-   for a MoE model on the RAM store whose SSD store would fit, the remedy names that first
+   for a run on the RAM store whose SSD store would fit (a MoE model's experts, or a dense
+   model's layers on CUDA), the remedy names that first
    (``ssd_alternative``). On a Mac (one pool, ``poros.preflight.mac``) the plan's verdict holds
    the whole pool: no host-RAM refusal, and memory other apps hold now warns
    (``mac.memory_warning``); a refusal names the length that would fit (``mac.would_fit``).
@@ -37,6 +38,7 @@ from poros.plan.make import (
     _holds_less,
     headroom_gib,
     headroom_measured,
+    host_tight,
     leaves_headroom,
     placement_note,
     make_plan,
@@ -486,7 +488,7 @@ def host_ram_error(p: PlanOutput, ssd_gib: Optional[float] = None, open_paths: t
         return PorosHostRamError(p.model, p.host_floor_gib, p.host_ram_free_gib,
                                  "the frozen layers in NF4 alone, sized from config.json: "
                                  "blockwise residency keeps the streamed base in host RAM",
-                                 at_least=True)
+                                 at_least=True, ssd_gib=ssd_gib)
     basis = need.method or (f"measured on {p.gpu.name}" if p.gpu is not None else "measured")
     return PorosHostRamError(p.model, need.value, p.host_ram_free_gib, basis, ssd_gib=ssd_gib,
                              path=p.path, open_paths=open_paths)
@@ -510,11 +512,12 @@ def open_paths(cfg: "PorosConfig", plan: Planner, p: PlanOutput) -> tuple:
 
 
 def ssd_alternative(cfg: "PorosConfig", plan: Planner, p: PlanOutput) -> Optional[float]:
-    """For a MoE run on the RAM store whose plan is short of host RAM: the peak host RAM its plan
-    on the SSD store gives (the same settings; the experts in a ``.sss`` file, poros.sss) where
-    that fits what is available, else None. A remedy only: the store is never changed for you
-    (it writes the experts to a disk you choose)."""
-    if p.entry != "moe" or getattr(cfg, "store", "ram") != "ram" or p.host_fits is not False:
+    """For a run on the RAM store whose plan is short of host RAM: the peak host RAM its plan on
+    the SSD store gives (the same settings; a MoE model's experts, or a dense model's frozen layers
+    on CUDA, in a ``.sss`` file, poros.sss) where that fits what is available, else None. A remedy
+    only: the store is never changed for you (it writes the weights to a disk you choose)."""
+    if p.entry not in ("moe", "dense") or getattr(cfg, "store", "ram") != "ram" \
+            or p.host_fits is not False or (p.gpu is not None and p.gpu.unified):
         return None
     q = plan(cfg.model_copy(update={"store": "ssd", "store_path": cfg.store_path or "ssd"}))
     if q.host_fits is not False and q.peak_host_ram.value is not None:
@@ -592,6 +595,7 @@ def check(cfg: "PorosConfig", plan: Planner, *,
     fit one micro-batch runs every step as that one). ``may_lower_block``: False once the model is
     loaded (its blocks are built: a check at train time)."""
     as_runs = as_runs or (lambda c: c)
+    graphed_block(cfg, plan)  # before anything: the block the run takes left unset
     asked = cfg.model_copy(deep=True)  # as given, before any decision: what lower_block retries
     given = asked.model_copy(deep=True)  # kept as given: a cap's run, checked as if reached
     found = _check(cfg, plan, as_runs)
@@ -621,11 +625,11 @@ def check(cfg: "PorosConfig", plan: Planner, *,
 #: A reason's last clause where the check
 #: planned at the max_seq_length cap, not at a length the data is known to reach.
 CAP_CLAUSE = ("; sized for the max_seq_length cap of {length} tokens, which dataset rows may not "
-              "reach; set {keep} to keep the 1.0.0 placement")
+              "reach; set {keep} to keep the default placement")
 #: The one warning a run planned at a cap gets where the check lowered its
 #: block_size or moved its saved inputs (the measured cost goes in the release notes, not here).
 CAP_WARNING = ("{model}: sized for max_seq_length {length}, which dataset rows may not reach, so "
-               "Poros {moved}; set {keep} to keep the 1.0.0 placement")
+               "Poros {moved}; set {keep} to keep the default placement")
 #: What CAP_WARNING and CAP_CLAUSE say of each move, and the setting that keeps the release's.
 _MOVED = {"block": ("lowered block_size", "block_size: 4"),
           "inputs": ("moved the saved block inputs to host RAM",
@@ -634,9 +638,9 @@ _MOVED = {"block": ("lowered block_size", "block_size: 4"),
 
 #: The same run where its rows reach the cap, past the card or short of its
 #: headroom by the calibrated figure at the release's placement, and what the check would set.
-CAP_WOULD = ("{model}: using the 1.0.0 path and table placement at max_seq_length {length}, which "
-             "dataset rows may not reach; if rows reach that length, this placement exceeds the "
-             "GPU memory left for it, so set {settings}")
+CAP_WOULD = ("{model}: using the default path and table placement at max_seq_length {length}, "
+             "which dataset rows may not reach; if rows reach that length, this placement exceeds "
+             "the GPU memory left for it, so set {settings}")
 # (no planned figure in the words: what the check says names only memory measured here,
 # tests/test_removed_commands_named.py)
 #: The settings CAP_WOULD names, in the check's order.
@@ -723,13 +727,71 @@ def _short_of_headroom(asked: "PorosConfig", plan: Planner,
 BLOCK_SIZE_REASON = ("with block_size {was}, the run would either exceed GPU memory or leave under "
                      "{gib:.1f} GiB free, so Poros lowered it to {now}")
 #: A warning's advice for a block_size you set, which the check keeps.
-BLOCK_SIZE_YOURS = "{advice}, but Poros kept your block_size; set that value to switch"
+BLOCK_SIZE_YOURS = ("{advice}, but Poros kept the block_size this run was given; set that value "
+                    "to switch")
 #: The same for a block_size left unset at a cap the rows are not known to
 #: reach, which the check keeps on a block-major path.
 BLOCK_SIZE_AT_CAP = ("{advice}, but Poros kept block_size because dataset rows may not reach "
                      "max_seq_length; set that value to switch")
 #: The block sizes the check steps down to, one at a time, from the default 4.
 _SMALLER_BLOCKS = (2, 1)
+
+
+#: 1.0.5: block_size left unset on a dense Qwen3.5 model is 1 on a CUDA GPU, where its decoder
+#: layers run whole from layer graphs (poros.core.fused.layer_graphs: a one-layer block replays its
+#: layer for every micro-batch, its dequantized weights kept). Measured on Qwen3.8-27B, RTX 4090,
+#: path efficient, tables in host RAM, 30 updates, s an update: 1 x 4 rows at 1,024 tokens 3.48
+#: at block 1, 4.29 at block 4; 4 x 1 3.79 at block 1 (a 1 GiB dequantized-weight cache), 3.90 at
+#: block 2; 1 x 4 at 2,048 tokens 12.89 at block 1 (the cache), 13.95 at block 4. poros.Run's chat
+#: and SFT rows (the loop those runs took) up to 2,048 tokens; not the classic loop or pairs (not
+#: measured), the sequential loop, a Mac, or where the graphs are off (POROS_LAYER_GRAPHS=0).
+GRAPHED_BLOCK = 1
+#: The longest rows it was measured at: above, the graphs serve no layer (MAX_TOKENS) and the
+#: block stays 4.
+GRAPHED_MAX_LENGTH = 2048
+GRAPHED_BLOCK_REASON = ("a dense Qwen3.5 model runs faster one layer a block than at 4 (measured "
+                        "up to 2,048 tokens); a micro-batch of at most 1,024 tokens replays its "
+                        "layers from layer graphs")
+_GRAPHED_TYPES = ("qwen3_5", "qwen3_5_text")
+
+
+def graphed_model(model_config: Optional[dict]) -> bool:
+    """Whether config.json is a dense Qwen3.5 model's: Gated DeltaNet layers in its layer_types
+    (the decoder layers poros.core.fused.layer_graphs replays)."""
+    t = (model_config or {}).get("text_config") or model_config or {}
+    return (t.get("model_type") in _GRAPHED_TYPES
+            and "linear_attention" in (t.get("layer_types") or ()))
+
+
+def graphed_applies(settings: dict, model_config: Optional[dict], *, rows: bool) -> bool:
+    """Whether a run of ``settings`` (its config fields, as set) on a CUDA GPU takes
+    GRAPHED_BLOCK where block_size is left to Poros: a dense Qwen3.5 model, NF4, the fused
+    compute and the layer graphs not off, off the sequential loop, at most GRAPHED_MAX_LENGTH
+    tokens, ``rows`` poros.Run's chat or SFT rows. Torch-free: the planner imports none."""
+    import os
+
+    off = os.environ.get("POROS_LAYER_GRAPHS", "1").strip().lower() in ("0", "false", "off", "no")
+    return (rows and not off and graphed_model(model_config)
+            and settings.get("quantization", "nf4") == "nf4"
+            and settings.get("fused_compute") is not False
+            and settings.get("path") != "sequential"
+            and int(settings.get("max_seq_length") or 0) <= GRAPHED_MAX_LENGTH)
+
+
+def graphed_block(cfg: "PorosConfig", plan: Planner) -> Optional[str]:
+    """``block_size`` left unset where ``graphed_applies`` (config.json: the planner's), on a
+    CUDA GPU: set to GRAPHED_BLOCK, said in ``block_size_reason``; returns that reason, else
+    None (nothing changed)."""
+    if cfg.block_size is not None or not graphed_applies(
+            {n: getattr(cfg, n) for n in ("quantization", "fused_compute", "path",
+                                           "max_seq_length")},
+            getattr(plan, "model_config", None), rows=_loop_kind(cfg) == "rows"):
+        return None
+    p = plan(cfg)
+    if p.entry != "dense" or p.gpu is None or p.gpu.unified:
+        return None
+    cfg.block_size, cfg.block_size_reason = GRAPHED_BLOCK, GRAPHED_BLOCK_REASON
+    return cfg.block_size_reason
 
 
 def lower_block(cfg: "PorosConfig", asked: "PorosConfig", plan: Planner,
@@ -802,7 +864,7 @@ def _release_placement(given: "PorosConfig", plan: Planner,
 #: A field kept where the release placed it,
 #: because no measured run covers a leaner placement of this run's shape.
 RELEASE_FLOOR = ("no measured run for this model, recipe, length, GPU, and load covers {leaner}, "
-                 "so Poros kept the 1.0.0 placement: {value}")
+                 "so Poros kept the default placement: {value}")
 #: The paths by how lean they are: a faster path holds more of the run on the GPU.
 _PATH_LEAN = {"sequential": 0, "efficient": 1, "fast": 2}
 #: Fields of a run's config that cannot change what it holds in memory, each with its reason:
@@ -843,9 +905,9 @@ MEMORY_FREE_FIELDS = {
     "blockwise_arch_check": "a refusal check before training",
     "memory_guard": "a Mac's guard (no CUDA card reads it)",
     "mac_long_rows": "a Mac's setting (no CUDA card reads it)",
-    "store_path": "a MoE expert store's place (a dense model has none)",
+    "store_path": "where the SSD store's file is: the same bytes",
     "store_package": "a MoE expert store's plugin (a dense model has none)",
-    "sss_ram": "a MoE SSD store's ring (a dense model has none)",
+    "sss_ram": "the SSD store's read ring: when bytes move, never a value",
     "recipe": "the loop is compared instead (its kind: classic, chat rows, pairs)",
     "loop": "as recipe",
     "path_reason": "words",
@@ -1205,7 +1267,7 @@ def _check(cfg: "PorosConfig", plan: Planner,
     return Fit(plan=plan, p=p, path=path, offload=offload, warning=warning,
                vram=vram_error(undecided, plan, p), host=host, advice=advice, inputs=inputs,
                host_warning=HOST_PAST.format(model=p.model, free=p.host_ram_free_gib)
-               if past_host else None)
+               if past_host else host_tight(p))
 
 
 #: An estimate of host RAM, with the saved

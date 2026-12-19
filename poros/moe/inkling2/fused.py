@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import time
 import traceback
 from dataclasses import dataclass
@@ -325,6 +326,168 @@ def _weights(block, name: str) -> torch.Tensor:
     return EXPERT_DQ_CACHE.get(block, _keys(block), name)
 
 
+IN_GEMM_ENV = "POROS_INKLING_IN_GEMM"
+_IN_GEMM_CODECS = {"nvfp4": 3, "mxfp8": 4}
+_IN_GEMM: dict = {}  # (device, format, rank, drops): the probe's verdict, kept for the process
+
+
+def _in_gemm(block, x: torch.Tensor, witnessed: bool) -> tuple:
+    """``(codec, gu_start, d_start, slab pointers, (lut, e4m3, pow2))``: how this call's GEMMs
+    read the layer's experts. 3 (NVFP4) or 4 (MXFP8): the released slabs where they lie, each
+    weight tile decoded in registers inside the K loop (``fused_kernels._load_w_tile_nvfp4`` /
+    ``_mxfp8``), with no decoded copy of the layer; where this card gives the decoded path's bits
+    (``_in_gemm_on``). 0: the layer decoded to bf16 first (``_weights``), as before, for any other
+    store, a witnessed call (the witness compares the decoded down weights), or
+    ``POROS_INKLING_IN_GEMM=0``. Both give the same bits."""
+    from poros.moe.inkling2.released import ReleasedExpertStore
+
+    none = (0, 0, 0, None, (x, x, x))
+    store = block.store
+    if (witnessed or not isinstance(store, ReleasedExpertStore) or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or getattr(store, "compute_dtype", None) != torch.bfloat16):
+        return none
+    two_i, h = _shapes(block)
+    if h % 64 or (two_i // 2) % 64:
+        return none
+    fmt = store.formats[block.layer_idx]
+    codec = getattr(block, "in_gemm_codec", None)  # the probe's blocks say which they test
+    if codec is None:
+        codec = _IN_GEMM_CODECS[fmt] if _in_gemm_on(block, x.device, fmt) else 0
+    if codec == 0:
+        return none
+    from poros.moe.inkling2 import released_kernels
+    from poros.moe.kernels import slab_pointers
+
+    offsets = store._layer_offsets[block.layer_idx]
+    ptrs = slab_pointers(block.residency.resident_slabs(_keys(block)))
+    return (codec, int(offsets["gate_up_proj"][0]), int(offsets["down_proj"][0]), ptrs,
+            released_kernels.tables(x.device))
+
+
+def _in_gemm_on(block, device: torch.device, fmt: str) -> bool:
+    """Whether ``fmt`` experts decode inside the GEMMs on ``device``: not switched off
+    (``POROS_INKLING_IN_GEMM=0``), and there the in-GEMM codec gives the decoded path's outputs
+    and gradients bit for bit (``_in_gemm_probe``, once a process per device, format, rank and
+    dropout)."""
+    if os.environ.get(IN_GEMM_ENV, "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    # the reference compute never decodes in a GEMM; nor does a run the torch decoder decodes
+    # (POROS_RELEASED_DECODER=torch, or the kernel's fall back)
+    if block.expert_compute != "fused" or block.store.decoder(device)["path"] == "torch":
+        return False
+    rank = int(block.adapter.rank)
+    drops = float(getattr(getattr(block.adapter, "dropout", None), "p", 0.0) or 0.0)
+    key = (str(device), fmt, rank, drops > 0)
+    ok = _IN_GEMM.get(key)
+    if ok is None:
+        try:
+            ok = _in_gemm_probe(device, fmt, rank, drops, block.act_fn)
+            if not ok:
+                logger.warning("Inkling 2 %s experts decode first on %s: decoding inside the "
+                               "GEMMs did not give the same bits", fmt, device)
+        except Exception as exc:  # noqa: BLE001 -- any failure: decode first, as before
+            logger.warning("Inkling 2 in-GEMM decode probe (%s) raised %s: %s; experts decode "
+                           "first", fmt, type(exc).__name__, exc)
+            ok = False
+        _IN_GEMM[key] = ok
+    return ok
+
+
+def in_gemm_verdicts() -> dict:
+    """Every in-GEMM probe's verdict in this process, ``{"device format rank": bool}``."""
+    return {f"{k[0]} {k[1]} r{k[2]}{' dropout' if k[3] else ''}": v for k, v in _IN_GEMM.items()}
+
+
+def _in_gemm_probe(device: torch.device, fmt: str, rank: int, dropout: float, act) -> bool:
+    """A small released layer (H 256, I 128, 8 experts, top-2, 100 tokens) in ``fmt``, its forward
+    and backward through the decoded path (codec 0) and the in-GEMM codec: every output and
+    gradient equal, bit for bit (``in_gemm_outputs``). The run's rank, dropout and activation, so
+    the kernels compiled are the run's."""
+    ref, got = in_gemm_outputs(device, fmt, rank, dropout, act)
+    return all(a.dtype == b.dtype and torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+               for a, b in zip(ref, got, strict=True))
+
+
+def in_gemm_outputs(device: torch.device, fmt: str, rank: int, dropout: float, act, *,
+                    h: int = 256, ni: int = 128, experts: int = 8, top_k: int = 2,
+                    tokens: int = 100, seed: int = 2026) -> tuple[list, list]:
+    """One synthetic released layer's forward and backward (output, h, input grad, routing-weight
+    grad, the four adapter grads, the backward's h) through the decoded path (codec 0) and the
+    in-GEMM codec of ``fmt``: ``(codec 0's, in-GEMM's)``. Synthetic bytes: random codes and values,
+    finite scales. The expert decode cache is off meanwhile (this layer is not the run's)."""
+    import types
+
+    from poros.moe.adapters import ExpertLoraAdapter
+    from poros.moe.contracts import ExpertLayout
+    from poros.moe.inkling2.released import ReleasedSlabArena
+    from poros.moe.residency import ExpertBlockManager
+    from poros.moe.store import EXPERT_DQ_CACHE
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    was = EXPERT_DQ_CACHE.enabled
+    EXPERT_DQ_CACHE.enabled = False
+    try:
+        with torch.random.fork_rng(devices=[dev_idx]):
+            g = torch.Generator(device="cpu").manual_seed(seed)
+            layout = ExpertLayout(num_layers=1, experts_per_layer=experts, top_k=top_k,
+                                  tensor_names=("gate_up_proj", "down_proj"))
+            shapes = {"gate_up_proj": (2 * ni, h), "down_proj": (h, ni)}
+            arena = ReleasedSlabArena(layout, shapes, [fmt])
+            for e in range(experts):
+                for name, (rows, cols) in shapes.items():
+                    if fmt == "nvfp4":
+                        parts = {
+                            "factor": torch.tensor(0.0371, dtype=torch.float32),
+                            "scale": (torch.rand(rows, cols // 16, generator=g) * 3.5 + 0.25
+                                      ).to(torch.float8_e4m3fn),
+                            "codes": torch.randint(0, 256, (rows, cols // 2), generator=g,
+                                                   dtype=torch.uint8),
+                        }
+                    else:
+                        parts = {
+                            "values": (torch.randn(rows, cols, generator=g) * 2.0
+                                       ).to(torch.float8_e4m3fn),
+                            "scale": torch.randint(118, 124, (rows, cols // 32), generator=g,
+                                                   dtype=torch.uint8),
+                        }
+                    arena.write_parts((0, e), name, parts)
+            store = arena.build(torch.bfloat16)
+            residency = ExpertBlockManager(
+                store, streamed=False, capacity_bytes=store.slice_nbytes((0, 0)) * experts,
+                look_ahead=0, device=device)
+            adapter = ExpertLoraAdapter(experts, h, ni, rank=rank, alpha=2 * rank,
+                                        dropout=dropout, dtype=torch.bfloat16, device=device)
+            with torch.no_grad():
+                for p in adapter.parameters():
+                    p.copy_((torch.randn(p.shape, generator=g) * 0.02).to(device, p.dtype))
+            x = (torch.randn(tokens, h, generator=g) * 0.3).to(device, torch.bfloat16)
+            probs = torch.softmax(torch.randn(tokens, experts, generator=g), dim=-1)
+            top_w, top_i = torch.topk(probs, top_k, dim=-1)
+            top_w = (top_w / top_w.sum(-1, keepdim=True)).to(device, torch.bfloat16)
+            top_i = top_i.to(device)
+            gy = (torch.randn(tokens, h, generator=g) * 0.2).to(device, torch.bfloat16)
+            from poros.moe.modules import _rng_state
+
+            state = _rng_state(device)
+            outs = []
+            for codec in (0, _IN_GEMM_CODECS[fmt]):
+                blk = types.SimpleNamespace(
+                    layer_idx=0, num_experts=experts, store=store, residency=residency,
+                    adapter=adapter, act_fn=act, in_gemm_codec=codec)
+                plan = build_plan(top_i, top_w, experts)
+                states = [state] if dropout else None
+                with torch.no_grad():
+                    y, _, hb = experts_forward(x, plan, blk, states)
+                    dx, dw, grads, hb2 = experts_backward(x, top_w, gy, plan, blk, states)
+                outs.append([y, hb, dx, dw, *grads, hb2])
+    finally:
+        EXPERT_DQ_CACHE.enabled = was
+    return outs[0], outs[1]
+
+
 def _shapes(block) -> tuple[int, int]:
     two_i, h = block.store.tensor_shapes["gate_up_proj"]
     return int(two_i), int(h)
@@ -374,22 +537,25 @@ def experts_forward(hidden: torch.Tensor, plan: Plan, block, states: Sequence | 
     p = dropout_p(block)
     masks = Masks(plan, p, h, i, x.device, states) if p else None
     kx, kh, ps = (masks.x, masks.h, masks.scale) if masks else (None, None, 1.0)
+    codec, gu_start, d_start, ptrs, (lut, e4m3, pow2) = _in_gemm(block, x, downs is not None)
     a1 = _lora_rows(x, plan, ad.lora_A_gate_up, h, r, (r * h, h, 1), rp, True, kx, ps)
     hb = torch.empty(plan.rows, i, dtype=x.dtype, device=x.device)
     bn, wbn, ww = K.tiles(rp)
-    wgu = _weights(block, "gate_up_proj")
+    wgu = ptrs if codec else _weights(block, "gate_up_proj")
     _launch(FK._gate_up_fwd, (plan.max_tiles, K.cdiv(i, bn)),
             x, plan.row_tok, wgu, a1, ad.lora_B_gate_up, hb, plan.t_r0, plan.t_r1, plan.t_e,
-            plan.rows, h, i, r, s, cg, cu, RP=rp, BM=K.GEMM_BM, BN=bn, BK=K.GEMM_BK,
-            enable_fp_fusion=False, num_warps=K.GEMM_WARPS, num_stages=K.GEMM_STAGES)
+            plan.rows, h, i, r, s, cg, cu, gu_start, lut, e4m3, pow2, RP=rp, BM=K.GEMM_BM, BN=bn,
+            BK=K.GEMM_BK, CODEC=codec, enable_fp_fusion=False, num_warps=K.GEMM_WARPS,
+            num_stages=K.GEMM_STAGES)
     del wgu
     a2 = _lora_rows(hb, plan, ad.lora_A_down, i, r, (r * i, i, 1), rp, False, kh, ps)
     buf = torch.empty(plan.rows, h, dtype=torch.float32, device=x.device)
-    wd = _weights(block, "down_proj")
+    wd = ptrs if codec else _weights(block, "down_proj")
     _launch(FK._down_fwd, (plan.max_tiles, K.cdiv(h, wbn)),
             hb, wd, a2, ad.lora_B_down, plan.w_sorted, plan.dest, buf, plan.t_r0, plan.t_r1,
-            plan.t_e, plan.rows, h, i, r, s, RP=rp, BM=K.GEMM_BM, BN=wbn, BK=K.GEMM_BK,
-            enable_fp_fusion=False, num_warps=ww, num_stages=K.GEMM_STAGES)
+            plan.t_e, plan.rows, h, i, r, s, d_start, lut, e4m3, pow2, RP=rp, BM=K.GEMM_BM,
+            BN=wbn, BK=K.GEMM_BK, CODEC=codec, enable_fp_fusion=False, num_warps=ww,
+            num_stages=K.GEMM_STAGES)
     if downs is not None:
         downs.append(wd)
     del wd
@@ -426,22 +592,26 @@ def experts_backward(hidden: torch.Tensor, top_k_weights: torch.Tensor, grad_out
     dgu = torch.empty(plan.rows, two_i, dtype=x.dtype, device=x.device)
     dw_part = torch.empty(n_parts, plan.rows, dtype=torch.float32, device=x.device)
     buf = torch.empty(plan.rows, h, dtype=torch.float32, device=x.device)
-    wgu, wd = _weights(block, "gate_up_proj"), _weights(block, "down_proj")
+    codec, gu_start, d_start, ptrs, (lut, e4m3, pow2) = _in_gemm(block, x, downs is not None)
+    if codec:
+        wgu = wd = ptrs
+    else:
+        wgu, wd = _weights(block, "gate_up_proj"), _weights(block, "down_proj")
     _launch(FK._mid_bwd, (plan.max_tiles, n_parts),
             x, gy, plan.row_tok, wgu, wd, a1, c2, ad.lora_B_gate_up, ad.lora_A_down,
             plan.w_sorted, hb, dgu, dw_part, kh if kh is not None else x, ps, plan.t_r0,
-            plan.t_r1, plan.t_e, plan.rows, h, i, r, s, cg, cu, RP=rp, BM=K.GEMM_BM, BN=bn,
-            BK=K.GEMM_BK, DROP=kh is not None, enable_fp_fusion=False, num_warps=K.GEMM_WARPS,
-            num_stages=K.GEMM_STAGES)
+            plan.t_r1, plan.t_e, plan.rows, h, i, r, s, cg, cu, gu_start, d_start, lut, e4m3,
+            pow2, RP=rp, BM=K.GEMM_BM, BN=bn, BK=K.GEMM_BK, DROP=kh is not None, CODEC=codec,
+            enable_fp_fusion=False, num_warps=K.GEMM_WARPS, num_stages=K.GEMM_STAGES)
     if downs is not None:
         downs.append(wd)
     del wd
     c1 = _lora_rows(dgu, plan, ad.lora_B_gate_up, two_i, r, (two_i * r, 1, r), rp, False)
     _launch(FK._dx_rows, (plan.max_tiles, K.cdiv(h, wbn)),
             dgu, wgu, c1, ad.lora_A_gate_up, plan.dest, buf, kx if kx is not None else x, ps,
-            plan.t_r0, plan.t_r1, plan.t_e, plan.rows, h, i, r, s, RP=rp, BM=K.GEMM_BM, BN=wbn,
-            BK=K.GEMM_BK, DROP=kx is not None, enable_fp_fusion=False, num_warps=ww,
-            num_stages=K.GEMM_STAGES)
+            plan.t_r0, plan.t_r1, plan.t_e, plan.rows, h, i, r, s, gu_start, lut, e4m3, pow2,
+            RP=rp, BM=K.GEMM_BM, BN=wbn, BK=K.GEMM_BK, DROP=kx is not None, CODEC=codec,
+            enable_fp_fusion=False, num_warps=ww, num_stages=K.GEMM_STAGES)
     del wgu
     dw = torch.empty(plan.rows, dtype=top_k_weights.dtype, device=x.device)
     _launch(FK._sum_parts_to, (K.cdiv(plan.rows, 1024),),

@@ -57,7 +57,7 @@ Before any command: `--version` (`-V`), `--json`, `--plain`, `--no-anim`, `--the
 | `--recipe NAME` | `sft`, `dpo`, `ipo`, `kto`, `orpo`, `simpo`, `auto`, or `my_loop.py` | `auto` |
 | `--from RUN` | start from a run's adapter, or a checkpoint of it | a fresh adapter |
 | `--eval FILE` | rows to score | chats and pairs: 5% held out; text: none (`--recipe sft` holds 5% out) |
-| `--store WHERE` | on CUDA, a MoE model's experts: `ram`, `ssd` (`~/.poros/sss`), `ssd:/path` or a folder | `ram` |
+| `--store WHERE` | on CUDA, the frozen weights (a MoE model's experts, a dense model's layers): `ram`, `ssd` (`~/.poros/sss`), `ssd:/path` or a folder | `ram` |
 | `--store FOLDER` | on a Mac, the store folder for the 4-bit copy | a drive with room |
 | `--sss-ram SIZE` | the SSD store's read buffer | `4G` |
 | `--name NAME` | the run's name | model, data, date |
@@ -65,8 +65,7 @@ Before any command: `--version` (`-V`), `--json`, `--plain`, `--no-anim`, `--the
 | `--detach`, `-d` | train in the background | off |
 | `key=value` | any config field: `path=fast`, `dpo_beta=0.2` | the recipe's |
 
-`--store ssd` on a dense model and `--gpu` on `train` are refused. [Streaming and
-memory](streaming.md) explains stores and paths.
+`--gpu` on `train` is refused. [Streaming and memory](streaming.md) explains stores and paths.
 
 ### `data`
 
@@ -240,6 +239,7 @@ measured. ([What fits](training.md#what-fits).)
 | `poros jobs logs ID [-f]` | a job's log, by its id alone (`--json`: its `events.jsonl` rows) |
 | `poros jobs cancel ID`, `poros jobs resume ID` | stops a job with a checkpoint; reruns a stopped or failed one |
 | `poros report PATH [--md] [--no-html] [-o FILE]`, `poros leaderboard PATH [-t N]`, `poros bench run\|matrix\|compare\|report` | benchmark reports, rankings and the harness ([Benchmarks](bench.md)) |
+| `poros media`, `poros media train\|sample\|transcribe\|repair\|lab\|models` | speech, music, sound, image and video adapters; alone, a picker that trains and then renders a sample ([Media](media.md)) |
 | `poros chat RUN [--prompt TEXT] [--compare]` | talks to a trained run (`--prompt` for one answer, `--compare` adds the base model's answer) |
 | `poros docs [TOPIC [WORDS]]` | these pages offline |
 | `poros agents [COMMAND]` | the coding-agent guide, or a command in their form (`poros agents train ... --check` prints the verdict, download size and questions without starting) |
@@ -318,7 +318,7 @@ Unlike the variables above, these select GPU kernels and can change the values a
 
 | Variable | Does |
 | --- | --- |
-| `POROS_LINEAR_ATTENTION` | The `linear_attention` setting is the usual way, and this variable does the same for dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs. Set `kernel` for Poros's GPU kernel, `reference` (or unset) for the standard implementation, or `windowed` for slower testing. Results differ from the standard implementation. See [Linear attention](training.md#linear-attention). |
+| `POROS_LINEAR_ATTENTION` | The `linear_attention` setting is the usual way, and this variable does the same for dense Qwen3.5, 3.6, and 3.8 models on NVIDIA GPUs. Leave it unset (or set `kernel`) for Poros's GPU kernel, set `reference` for the standard implementation, or set `windowed` for slower testing. The kernel's results are close to, not identical to, the standard implementation. See [Linear attention](training.md#linear-attention). |
 | `POROS_INKLING_ATTENTION` | Set to `fused` or `eager` to force Inkling 2 Mini's attention kernel on or off (by default Poros decides after a card check). For troubleshooting. |
 | `POROS_RELEASED_DECODER=torch` | Decodes NVFP4/MXFP8 weights with PyTorch instead of the GPU kernel. For troubleshooting. |
 

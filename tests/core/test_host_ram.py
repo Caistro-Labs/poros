@@ -403,3 +403,34 @@ def test_resident_blocks_keep_no_host_copy_and_the_same_tensors(cpu_only):
     got = model.state_dict()
     for k, v in ref.items():
         assert torch.equal(got[k], v), k
+
+
+def test_a_block_kept_resident_moves_whole_or_stays_streamed(cpu_only, monkeypatch):
+    """A block whose device copy runs out of memory part way stays streamed as it was (its host
+    copies kept, nothing of it moved), and so do the ones after it."""
+    from poros.core.residency import BlockManager
+
+    model = _tiny_qwen(layers=4)
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    bm = BlockManager(model, block_size=1)
+    bm.offload_all_to_cpu()
+    real_to, calls = torch.Tensor.to, []
+
+    def to(self, *args, **kwargs):  # block 1's 3rd copy fails
+        calls.append(1)
+        if len(calls) == bm_params[0] + 3:
+            raise torch.OutOfMemoryError("CUDA out of memory (test)")
+        return real_to(self, *args, **kwargs)
+
+    bm_params = [len(list(bm.get_block_named_parameters(0)))]
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    assert bm.keep_resident([0, 1, 2], torch.device("cpu")) == 1
+    monkeypatch.setattr(torch.Tensor, "to", real_to)
+    assert bm.resident_block_ids == {0} and sorted(bm._cpu_weight_store) == [1, 2, 3]
+    assert all(p.numel() > 0 for p in bm.get_block_parameters(0))
+    assert all(p.numel() == 0 for b in (1, 2, 3) for p in bm.get_block_parameters(b))
+    for bid in (1, 2, 3):
+        bm.load_block_for_inference(bid, device=torch.device("cpu"))
+    got = model.state_dict()
+    for k, v in ref.items():
+        assert torch.equal(got[k], v), k

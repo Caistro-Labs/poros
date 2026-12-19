@@ -14,7 +14,9 @@ adapter path and activations), a few fused kernels instead of the pass chains. I
   no DoRA, no LoRA bias): its forward becomes ``LoraLinears`` on that linear alone;
 * a Qwen2/Qwen3/Llama/Mistral-style attention's q/k/v (called in that order on one input): one
   ``LoraLinears`` over the three, the input cast once;
-* a SwiGLU MLP of those classes: one ``SwiGLUMLP``.
+* a SwiGLU MLP of those classes: one ``SwiGLUMLP``;
+* a Qwen3.5 decoder layer: transformers' forward, its two residual adds made by the token mixer's
+  output linear and the MLP in their epilogues (``_zc_layer_forward``).
 
 Anything else keeps PEFT's forward. Every Poros path runs the same installed modules, so streamed,
 resident, sequential and block-major stay bitwise-equal to each other; against PEFT's own modules
@@ -46,10 +48,32 @@ logger = logging.getLogger(__name__)
 # any one family is needed). q/k/v are called in that order on one tensor; the MLP is
 # down(act(gate(x)) * up(x)) with act SiLU; the decoder layer adds the MLP output straight to the
 # residual (no norm after the MLP), which is what lets ``output_unused`` skip the down GEMM.
-QKV_ATTENTION = ("Qwen2Attention", "Qwen3Attention", "LlamaAttention", "MistralAttention")
-SWIGLU_MLP = ("Qwen2MLP", "Qwen3MLP", "LlamaMLP", "MistralMLP")
+QKV_ATTENTION = ("Qwen2Attention", "Qwen3Attention", "LlamaAttention", "MistralAttention",
+                 "Qwen3_5Attention")
+SWIGLU_MLP = ("Qwen2MLP", "Qwen3MLP", "LlamaMLP", "MistralMLP", "Qwen3_5MLP")
+# A Gated DeltaNet's input projections run as one group over their shared input, as q/k/v do
+# (in_proj_a, the fourth, alone): one cast of the input, one product of the stacked A's, one
+# input gradient for the three. Named in the order the layer calls them.
+GDN_INPUTS = {"Qwen3_5GatedDeltaNet": ("in_proj_qkv", "in_proj_z", "in_proj_b")}
+# Qwen3.5 decoder layers whose two residual adds the token mixer's output linear and the fused
+# MLP's down linear make in their epilogues (``_zc_layer_forward``): the same fp32 sums, two
+# passes over the hidden states fewer
+RESIDUAL_EPILOGUE_LAYERS = ("Qwen3_5DecoderLayer",)
 RESIDUAL_MLP_LAYERS = ("Qwen2DecoderLayer", "Qwen3DecoderLayer", "LlamaDecoderLayer",
-                       "MistralDecoderLayer")
+                       "MistralDecoderLayer", "Qwen3_5DecoderLayer")
+
+# Qwen3.5's RMSNorms: zero-centred (the normalized fp32 row times 1 + weight) through the fused
+# RMSNorm (``lora.RMSNorm`` with the weight 1 + w), and the linear attention's gated RMSNorm
+# (weight times the normalized row times silu(gate)) through one kernel each way
+# (``poros.moe.qwen4.gdn_kernels._RMSNormGatedFn``). fp32 inputs, frozen weights; the row's mean
+# is a tree sum, so values differ from transformers' by fp32 rounding.
+ZC_RMS_NORMS = ("Qwen3_5RMSNorm",)
+# Qwen3.5's full attention: its unmasked causal fp32 calls (every training row's) through
+# ``attention.fp32_attention_forward`` (poros.core.fused.attn32: fp32 accuracy on the tensor
+# cores) instead of SDPA's math backend or its memory-efficient kernel; values differ from
+# theirs by fp32 rounding. A masked call keeps the model's attention.
+FP32_ATTENTION = ("Qwen3_5Attention",)
+GATED_RMS_NORMS = ("Qwen3_5RMSNormGated",)
 
 # Decoder layers run whole by ``_layer_forward`` (transformers' Qwen2 layer + attention code,
 # over the fused Functions); their norms must be one of these RMSNorm classes.
@@ -147,11 +171,64 @@ def _linear_forward(self: nn.Module, x: torch.Tensor, *args: Any, **kwargs: Any)
         if out is not None:
             return out
     if args or kwargs or not _usable(x) or _adapter(self) is None:
-        return self._poros_peft_forward(x, *args, **kwargs)
+        return self._poros_peft_forward(x, *args, **kwargs)  # a residual left: the layer adds it
     from poros.core.fused.lora import LoraLinears
 
     lin = _lin(self)
-    return LoraLinears.apply(x, None, [lin], -1, None, lin.A, lin.B)[0]
+    res = vars(self).pop(_RES, None)  # the layer's residual (_zc_layer_forward), added here
+    return LoraLinears.apply(x, res, [lin], -1, None, lin.A, lin.B)[0]
+
+
+_RES = "_poros_res"
+
+
+def _plus_residual(mod: nn.Module, res: torch.Tensor, out: Any) -> Any:
+    """``res + out`` where ``mod``'s fused forward did not add ``res`` itself (its own forward
+    ran): transformers' residual add, as the layer makes it."""
+    if vars(mod).pop(_RES, None) is None:
+        return out
+    return res + out
+
+
+def _zc_layer_forward(self: nn.Module, hidden_states: torch.Tensor,
+                      position_embeddings: Any = None, attention_mask: Any = None,
+                      position_ids: Any = None, past_key_values: Any = None,
+                      **kwargs: Any) -> torch.Tensor:
+    """transformers' Qwen3.5 decoder layer forward, its two residual adds made by the token
+    mixer's output linear and the MLP's down linear in their epilogues (``LoraLinears`` and
+    ``SwiGLUMLP`` with ``res``): the same fp32 sums (res + out), without two passes over the
+    hidden states. Where either runs its own forward, the layer adds as before."""
+    linear = getattr(self, "block_type", None) == "linear_attention"
+    mixer = getattr(self, "linear_attn" if linear else "self_attn", None)
+    out = getattr(mixer, "out_proj" if linear else "o_proj", None)
+    if (past_key_values is not None or out is None or not _usable(hidden_states)
+            or getattr(self, "block_type", None) not in ("linear_attention", "full_attention")):
+        return self._poros_orig_forward(
+            hidden_states, position_embeddings=position_embeddings,
+            attention_mask=attention_mask, position_ids=position_ids,
+            past_key_values=past_key_values, **kwargs)
+    residual = hidden_states
+    h = self.input_layernorm(hidden_states)
+    vars(out)[_RES] = residual
+    try:
+        if linear:
+            h = mixer(hidden_states=h, cache_params=past_key_values,
+                      attention_mask=attention_mask, **kwargs)
+        else:
+            h, _ = mixer(hidden_states=h, attention_mask=attention_mask,
+                         position_ids=position_ids, past_key_values=past_key_values,
+                         position_embeddings=position_embeddings, **kwargs)
+    except BaseException:
+        vars(out).pop(_RES, None)
+        raise
+    h = _plus_residual(out, residual, h)
+    vars(self.mlp)[_RES] = residual = h
+    try:
+        h = self.mlp(self.post_attention_layernorm(h))
+    except BaseException:
+        vars(self.mlp).pop(_RES, None)
+        raise
+    return _plus_residual(self.mlp, residual, h)
 
 
 class _QKV:
@@ -185,18 +262,76 @@ class _QKV:
         return None
 
 
+def _attn32_forward(self: nn.Module, hidden_states: torch.Tensor, position_embeddings: Any = None,
+                    attention_mask: Any = None, past_key_values: Any = None,
+                    **kwargs: Any) -> Any:
+    from poros.core.fused import attention as fa
+
+    cfg = self.config
+    was = getattr(cfg, "_attn_implementation", None)
+    if (attention_mask is not None or past_key_values is not None or not _usable(hidden_states)
+            or was not in ("sdpa", fa.LONG_NAME)):
+        return self._poros_orig_forward(hidden_states, position_embeddings=position_embeddings,
+                                        attention_mask=attention_mask,
+                                        past_key_values=past_key_values, **kwargs)
+    fa.register_fp32()
+    cfg._attn_implementation = fa.FP32_NAME  # this call's attention function, then back
+    try:
+        return self._poros_orig_forward(hidden_states, position_embeddings=position_embeddings,
+                                        attention_mask=None, past_key_values=None, **kwargs)
+    finally:
+        cfg._attn_implementation = was
+
+
+def attn32_installed(model: nn.Module) -> bool:
+    """Whether ``install`` routed a full attention's causal unmasked calls through
+    ``poros.core.fused.attn32`` (``_attn32_forward``): the run's record says so."""
+    modules = getattr(model, "modules", None)
+    return callable(modules) and any(
+        getattr(vars(m).get("forward"), "__func__", None) is _attn32_forward for m in modules())
+
+
 def _mlp_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
     mods = (self.gate_proj, self.up_proj, self.down_proj)
     if not _usable(x) or any(_adapter(m) is None for m in mods):
-        return self._poros_orig_forward(x)
+        return self._poros_orig_forward(x)  # a residual left: the layer adds it
     from poros.core.fused.lora import SwiGLUMLP
 
     gate, up, down = (_lin(m) for m in mods)
     if not (gate.r == up.r == down.r):
         return self._poros_orig_forward(x)
     skip = bool(getattr(self, "_poros_output_unused", False))
-    return SwiGLUMLP.apply(x, None, gate, up, down, skip, gate.A, gate.B, up.A, up.B, down.A,
+    res = vars(self).pop(_RES, None)  # the layer's residual (_zc_layer_forward), added here
+    return SwiGLUMLP.apply(x, res, gate, up, down, skip, gate.A, gate.B, up.A, up.B, down.A,
                            down.B)
+
+
+def _frozen_f32(w: Any, x: torch.Tensor) -> bool:
+    return (isinstance(w, torch.Tensor) and w.dtype == torch.float32 and not w.requires_grad
+            and w.device == x.device)
+
+
+def _zc_norm_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    w = self.weight
+    if not (_usable(x) and _frozen_f32(w, x) and isinstance(getattr(self, "eps", None), float)):
+        return self._poros_orig_forward(x)
+    from poros.core.fused.lora import RMSNorm
+
+    return RMSNorm.apply(x, w, self.eps, True)  # the weight 1 + w, formed in its kernels
+
+
+def _gated_norm_forward(self: nn.Module, hidden_states: torch.Tensor,
+                        gate: torch.Tensor) -> torch.Tensor:
+    w = self.weight
+    D = hidden_states.shape[-1]
+    if not (_usable(hidden_states) and _frozen_f32(w, hidden_states)
+            and gate.dtype == torch.float32 and gate.shape == hidden_states.shape
+            and getattr(self, "activation", None) == "silu" and D & (D - 1) == 0
+            and isinstance(getattr(self, "variance_epsilon", None), float)):
+        return self._poros_orig_forward(hidden_states, gate)
+    from poros.moe.qwen4.gdn_kernels import _RMSNormGatedFn
+
+    return _RMSNormGatedFn.apply(hidden_states, gate, w, self.variance_epsilon, False)
 
 
 def _silu(mod: nn.Module) -> bool:
@@ -323,6 +458,18 @@ def install(model: nn.Module) -> Dict[str, int]:
                 counts["layers"] += 1
             elif why not in refused:
                 refused.append(why)
+        if name in RESIDUAL_EPILOGUE_LAYERS and "_poros_orig_forward" not in vars(mod):
+            mod._poros_orig_forward = mod.forward
+            mod.forward = types.MethodType(_zc_layer_forward, mod)
+        if (name in ZC_RMS_NORMS or name in GATED_RMS_NORMS) \
+                and "_poros_orig_forward" not in vars(mod):
+            mod._poros_orig_forward = mod.forward
+            mod.forward = types.MethodType(
+                _zc_norm_forward if name in ZC_RMS_NORMS else _gated_norm_forward, mod)
+        if name in FP32_ATTENTION and torch.cuda.is_available() \
+                and "_poros_orig_forward" not in vars(mod):
+            mod._poros_orig_forward = mod.forward
+            mod.forward = types.MethodType(_attn32_forward, mod)
         if name in SWIGLU_MLP and _silu(mod) and all(
                 _adapter(getattr(mod, p, None)) is not None
                 for p in ("gate_proj", "up_proj", "down_proj")):
@@ -335,6 +482,11 @@ def install(model: nn.Module) -> Dict[str, int]:
             for m in group.mods:
                 m._poros_qkv = group
             counts["qkv_groups"] += 1
+        elif name in GDN_INPUTS and all(_adapter(getattr(mod, p, None)) is not None
+                                        for p in GDN_INPUTS[name]):
+            group = _QKV(*(getattr(mod, p) for p in GDN_INPUTS[name]))
+            for m in group.mods:
+                m._poros_qkv = group
     for mod in model.modules():
         if _static_ok(mod) and getattr(mod, "_poros_lin_ok", True) \
                 and "_poros_peft_forward" not in vars(mod):
@@ -396,7 +548,12 @@ def refusals(model: nn.Module) -> List[str]:
 
 
 def uninstall(model: nn.Module) -> None:
-    """Restore every forward ``install`` replaced."""
+    """Restore every forward ``install`` replaced (and a dense Qwen3.5's layer graphs)."""
+    from poros.core.fused import layer_graphs
+
+    if any(layer_graphs._ORIG in vars(m) for m in model.modules()):
+        layer_graphs.uninstall(model)
+        layer_graphs.clear()
     for mod in model.modules():
         for attr in ("_poros_orig_forward", "_poros_peft_forward"):
             if attr in vars(mod):
@@ -404,8 +561,9 @@ def uninstall(model: nn.Module) -> None:
                 delattr(mod, attr)
         if "_poros_qkv" in vars(mod):
             del mod._poros_qkv
-        if "_poros_output_unused" in vars(mod):
-            del mod._poros_output_unused
+        for attr in ("_poros_output_unused", _RES):
+            if attr in vars(mod):
+                delattr(mod, attr)
     for attr in (_ATTR, _REFUSED_ATTR):
         if attr in vars(model):
             delattr(model, attr)

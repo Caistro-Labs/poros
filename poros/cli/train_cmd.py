@@ -135,6 +135,19 @@ def hold_mac() -> Any:
     return lock
 
 
+def _graphed(cfg: Any) -> bool:
+    """Whether the recipe's block_size gives way to the check's for this run: a dense Qwen3.5
+    model's chat or SFT rows (poros.preflight.fit.graphed_applies, config.json as read here)."""
+    from poros.plan.configs import read_model_config
+    from poros.preflight.fit import _loop_kind, graphed_applies
+
+    settings = {n: getattr(cfg, n) for n in ("quantization", "fused_compute", "path",
+                                              "max_seq_length")}
+    return graphed_applies(settings, read_model_config(cfg.model_name_or_path,
+                                                       cfg.model_revision),
+                           rows=_loop_kind(cfg) == "rows")
+
+
 def _mac_gate(cfg: Any, plan_gate, mt, submit, job_id) -> Optional[Any]:
     """Before a run on a Mac: the gate, one run per machine, and no sleep until it ends. A job's
     turn already holds the lock; what this returns holds it for anyone else."""
@@ -510,6 +523,9 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
         if mt in moe_route_types():  # a dense setting: poros.moe refuses one you say
             cfg.block_size = None
             _write_resolved(cfg, choice)
+        elif _graphed(cfg):  # a dense Qwen3.5's: the check takes 1 (fit.graphed_block)
+            cfg.block_size = None
+            _write_resolved(cfg, choice)
     if sim:
         gpu, card = simulate.GPU[0], simulate.GPU[1] / c.GIB  # the stand-in is said in GiB
     elif mac:
@@ -553,8 +569,15 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
         gpu, card = _gpu()
     if not mac:  # a CUDA run's own defaults (the simulator stands in for one): block-major.
         # After the plan gate, which plans the config as written and says when CUDA trains this.
+        from poros.core.errors import PorosError
         from poros.plan.configs import read_model_config
+        from poros.preflight.start import store_room
 
+        try:  # store: ssd: room on its disk, before began() clears a run it replaces
+            store_room(cfg, read_model_config(cfg.model_name_or_path, cfg.model_revision))
+        except PorosError as exc:
+            friendly_error(exc)
+            return None
         said = cfg.path_reason  # a path the fit decided: its note is said already
         cfg.apply_cuda_defaults(read_model_config(cfg.model_name_or_path, cfg.model_revision)
                                 or ({"model_type": mt} if mt else None))
@@ -1168,9 +1191,12 @@ def _write_resolved(cfg: Any, choice: Any, ran_path: Optional[str] = None) -> No
 def stop_said(step: int, checkpoint: str, job_id: str = "") -> str:
     """A stopped run in a sentence. An agent's names a checkpoint as its listing does: a recipe
     counts its folders from 0, so checkpoint-21 holds 22 steps and is poros://<run>/weights/22."""
+    from poros import runs
     from poros.core.env import under_agent
 
-    held = f"poros://{job_id}/weights/{step}" if under_agent() and job_id else checkpoint
+    folder = Path(checkpoint).parent  # a run of the registry, by its id: a foreground one too
+    run = job_id or (folder.name if folder.parent == runs.root() else "")
+    held = f"poros://{run}/weights/{step}" if under_agent() and run else checkpoint
     return f"stopped after step {step}; {held} holds the run so far"
 
 
@@ -1330,9 +1356,26 @@ def _oom(exc: Any, cfg: Any, config_path: str, st: TrainState,
     if sys.platform == "darwin":  # the message says what to do; a block size would not help
         friendly_error(exc)
         return
-    bs = getattr(exc, "block_size", None) or cfg.block_size or 4
+    moe_path = getattr(exc, "moe_path", None)  # a MoE run: no block_size, path=sequential
+    bs = 1 if moe_path else getattr(exc, "block_size", None) or cfg.block_size or 4
     seq = getattr(exc, "seq_len", None) or cfg.max_seq_length
     fixes: List[Fix] = []
+    continued = bool(moe_path and moe_path != "sequential" and getattr(exc, "resumed", False))
+    if continued:  # `runs continue` refuses path=, as any changed setting: the resume's remedy
+        from poros.core.errors import OOM_MOE_CONTINUED, OOM_MOE_RESUMED
+
+        exc.info.remediation = exc.info.remediation.replace(OOM_MOE_RESUMED, OOM_MOE_CONTINUED)
+        exc.info.fix = {}
+    elif moe_path and moe_path != "sequential" and config_path.startswith("poros "):
+        # the model form (config_path: its command) takes path as a setting, never --path
+        said = term.current_argv() or shlex.split(config_path)[1:]
+        fixes.append(Fix("Retry with path=sequential", "poros " + shlex.join(
+            [a for a in said if not a.startswith("path=")] + ["path=sequential"]),
+            "one micro-batch's activations at a time, slower steps"))
+    elif moe_path and moe_path != "sequential":
+        fixes.append(Fix("Retry with --path sequential",  # the config-file form takes flags only
+                         _argv_with(config_path, path="sequential"),
+                         "one micro-batch's activations at a time, slower steps"))
     if bs > 1:
         nb = max(1, bs // 2)
         fixes.append(
@@ -1342,7 +1385,7 @@ def _oom(exc: Any, cfg: Any, config_path: str, st: TrainState,
                 "fewer layers resident, slower steps",
             )
         )
-    if seq > 128:
+    if seq > 128 and not getattr(exc, "resumed", False):  # a resume keeps its length
         ns = max(128, seq // 2)
         fixes.append(
             Fix(
@@ -1354,10 +1397,12 @@ def _oom(exc: Any, cfg: Any, config_path: str, st: TrainState,
     where = f"at step {st.step}" if st.step else "before the first step"
     reason = f"the GPU ran out of memory {where}"
     peak = f"{c.ceil1(c.gib(st.vram_peak_gb)):.1f} of {c.gib(st.card_gb):.1f} GiB"
-    ctx = [f"block {bs} · seq {seq} · peak {peak}"]
+    ctx = [f"{f'path {moe_path}' if moe_path else f'block {bs}'} · seq {seq} · peak {peak}"]
     remedy = getattr(exc, "reference_remedy", None)
     if remedy:  # a looped run on the fused expert kernels (poros.train.compute.out_of_memory)
         ctx.append(remedy)
+    if continued:
+        ctx.append(OOM_MOE_CONTINUED)
     if contract.json_mode():  # the error object, never a menu
         friendly_error(exc)
     oom_code = contract.EXIT_CODES["E_OOM"]

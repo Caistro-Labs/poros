@@ -204,6 +204,10 @@ def evaluate(
         _eval_as_trained(folder, adapter_dir, cfg, t, w, trust_remote_code=trust_remote_code)
         return
     short = cfg.model_name_or_path.rstrip("/").split("/")[-1]
+    from poros.moe.legacy import recorded_targets
+
+    # a MoE adapter saved before 1.0.5 with its experts alone: rebuilt as it trained
+    cfg.lora_target_modules = recorded_targets(cfg.lora_target_modules, adapter_dir)
     try:
         from poros.train.trainer import PorosTrainer
 
@@ -289,7 +293,7 @@ def _eval_as_trained(folder: Path, adapter_dir: Path, cfg: "PorosConfig", t, w: 
     note = ("it held no rows out: these are rows it trained on"
             if out.rows_from == "file" else "")
     t.print(views.evaluated(out, w, name=folder.name, note=note,
-                            then=f"poros export {adapter_dir} -o ./merged"))
+                            then=f"poros export {adapter_dir} --format merged -o ./merged"))
     if contract.json_mode():
         contract.emit(out)
 

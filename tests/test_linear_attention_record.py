@@ -95,23 +95,25 @@ def test_the_verdict_flag_goes_through_a_real_checkpoint(tmp_path, monkeypatch, 
     monkeypatch.delenv(ENV)
     back = _trainer(tmp_path / "b", monkeypatch)
     back.compute.install_linear_attention()
-    assert _rule(back) is None  # unset: the reference at setup
+    assert _rule(back) is not None and _rule(back).path is None  # unset: the kernel, undecided
     back.load_checkpoint(str(ckpt))  # a training resume
     assert back.config.ran_compute["linear_attention"] == "kernel"
     assert _rule(back).path == ("kernel" if decided else None)
     assert back.config.ran_compute["linear_attention_decided"] is decided
 
 
-def test_an_unset_run_writes_no_new_record_key(tmp_path, monkeypatch, card):
-    """Variable unset: the serialized ran_compute holds no Gated DeltaNet key at all (the
-    reference by no one's request leaves no trace); the run still knows its mode."""
+def test_an_unset_run_on_a_card_records_the_default_kernel(tmp_path, monkeypatch, card):
+    """Variable unset on a card (1.0.5): the serialized ran_compute records the kernel and why
+    (the default), as the record does, so a resume or an eval takes the same arithmetic."""
+    from poros.core.compute import LINEAR_ATTENTION_DEFAULT
+
     monkeypatch.delenv(ENV, raising=False)
     tr = _trainer(tmp_path / "a", monkeypatch)
     tr.compute.install_linear_attention()
     saved = json.loads((_save(tr, tmp_path / "a") / "poros_config.json").read_text())
-    assert not [k for k in (saved.get("ran_compute") or {}) if k.startswith("linear_attention")]
-    assert not [k for k in tr.compute.record() if k.startswith("linear_attention")]
-    assert tr.compute.ran["linear_attention"] == "reference"
+    assert saved["ran_compute"]["linear_attention"] == "kernel"
+    assert saved["ran_compute"]["linear_attention_reason"] == LINEAR_ATTENTION_DEFAULT
+    assert tr.compute.record()["linear_attention"] == "kernel"
 
 
 @pytest.mark.parametrize("mode", ["kernel", "windowed", "reference", None],
@@ -119,13 +121,18 @@ def test_an_unset_run_writes_no_new_record_key(tmp_path, monkeypatch, card):
 def test_an_unset_resume_restores_a_recorded_mode_and_leaves_none_where_none_was(
         tmp_path, monkeypatch, card, mode):
     """A checkpoint that recorded a mode (kernel, windowed, an explicit reference), resumed
-    with the variable unset: that mode, recorded again; one without the keys (an unset run's,
-    a 1.0.0 one): the reference, and still no key."""
+    with the variable unset: that mode, recorded again; one without the keys (a 1.0.0 to
+    1.0.4 unset run's): the reference, recorded with why (the setup's default was the kernel)."""
     if mode is not None:
         monkeypatch.setenv(ENV, mode)
     tr = _trainer(tmp_path / "a", monkeypatch)
     tr.compute.install_linear_attention()
     ckpt = _save(tr, tmp_path / "a")
+    if mode is None:  # as an unset run before 1.0.5 wrote it: no Gated DeltaNet key
+        cfg = json.loads((ckpt / "poros_config.json").read_text())
+        cfg["ran_compute"] = {k: v for k, v in (cfg.get("ran_compute") or {}).items()
+                              if not k.startswith("linear_attention")}
+        (ckpt / "poros_config.json").write_text(json.dumps(cfg))
     monkeypatch.delenv(ENV, raising=False)
     back = _trainer(tmp_path / "b", monkeypatch)
     back.compute.install_linear_attention()
@@ -133,7 +140,11 @@ def test_an_unset_resume_restores_a_recorded_mode_and_leaves_none_where_none_was
     kept = {k: v for k, v in (back.config.ran_compute or {}).items()
             if k.startswith("linear_attention")}
     if mode is None:
-        assert kept == {} and back.compute.ran["linear_attention"] == "reference"
+        from poros.train.compute import LINEAR_ATTENTION_UNRECORDED
+
+        assert back.compute.ran["linear_attention"] == "reference" and _rule(back) is None
+        assert kept["linear_attention"] == "reference"
+        assert kept["linear_attention_reason"] == LINEAR_ATTENTION_UNRECORDED
     else:
         assert kept["linear_attention"] == mode
         from poros.train.compute import LINEAR_ATTENTION_RESUMED
@@ -185,7 +196,8 @@ def _peft_27b_layout():
 def test_an_unset_27b_shaped_run_writes_what_the_head_writes(tmp_path, monkeypatch, card):
     """The variable unset, a 27B-shaped stand-in on a card: its setup event's compute record,
     its ran_compute and its saved poros_config.json are byte for byte those of the same run
-    without the switch (a8d784071: no install_linear_attention at setup)."""
+    without the switch (a8d784071: no install_linear_attention at setup), but for the 1.0.5
+    default's own keys (the kernel, and why)."""
     from poros.train.compute import RunCompute
     from tests.test_train_loop_cpu import _make_trainer
 
@@ -201,11 +213,19 @@ def test_an_unset_27b_shaped_run_writes_what_the_head_writes(tmp_path, monkeypat
         if switch:
             tr.compute.install_linear_attention()
         tr.compute.note(fused_compute_probe="kept")  # another choice noted after it, as setup does
-        record = json.dumps(tr.compute.record(), sort_keys=True)
-        ran = json.dumps(tr.config.ran_compute, sort_keys=True)
-        saved = (_save(tr, out) / "poros_config.json").read_bytes()
-        return record, ran, saved
+        keys.update(k for k in tr.compute.record() if k.startswith("linear_attention"))
 
+        def strip(d):
+            return {k: v for k, v in (d or {}).items() if not k.startswith("linear_attention")}
+
+        record = json.dumps(strip(tr.compute.record()), sort_keys=True)
+        ran = json.dumps(strip(tr.config.ran_compute), sort_keys=True)
+        saved = json.loads((_save(tr, out) / "poros_config.json").read_bytes())
+        saved["ran_compute"] = strip(saved.get("ran_compute"))
+        return record, ran, json.dumps(saved, sort_keys=True)
+
+    keys: set = set()
     with_switch = run(True)
+    assert {"linear_attention", "linear_attention_reason"} <= keys
     monkeypatch.setattr(RunCompute, "install_linear_attention", lambda self: None)
     assert with_switch == run(False)

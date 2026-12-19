@@ -394,6 +394,8 @@ class _Loop(_TrainerState):
         if self._sss_pass_shapes:  # a sequential update that sizes the expert cache
             shapes, self._sss_pass_shapes = self._sss_pass_shapes, []
             self.compute.cache_after_update(self.model, shapes)
+        if self.block_manager is not None:  # a dense model's: what stays on the GPU
+            self.compute.dense_update()
         self._ran_loop(block_major=False)
 
     def release_visit_outputs(self) -> None:
@@ -411,6 +413,8 @@ class _Loop(_TrainerState):
         loop, and its loop layers' experts are needed at every pass), the expert cache is sized
         before it -- before update 2's first pass, on update 1 measured through its step -- and
         its shape kept for ``end_passes``."""
+        if self.block_manager is not None:
+            self.compute.dense_pass(block_major._shape(batch))
         grows = self._sss_source is not None or getattr(self.model, "poros_visits", False)
         if grows and self.block_manager is None:  # a MoE SSD store, or a looped decoder
             shape = block_major._shape(batch)
@@ -517,6 +521,10 @@ class _Loop(_TrainerState):
         compute.note(expert_optimizer={
             device: {k: v for k, v in i.items() if k in ("path", "seconds_per_update")}
             for device, i in impl.items()})
+        if getattr(self.optimizer, "fp8", False):  # precision: fast
+            compute.note(precision="fast", expert_optimizer_moments=(
+                "8-bit: float8 e4m3 codes in blocks of 256 beside an fp32 scale; v as its root, "
+                "rounded up"))
 
     def _initialize_optimizer(self) -> None:
         """Initialize AdamW optimizer and optional LR scheduler."""
@@ -803,7 +811,12 @@ class _Loop(_TrainerState):
         was_training = self.model.training
         self.model.eval()
         try:
-            with kept_rng(self.device):
+            with kept_rng(self.device), contextlib.ExitStack() as scoring:
+                if self.block_manager is not None and self._scores_block_major():
+                    # its token ids read once, within the kept generators: the pass reads ahead
+                    dataloader = list(dataloader)
+                    scoring.enter_context(self._block_major_scoring(
+                        self._move_batch_to_device(b) for b in dataloader))
                 for batch in dataloader:
                     if seen is not None:  # each batch's tokens and labels, in order
                         for key in ("input_ids", "labels"):

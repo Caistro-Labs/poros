@@ -8,7 +8,8 @@ Orchestrates, in order (workstream-c.md C3):
 4. build the ``ExpertResidency`` (workstream A; ``streamed=False`` pins
    everything — the parity-reference configuration, README §4),
 5. install the managed MoE blocks (workstream B),
-6. attach resident expert LoRA adapters to the managed blocks (workstream B),
+6. attach resident expert LoRA adapters to the managed blocks (workstream B), and fp32 LoRA
+   to the decoder layers' other linears ``lora_target_modules`` selects (``poros.moe.adapters``),
 7. stream the remaining *dense* parameters by composing the existing
    blockwise engine through its ``managed_parameter_filter`` seam
    (import-only reuse of ``poros.patch.hf.patch_hf_model``, zero edits).
@@ -99,6 +100,11 @@ class MoeConfig:
     #: changes the numbers; block-major MoE uses 1 so each MoE layer runs all G microsteps in a
     #: row and its decoded experts are reused across them (poros.moe.store.EXPERT_DQ_CACHE).
     dense_block_size: int | None = None
+    #: The non-expert linears adapted beside the experts (``poros.moe.arch.layer_targets``):
+    #: None, the default set (attention, linear attention, hyper-connections, shared expert and
+    #: dense MLP layers); "experts", none (every release before 1.0.5); a name or a list, those.
+    #: A decoder that runs as visits (Inkling 2) adapts its own attention and takes None only.
+    lora_target_modules: str | tuple[str, ...] | list[str] | None = None
 
 
 def streaming_config(model_config: object, *, store: Any = None, **knobs: Any) -> MoeConfig:
@@ -438,6 +444,15 @@ def prepare_moe(
     # A decoder that runs its layers as visits (Inkling 2: a loop, a stack of block states
     # between layers) adapts its attention too and streams through poros.moe.inkling2.visits.
     visits = bool(getattr(model, "poros_visits", False))
+    if visits and config.lora_target_modules is not None:
+        raise ValueError("a decoder that runs as visits (Inkling 2) adapts its experts and its "
+                         "own attention: lora_target_modules must be unset")
+    if not visits:  # the other linears of the decoder layers (poros.moe.adapters)
+        from poros.moe.adapters import attach_layer_adapters
+
+        attach_layer_adapters(model, arch, config.lora_target_modules, rank=config.lora_rank,
+                              alpha=config.lora_alpha, dropout=config.lora_dropout,
+                              seed=config.seed)
     if visits:
         model.poros_attach_attention_adapters(
             config.lora_rank, config.lora_alpha, config.lora_dropout, config.seed)

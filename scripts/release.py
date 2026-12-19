@@ -215,7 +215,7 @@ _KEY_GIVEN = ("model", "quantization", "seq_len", "block_size", "batch", "grad_a
               "loss", "head")  # read with a default that depends on the key: given in the cell
 _KEY_DEFAULT = {"path": "sequential", "moe_compute": "reference", "fused_compute": False,
                 "offload": False, "host_inputs": False, "expert_cache": None, "dequant_cache": None,
-                "attention": "math", "pair": False, "looped_attention": None}
+                "attention": "math", "pair": False, "looped_attention": None, "state": "device"}
 _MISSING = object()
 
 

@@ -4,11 +4,12 @@ modules and the adapters live, and the self-check and eval forwards."""
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 from dataclasses import dataclass
 from dataclasses import replace as _dc_replace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -658,6 +659,13 @@ class _Forward(_TrainerState):
                 cfg, hidden_states, attention_mask
             )
         dec.mask = mapping
+        from poros.core.fused import attention, layer_graphs
+
+        if (attention_mask is not None and layer_graphs.installed_in(backbone)
+                and getattr(cfg, "_attn_implementation", None) in ("sdpa", attention.LONG_NAME)):
+            # dense Qwen3.5 layer graphs: a right-padded micro-batch's layers run row by row,
+            # unmasked (causal only where SDPA takes no mask as causal; eager would not)
+            layer_graphs.tag_rows(mapping, attention_mask)
 
         return dec
 
@@ -788,8 +796,17 @@ class _Forward(_TrainerState):
                 if isinstance(module, nn.Module):
                     module.to(device)
             return
-        for table in uncast:  # PEFT's cast, made on the device: no fp32 copy in host RAM
-            table.data = cast_to(table.data, device, torch.float32)
+        if device.type == "cuda":
+            # on CUDA a table stays in its load dtype on the device, half the bytes, cast where
+            # it is used as with offload (exact): the embedding's rows a lookup reads; the
+            # head's bf16 values as the head multiplies them (the fp32 table it replaces was
+            # cast back to bf16 a call). 27B: 9.5 GiB of tables in fp32, 4.7 GiB in bf16.
+            self._compact_tables = {id(p): torch.float32 for p in uncast}
+            for table in uncast:
+                table.data = table.data.to(device)
+        else:
+            for table in uncast:  # PEFT's cast, made on the device: no fp32 copy in host RAM
+                table.data = cast_to(table.data, device, torch.float32)
         for path in [
             "model.embed_tokens",
             "gpt_neox.embed_in",
@@ -999,7 +1016,10 @@ class _Forward(_TrainerState):
         hidden_states, attention_mask, position_ids, labels = (
             self._build_inputs(batch)
         )
-        if self._visit_runner is not None:  # a looped decoder: its visits, as in training
+        ahead = getattr(self, "_eval_ahead", None)
+        if ahead is not None:  # store: ssd: this batch's output, from its group's pass
+            hidden_states = ahead.output_for(batch["input_ids"])
+        elif self._visit_runner is not None:  # a looped decoder: its visits, as in training
             hidden_states = self._visit_runner.model.final_hidden(
                 hidden_states, attention_mask, position_ids)
         else:
@@ -1020,4 +1040,82 @@ class _Forward(_TrainerState):
             return hidden_states, labels
         return self._logits_from_hidden(hidden_states), labels
 
+    # Scored batches a block-major pass holds at once: their block inputs, in host RAM
+    _SCORED_GROUP_BYTES = 1 << 30
+
+    def _scores_block_major(self) -> bool:
+        """Whether a scoring pass reads each block once a group of batches: a dense model on
+        the SSD store, where reading the model once a batch is what a score would cost."""
+        bm = self.block_manager
+        return (bm is not None and getattr(bm, "ssd_store", None) is not None
+                and self._visit_runner is None)
+
+    @contextlib.contextmanager
+    def _block_major_scoring(self, feeds: Iterable[Dict[str, torch.Tensor]]) -> Iterator[None]:
+        """Within it, ``_forward_eval_logits`` takes each batch's last-block output from a
+        block-major pass over ``feeds`` (the batches it will be called with, in that order): a
+        group of batches at a time, each block read once a group (``_scored_outputs``). Each
+        batch runs the same forward it would alone, so its score is the same."""
+        outputs = self._scored_outputs(feeds)
+        self._eval_ahead = _ScoredAhead(outputs)
+        try:
+            yield
+        finally:
+            self._eval_ahead = None
+            outputs.close()
+
+    @torch.no_grad()
+    def _scored_outputs(self, feeds: Iterable[Dict[str, torch.Tensor]]
+                        ) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+        """(input_ids, last-block output) of each feed, in order, a group at a time. A batch's
+        block input waits in host RAM between blocks; the next block's reads start while the
+        group runs through the current one."""
+        bm, dev = self.block_manager, self.device
+        prefetch = self._get_adapter_prefetch_stream()
+
+        def host(x: Any) -> Any:  # parked in host RAM, with the device it goes back to
+            return (x.cpu(), x.device) if isinstance(x, torch.Tensor) else x
+
+        def back(x: Any) -> Any:
+            return x[0].to(x[1]) if isinstance(x, tuple) else x
+
+        def run(group: List[List[Any]]) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
+            for block_id in range(bm.num_blocks):
+                bm.load_block_for_inference(block_id, dev)
+                if prefetch is not None and block_id + 1 < bm.num_blocks:
+                    bm.load_block_for_inference(block_id + 1, dev, stream=prefetch)
+                for g in group:
+                    g[1] = host(self._forward_block_layers(
+                        block_id, back(g[1]), back(g[2]), back(g[3]), checkpoint=False))
+                bm.release_block(block_id)
+            for ids, hidden, _, _ in group:
+                yield ids, back(hidden)
+
+        group: List[List[Any]] = []
+        held = 0
+        for feed in feeds:
+            hidden, mask, position, _ = self._build_inputs(feed)
+            size = hidden.numel() * hidden.element_size()
+            if group and held + size > self._SCORED_GROUP_BYTES:
+                yield from run(group)
+                group, held = [], 0
+            group.append([feed["input_ids"], host(hidden), host(mask), host(position)])
+            held += size
+        if group:
+            yield from run(group)
+
     # ── Dataset preparation ────────────────────────────────────────────
+
+
+class _ScoredAhead:
+    """The outputs of a block-major scoring pass, handed out in order
+    (``_block_major_scoring``): a batch out of that order is a bug, said, never a wrong score."""
+
+    def __init__(self, outputs: Iterator[Tuple[torch.Tensor, torch.Tensor]]) -> None:
+        self._outputs = outputs
+
+    def output_for(self, input_ids: torch.Tensor) -> torch.Tensor:
+        ids, hidden = next(self._outputs)
+        if ids.shape != input_ids.shape or not torch.equal(ids.to(input_ids.device), input_ids):
+            raise RuntimeError("a block-major scoring pass was asked for a batch out of order")
+        return hidden

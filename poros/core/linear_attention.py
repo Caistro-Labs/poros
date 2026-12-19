@@ -39,6 +39,48 @@ import torch.nn.functional as F
 
 DEFAULT_CHUNK_SIZE = 64
 DEFAULT_WINDOW_SIZE = 256
+#: The kernel's windows (kernel_chunk_gated_delta_rule) at the default size hold this many
+#: tokens across the batch: one row 1,024 tokens a window, four rows 256, as before. The kernel's
+#: values are the same bits at any window (out and every gradient torch.equal from 256 to 4,096
+#: tokens, 1 and 4 rows, 285 to 2,048 tokens, Qwen3.8-27B's heads, RTX 4090); fewer windows are
+#: fewer launches of the same work: one row of 2,048 tokens 17.4 ms forward and backward at 256,
+#: 9.7 at 1,024; of 600 tokens 7.2 ms and 3.1. No more workspace than four rows at 256 held.
+KERNEL_WINDOW_TOKENS = 1024
+
+#: What a call keeps for its backward inside ``keeping_forward``, in tokens across its rows
+#: (its last windows', whole): at the 27B's heads about 200 MiB a 1,024 tokens.
+KEEP_TOKENS = 2048
+
+#: Inside ``keeping_forward`` (a rematerialization whose backward follows at once: block-major's
+#: per-layer recompute), a kernel call with grad keeps its last window's preparation and states
+#: for its backward instead of the backward computing them again (the same values). Outside, as
+#: before: a forward that holds many layers' activations keeps none.
+_KEEPING = [0]
+
+#: The kernels' products: False (precision "full", the default) multiplies every fp32 product in
+#: fp16 thirds (three tensor-core dots, fp32-accurate); True (precision "fast", opt-in) one dot of
+#: the power-of-two scaled fp16 halves with fp32 sums (tf32 where "full" uses the FMA units):
+#: bf16-level error, still deterministic. Set by ``set_precision``; the probe always checks
+#: the full-precision kernels.
+_ONE = [False]
+
+
+def set_precision(precision: str) -> None:
+    """The kernels' arithmetic for the calls that follow: "full" or "fast" (``_ONE``)."""
+    if precision not in ("full", "fast"):
+        raise ValueError(f"precision must be 'full' or 'fast', not {precision!r}")
+    _ONE[0] = precision == "fast"
+
+
+@contextlib.contextmanager
+def keeping_forward():
+    """Kernel calls with grad keep their last window's forward for their backward (above)."""
+    _KEEPING[0] += 1
+    try:
+        yield
+    finally:
+        _KEEPING[0] -= 1
+
 
 # Tolerances for Stage 2 fp32 kernels against the exact reference.
 FWD_ATOL_FP32 = 1e-4
@@ -127,6 +169,21 @@ def _alloc_bht_empty(x: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(
         x.transpose(1, 2), memory_format=torch.contiguous_format
     ).transpose(1, 2)
+
+
+def _alloc_bht_heads(x: torch.Tensor, heads: int) -> torch.Tensor:
+    """``_alloc_bht_empty`` of ``x`` [B, T, h, D] repeated to ``heads`` heads (repeat_interleave):
+    its gradient's layout where the kernel reads x at h // (heads // h) (supports_kernel)."""
+    B, T, _, D = x.shape
+    return torch.empty((B, heads, T, D), dtype=x.dtype, device=x.device).transpose(1, 2)
+
+
+def _sum_heads(grad: torch.Tensor, heads: int) -> torch.Tensor:
+    """``grad`` [B, T, H, D] of a repeat_interleave of ``heads`` heads to H, summed back to them
+    as autograd's backward of that repeat sums it (its view, then sum_to_size of the expanded
+    head): the same reduction on the same layout, so the same bits."""
+    B, T, H, D = grad.shape
+    return grad.view(B, T, heads, H // heads, D).sum_to_size(B, T, heads, 1, D).squeeze(3)
 
 
 def _alloc_bht_zeros_shape(
@@ -1405,6 +1462,81 @@ def _load_kernels() -> dict[str, Any]:
         off = offs_c[:, None].to(tl.int64) * Dk + k_idx[None, :]
         return tl.load(base_ptr + off, mask=mask, other=0.0)
 
+    @triton.jit
+    def _pdot(a, b, ONE: tl.constexpr):
+        """An fp32 product on the FMA units (ieee); on tf32 tensor cores where ONE (one product)."""
+        if ONE:
+            d = tl.dot(a, b, input_precision="tf32")
+        else:
+            d = tl.dot(a, b, input_precision="ieee")
+        return d
+
+    @triton.jit
+    def _xd1(a, b, ONE: tl.constexpr):
+        """A cross term of an fp16-thirds product (a low half in it): none where ONE."""
+        if ONE:
+            d = tl.zeros((a.shape[0], b.shape[1]), dtype=tl.float32)
+        else:
+            d = tl.dot(a, b, out_dtype=tl.float32)
+        return d
+
+    @triton.jit
+    def _xd2(a, b, acc, ONE: tl.constexpr):
+        """The second cross term, added to ``acc``: none where ONE."""
+        if not ONE:
+            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
+        return acc
+
+    @triton.jit
+    def _fp16x3_dot_core(x_hi, x_lo, y_hi, y_lo, ONE: tl.constexpr):
+        d_lo = _xd1(x_hi, y_lo, ONE)
+        d_lo = _xd2(x_lo, y_hi, d_lo, ONE)
+        return tl.dot(x_hi, y_hi, acc=d_lo * (1.0 / 2048.0), out_dtype=tl.float32)
+
+    @triton.jit
+    def _fp16x3_split_row(x):
+        xm = tl.max(tl.abs(x), axis=1)
+        x_safe = tl.where(xm > 1e-34, xm, 1.0)
+        x_exp = x_safe.to(tl.int32, bitcast=True) & 0x7F800000
+        x_inv = tl.where(
+            xm > 1e-34,
+            ((0x7F000000 - x_exp) + 0x02800000).to(tl.float32, bitcast=True),
+            0.0,
+        )
+        x_out = tl.where(
+            xm > 1e-34,
+            (x_exp - 0x02800000).to(tl.float32, bitcast=True),
+            0.0,
+        )
+        xs = x * x_inv[:, None]
+        x_hi = xs.to(tl.float16, fp_downcast_rounding="rtne")
+        x_lo = ((xs - x_hi.to(tl.float32)) * 2048.0).to(
+            tl.float16, fp_downcast_rounding="rtne"
+        )
+        return x_hi, x_lo, x_out
+
+    @triton.jit
+    def _fp16x3_split_scalar(x):
+        xm = tl.max(tl.abs(x))
+        x_safe = tl.where(xm > 1e-34, xm, 1.0)
+        x_exp = x_safe.to(tl.int32, bitcast=True) & 0x7F800000
+        x_inv = tl.where(
+            xm > 1e-34,
+            ((0x7F000000 - x_exp) + 0x02800000).to(tl.float32, bitcast=True),
+            0.0,
+        )
+        x_out = tl.where(
+            xm > 1e-34,
+            (x_exp - 0x02800000).to(tl.float32, bitcast=True),
+            0.0,
+        )
+        xs = x * x_inv
+        x_hi = xs.to(tl.float16, fp_downcast_rounding="rtne")
+        x_lo = ((xs - x_hi.to(tl.float32)) * 2048.0).to(
+            tl.float16, fp_downcast_rounding="rtne"
+        )
+        return x_hi, x_lo, x_out
+
     @triton.jit(
         do_not_specialize=[
             "T",
@@ -1452,10 +1584,17 @@ def _load_kernels() -> dict[str, Any]:
         sg_h,
         scale,
         BK: tl.constexpr,
+        SINGLE_PASS: tl.constexpr,
         USE_L2NORM: tl.constexpr,
+        GROUP: tl.constexpr = 1,
     ):
+        # GROUP: value heads a query/key head serves (q and k of H // GROUP heads, read at head
+        # h // GROUP: the model's repeat_interleave of them, without the copy).
+        # Axis 2 splits q+g (0) and k (1) so k_norm finishes last (warm in L2 for gram)
+        # while doubling CTA parallelism and eliminating the 2-pass reload for Dk <= 128.
         n = tl.program_id(0)
         bh = tl.program_id(1)
+        pid_kind = tl.program_id(2)
         b = bh // H
         h = bh % H
 
@@ -1468,130 +1607,158 @@ def _load_kernels() -> dict[str, Any]:
         t_mask = t_idx < T
         t64 = t_idx.to(tl.int64)
 
-        g = tl.load(
-            g_ptr + b64 * sg_b + t64 * sg_t + h64 * sg_h, mask=t_mask, other=0.0
-        ).to(tl.float32)
-        lower_mask = offs_c[:, None] >= offs_c[None, :]
-        # Masked reduction gives deterministic cumsum without scan lowering overhead.
-        G = tl.sum(tl.where(lower_mask, g[None, :], 0.0), axis=1)
-        tl.store(G_ptr + chunk_idx * 64 + offs_c, G)
-
         qk_base = chunk_idx * 64 * Dk
         c_off = offs_c[:, None].to(tl.int64) * Dk
 
-        # Handle q then k in BK-wide tiles so at most one [64, BK] tile is live.
-        if USE_L2NORM:
-            q_ss = tl.zeros((64,), dtype=tl.float32)
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
-                k_mask = offs_k < Dk
-                q_ptrs = (
-                    q_ptr
-                    + b64 * sq_b
-                    + t64[:, None] * sq_t
-                    + h64 * sq_h
-                    + offs_k[None, :].to(tl.int64) * sq_d
-                )
-                qt = tl.load(
-                    q_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
-                ).to(tl.float32)
-                q_ss += tl.sum(qt * qt, axis=1)
-            q_inv = 1.0 / tl.sqrt(q_ss + 1e-6)
-            tl.store(q_inv_ptr + chunk_idx * 64 + offs_c, q_inv)
-            q_mult = q_inv * scale
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
-                k_mask = offs_k < Dk
-                q_ptrs = (
-                    q_ptr
-                    + b64 * sq_b
-                    + t64[:, None] * sq_t
-                    + h64 * sq_h
-                    + offs_k[None, :].to(tl.int64) * sq_d
-                )
-                qt = tl.load(
-                    q_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
-                ).to(tl.float32)
-                tl.store(
-                    q_norm_ptr + qk_base + c_off + offs_k[None, :],
-                    qt * q_mult[:, None],
-                    mask=(offs_c[:, None] >= 0) & k_mask[None, :],
-                )
-        else:
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
-                k_mask = offs_k < Dk
-                q_ptrs = (
-                    q_ptr
-                    + b64 * sq_b
-                    + t64[:, None] * sq_t
-                    + h64 * sq_h
-                    + offs_k[None, :].to(tl.int64) * sq_d
-                )
-                qt = tl.load(
-                    q_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
-                ).to(tl.float32)
-                tl.store(
-                    q_norm_ptr + qk_base + c_off + offs_k[None, :],
-                    qt * scale,
-                    mask=(offs_c[:, None] >= 0) & k_mask[None, :],
-                )
+        if pid_kind == 0:
+            g = tl.load(
+                g_ptr + b64 * sg_b + t64 * sg_t + h64 * sg_h, mask=t_mask, other=0.0
+            ).to(tl.float32)
+            lower_mask = offs_c[:, None] >= offs_c[None, :]
+            # Masked reduction gives deterministic cumsum without scan lowering overhead.
+            G = tl.sum(tl.where(lower_mask, g[None, :], 0.0), axis=1)
+            tl.store(G_ptr + chunk_idx * 64 + offs_c, G)
 
-        if USE_L2NORM:
-            k_ss = tl.zeros((64,), dtype=tl.float32)
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
+            q_bh_base = q_ptr + b64 * sq_b + (h64 // GROUP) * sq_h
+            if SINGLE_PASS:
+                offs_k = tl.arange(0, BK)
                 k_mask = offs_k < Dk
-                k_ptrs = (
-                    k_ptr
-                    + b64 * sk_b
-                    + t64[:, None] * sk_t
-                    + h64 * sk_h
-                    + offs_k[None, :].to(tl.int64) * sk_d
-                )
-                kt_val = tl.load(
-                    k_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
+                qt = tl.load(
+                    q_bh_base
+                    + t64[:, None] * sq_t
+                    + offs_k[None, :].to(tl.int64) * sq_d,
+                    mask=t_mask[:, None] & k_mask[None, :],
+                    other=0.0,
                 ).to(tl.float32)
-                k_ss += tl.sum(kt_val * kt_val, axis=1)
-            k_inv = 1.0 / tl.sqrt(k_ss + 1e-6)
-            tl.store(k_inv_ptr + chunk_idx * 64 + offs_c, k_inv)
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
-                k_mask = offs_k < Dk
-                k_ptrs = (
-                    k_ptr
-                    + b64 * sk_b
-                    + t64[:, None] * sk_t
-                    + h64 * sk_h
-                    + offs_k[None, :].to(tl.int64) * sk_d
-                )
-                kt_val = tl.load(
-                    k_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
-                ).to(tl.float32)
+                if USE_L2NORM:
+                    q_ss = tl.sum(qt * qt, axis=1)
+                    q_inv = 1.0 / tl.sqrt(q_ss + 1e-6)
+                    tl.store(q_inv_ptr + chunk_idx * 64 + offs_c, q_inv)
+                    qt = qt * (q_inv * scale)[:, None]
+                else:
+                    qt = qt * scale
                 tl.store(
-                    k_norm_ptr + qk_base + c_off + offs_k[None, :],
-                    kt_val * k_inv[:, None],
+                    q_norm_ptr + qk_base + c_off + offs_k[None, :],
+                    qt,
                     mask=(offs_c[:, None] >= 0) & k_mask[None, :],
                 )
+            else:
+                if USE_L2NORM:
+                    q_ss = tl.zeros((64,), dtype=tl.float32)
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        qt = tl.load(
+                            q_bh_base
+                            + t64[:, None] * sq_t
+                            + offs_k[None, :].to(tl.int64) * sq_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        q_ss += tl.sum(qt * qt, axis=1)
+                    q_inv = 1.0 / tl.sqrt(q_ss + 1e-6)
+                    tl.store(q_inv_ptr + chunk_idx * 64 + offs_c, q_inv)
+                    q_mult = q_inv * scale
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        qt = tl.load(
+                            q_bh_base
+                            + t64[:, None] * sq_t
+                            + offs_k[None, :].to(tl.int64) * sq_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        tl.store(
+                            q_norm_ptr + qk_base + c_off + offs_k[None, :],
+                            qt * q_mult[:, None],
+                            mask=(offs_c[:, None] >= 0) & k_mask[None, :],
+                        )
+                else:
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        qt = tl.load(
+                            q_bh_base
+                            + t64[:, None] * sq_t
+                            + offs_k[None, :].to(tl.int64) * sq_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        tl.store(
+                            q_norm_ptr + qk_base + c_off + offs_k[None, :],
+                            qt * scale,
+                            mask=(offs_c[:, None] >= 0) & k_mask[None, :],
+                        )
         else:
-            for kt in range(0, num_k_tiles):
-                offs_k = kt * BK + tl.arange(0, BK)
+            k_bh_base = k_ptr + b64 * sk_b + (h64 // GROUP) * sk_h
+            if SINGLE_PASS:
+                offs_k = tl.arange(0, BK)
                 k_mask = offs_k < Dk
-                k_ptrs = (
-                    k_ptr
-                    + b64 * sk_b
-                    + t64[:, None] * sk_t
-                    + h64 * sk_h
-                    + offs_k[None, :].to(tl.int64) * sk_d
-                )
                 kt_val = tl.load(
-                    k_ptrs, mask=t_mask[:, None] & k_mask[None, :], other=0.0
+                    k_bh_base
+                    + t64[:, None] * sk_t
+                    + offs_k[None, :].to(tl.int64) * sk_d,
+                    mask=t_mask[:, None] & k_mask[None, :],
+                    other=0.0,
                 ).to(tl.float32)
+                if USE_L2NORM:
+                    k_ss = tl.sum(kt_val * kt_val, axis=1)
+                    k_inv = 1.0 / tl.sqrt(k_ss + 1e-6)
+                    tl.store(k_inv_ptr + chunk_idx * 64 + offs_c, k_inv)
+                    kt_val = kt_val * k_inv[:, None]
                 tl.store(
                     k_norm_ptr + qk_base + c_off + offs_k[None, :],
                     kt_val,
                     mask=(offs_c[:, None] >= 0) & k_mask[None, :],
                 )
+            else:
+                if USE_L2NORM:
+                    k_ss = tl.zeros((64,), dtype=tl.float32)
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        kt_val = tl.load(
+                            k_bh_base
+                            + t64[:, None] * sk_t
+                            + offs_k[None, :].to(tl.int64) * sk_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        k_ss += tl.sum(kt_val * kt_val, axis=1)
+                    k_inv = 1.0 / tl.sqrt(k_ss + 1e-6)
+                    tl.store(k_inv_ptr + chunk_idx * 64 + offs_c, k_inv)
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        kt_val = tl.load(
+                            k_bh_base
+                            + t64[:, None] * sk_t
+                            + offs_k[None, :].to(tl.int64) * sk_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        tl.store(
+                            k_norm_ptr + qk_base + c_off + offs_k[None, :],
+                            kt_val * k_inv[:, None],
+                            mask=(offs_c[:, None] >= 0) & k_mask[None, :],
+                        )
+                else:
+                    for kt in range(0, num_k_tiles):
+                        offs_k = kt * BK + tl.arange(0, BK)
+                        k_mask = offs_k < Dk
+                        kt_val = tl.load(
+                            k_bh_base
+                            + t64[:, None] * sk_t
+                            + offs_k[None, :].to(tl.int64) * sk_d,
+                            mask=t_mask[:, None] & k_mask[None, :],
+                            other=0.0,
+                        ).to(tl.float32)
+                        tl.store(
+                            k_norm_ptr + qk_base + c_off + offs_k[None, :],
+                            kt_val,
+                            mask=(offs_c[:, None] >= 0) & k_mask[None, :],
+                        )
 
     @triton.jit(
         do_not_specialize=[
@@ -1621,6 +1788,7 @@ def _load_kernels() -> dict[str, Any]:
         sb_t,
         sb_h,
         BK: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         # Program axis 0 separates M (0) and L (1) so only one [64, 64] accumulator is live.
         pid_kind = tl.program_id(0)
@@ -1654,20 +1822,17 @@ def _load_kernels() -> dict[str, Any]:
                     mask=ck_mask,
                     other=0.0,
                 )
-                acc += tl.dot(qt, tl.trans(kt_val), input_precision="ieee")
+                qh, ql, qo = _fp16x3_split_scalar(qt)
+                kh, kl, ko = _fp16x3_split_scalar(kt_val)
+                acc += _fp16x3_dot_core(qh, ql, tl.trans(kh), tl.trans(kl), ONE) * (
+                    qo * ko
+                )
             G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
             lower_mask = offs_c[:, None] >= offs_c[None, :]
             diff = G[:, None] - G[None, :]
             P = tl.where(lower_mask, tl.exp(tl.where(lower_mask, diff, 0.0)), 0.0)
             tl.store(M_ptr + mat_base + mat_offs, acc * P)
         else:
-            t_idx = n * 64 + offs_c
-            t_mask = t_idx < T
-            beta = tl.load(
-                beta_ptr + b64 * sb_b + t_idx.to(tl.int64) * sb_t + h64 * sb_h,
-                mask=t_mask,
-                other=0.0,
-            ).to(tl.float32)
             for kt in range(0, num_k_tiles):
                 offs_k = kt * BK + tl.arange(0, BK)
                 ck_mask = (offs_c[:, None] >= 0) & (offs_k[None, :] < Dk)
@@ -1676,9 +1841,17 @@ def _load_kernels() -> dict[str, Any]:
                     mask=ck_mask,
                     other=0.0,
                 )
-                acc += tl.dot(
-                    kt_val * beta[:, None], tl.trans(kt_val), input_precision="ieee"
+                kh, kl, ko = _fp16x3_split_scalar(kt_val)
+                acc += _fp16x3_dot_core(kh, kl, tl.trans(kh), tl.trans(kl), ONE) * (
+                    ko * ko
                 )
+            t_idx = n * 64 + offs_c
+            t_mask = t_idx < T
+            beta = tl.load(
+                beta_ptr + b64 * sb_b + t_idx.to(tl.int64) * sb_t + h64 * sb_h,
+                mask=t_mask,
+                other=0.0,
+            ).to(tl.float32)
             G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
             strict_lower_mask = offs_c[:, None] > offs_c[None, :]
             diff = G[:, None] - G[None, :]
@@ -1687,7 +1860,10 @@ def _load_kernels() -> dict[str, Any]:
                 tl.exp(tl.where(strict_lower_mask, diff, 0.0)),
                 0.0,
             )
-            tl.store(L_ptr + mat_base + mat_offs, acc * P)
+            tl.store(
+                L_ptr + mat_base + mat_offs,
+                tl.where(strict_lower_mask, (acc * beta[:, None]) * P, 0.0),
+            )
 
     @triton.jit(do_not_specialize=["N"])
     def _fwd_tril_inv_64_kernel(L_ptr, T_ptr, N):
@@ -1697,22 +1873,41 @@ def _load_kernels() -> dict[str, Any]:
         L_base = L_ptr + chunk_idx * 4096
         T_base = T_ptr + chunk_idx * 4096
 
-        # Invert four 16x16 diagonal blocks directly, then merge off-diagonal blocks.
-        T00 = _inv_unit_tril_16(_load_blk16(L_base, 0, 0))
-        T11 = _inv_unit_tril_16(_load_blk16(L_base, 1, 1))
-        T22 = _inv_unit_tril_16(_load_blk16(L_base, 2, 2))
-        T33 = _inv_unit_tril_16(_load_blk16(L_base, 3, 3))
+        # Invert all four 16x16 diagonal blocks in parallel (15 iterations instead of 60).
+        offs_b = tl.arange(0, 4)
+        offs_16 = tl.arange(0, 16)
+        diag_r = offs_b[:, None, None] * 16 + offs_16[None, :, None]
+        diag_c = offs_b[:, None, None] * 16 + offs_16[None, None, :]
+        L_diag = tl.load(L_base + diag_r * 64 + diag_c)
+
+        T4 = tl.where(offs_16[None, :, None] > offs_16[None, None, :], -L_diag, 0.0)
+        for i in range(1, 16):
+            row_mask = offs_16 == i
+            row_i = tl.sum(tl.where(row_mask[None, :, None], T4, 0.0), axis=1)
+            upd = row_i + tl.sum(row_i[:, :, None] * T4, axis=1)
+            T4 = tl.where(row_mask[None, :, None], upd[:, None, :], T4)
+        T4 = tl.where(offs_16[None, :, None] == offs_16[None, None, :], 1.0, T4)
+
+        tl.store(T_base + diag_r * 64 + diag_c, T4)
+        T00 = tl.sum(tl.where(offs_b[:, None, None] == 0, T4, 0.0), axis=0)
+        T11 = tl.sum(tl.where(offs_b[:, None, None] == 1, T4, 0.0), axis=0)
+        T22 = tl.sum(tl.where(offs_b[:, None, None] == 2, T4, 0.0), axis=0)
+        T33 = tl.sum(tl.where(offs_b[:, None, None] == 3, T4, 0.0), axis=0)
 
         A10 = _load_blk16(L_base, 1, 0)
-        A20 = _load_blk16(L_base, 2, 0)
         A21 = _load_blk16(L_base, 2, 1)
-        A30 = _load_blk16(L_base, 3, 0)
-        A31 = _load_blk16(L_base, 3, 1)
         A32 = _load_blk16(L_base, 3, 2)
 
         T10 = -tl.dot(T11, tl.dot(A10, T00, input_precision="ieee"), input_precision="ieee")
         T21 = -tl.dot(T22, tl.dot(A21, T11, input_precision="ieee"), input_precision="ieee")
         T32 = -tl.dot(T33, tl.dot(A32, T22, input_precision="ieee"), input_precision="ieee")
+
+        _store_blk16(T_base, 1, 0, T10)
+        _store_blk16(T_base, 2, 1, T21)
+        _store_blk16(T_base, 3, 2, T32)
+
+        A20 = _load_blk16(L_base, 2, 0)
+        A31 = _load_blk16(L_base, 3, 1)
 
         T20 = -tl.dot(
             tl.dot(T22, A20, input_precision="ieee")
@@ -1726,6 +1921,11 @@ def _load_kernels() -> dict[str, Any]:
             T11,
             input_precision="ieee",
         )
+
+        _store_blk16(T_base, 2, 0, T20)
+        _store_blk16(T_base, 3, 1, T31)
+
+        A30 = _load_blk16(L_base, 3, 0)
         T30 = -tl.dot(
             tl.dot(T33, A30, input_precision="ieee")
             + tl.dot(T32, A20, input_precision="ieee")
@@ -1733,27 +1933,16 @@ def _load_kernels() -> dict[str, Any]:
             T00,
             input_precision="ieee",
         )
-
-        zeros = tl.zeros((16, 16), dtype=tl.float32)
-        _store_blk16(T_base, 0, 0, T00)
-        _store_blk16(T_base, 0, 1, zeros)
-        _store_blk16(T_base, 0, 2, zeros)
-        _store_blk16(T_base, 0, 3, zeros)
-
-        _store_blk16(T_base, 1, 0, T10)
-        _store_blk16(T_base, 1, 1, T11)
-        _store_blk16(T_base, 1, 2, zeros)
-        _store_blk16(T_base, 1, 3, zeros)
-
-        _store_blk16(T_base, 2, 0, T20)
-        _store_blk16(T_base, 2, 1, T21)
-        _store_blk16(T_base, 2, 2, T22)
-        _store_blk16(T_base, 2, 3, zeros)
-
         _store_blk16(T_base, 3, 0, T30)
-        _store_blk16(T_base, 3, 1, T31)
-        _store_blk16(T_base, 3, 2, T32)
-        _store_blk16(T_base, 3, 3, T33)
+
+        offs_32 = tl.arange(0, 32)
+        tl.store(
+            T_base + offs_32[:, None] * 64 + (32 + offs_32[None, :]),
+            tl.zeros((32, 32), dtype=tl.float32),
+        )
+        zeros16 = tl.zeros((16, 16), dtype=tl.float32)
+        _store_blk16(T_base, 0, 1, zeros16)
+        _store_blk16(T_base, 2, 3, zeros16)
 
     @triton.jit(
         do_not_specialize=[
@@ -1787,6 +1976,7 @@ def _load_kernels() -> dict[str, Any]:
         sb_t,
         sb_h,
         BV: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_v = tl.program_id(0)
         n = tl.program_id(1)
@@ -1821,7 +2011,7 @@ def _load_kernels() -> dict[str, Any]:
         v = tl.load(v_ptrs, mask=t_mask[:, None] & v_mask[None, :], other=0.0).to(
             tl.float32
         )
-        U = tl.dot(T_mat, v * beta[:, None], input_precision="ieee")
+        U = _pdot(T_mat, v * beta[:, None], ONE)
         u_ptrs = (
             U_ptr
             + chunk_idx * 64 * Dv
@@ -1855,6 +2045,7 @@ def _load_kernels() -> dict[str, Any]:
         sb_t,
         sb_h,
         BK: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_k = tl.program_id(0)
         n = tl.program_id(1)
@@ -1886,7 +2077,7 @@ def _load_kernels() -> dict[str, Any]:
         k_base = chunk_idx * 64 * Dk + offs_c[:, None].to(tl.int64) * Dk + offs_k[None, :]
         k_tile = tl.load(k_norm_ptr + k_base, mask=ck_mask, other=0.0)
         k_be = k_tile * (beta * tl.exp(G))[:, None]
-        W = tl.dot(T_mat, k_be, input_precision="ieee")
+        W = _pdot(T_mat, k_be, ONE)
         tl.store(W_ptr + k_base, W, mask=ck_mask)
 
     @triton.jit(
@@ -1931,6 +2122,7 @@ def _load_kernels() -> dict[str, Any]:
         WRITE_FINAL_STATE: tl.constexpr,
         SAVE_STATES: tl.constexpr,
         CAST_OUT: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_v = tl.program_id(0)
         bh = tl.program_id(1)
@@ -1947,8 +2139,6 @@ def _load_kernels() -> dict[str, Any]:
         v_mask = offs_v < Dv
         cv_mask = (offs_c[:, None] >= 0) & v_mask[None, :]
 
-        # Recompute per-tile masks/offsets on use instead of holding 2D offset arrays live
-        # across the chunk loop.
         if HAS_INIT_STATE:
             init_base = init_state_ptr + bh64 * Dk * Dv
             S0 = _load_state_tile(init_base, 0, offs_k, offs_v, Dk, Dv, v_mask)
@@ -1971,78 +2161,401 @@ def _load_kernels() -> dict[str, Any]:
 
         for n in range(0, N):
             chunk_idx = bh64 * N + n
+            if HAS_INIT_STATE:
+                has_S = True
+            else:
+                has_S = n > 0
+
             if SAVE_STATES:
-                s_base = S_all_ptr + chunk_idx * Dk * Dv
-                _store_state_tile(s_base, 0, offs_k, offs_v, Dk, Dv, v_mask, S0)
-                if NUM_K_TILES >= 2:
-                    _store_state_tile(s_base, BK, offs_k, offs_v, Dk, Dv, v_mask, S1)
-                if NUM_K_TILES >= 3:
-                    _store_state_tile(s_base, 2 * BK, offs_k, offs_v, Dk, Dv, v_mask, S2)
-                if NUM_K_TILES >= 4:
-                    _store_state_tile(s_base, 3 * BK, offs_k, offs_v, Dk, Dv, v_mask, S3)
+                if has_S:
+                    s_base = S_all_ptr + chunk_idx * Dk * Dv
+                    _store_state_tile(s_base, 0, offs_k, offs_v, Dk, Dv, v_mask, S0)
+                    if NUM_K_TILES >= 2:
+                        _store_state_tile(s_base, BK, offs_k, offs_v, Dk, Dv, v_mask, S1)
+                    if NUM_K_TILES >= 3:
+                        _store_state_tile(
+                            s_base, 2 * BK, offs_k, offs_v, Dk, Dv, v_mask, S2
+                        )
+                    if NUM_K_TILES >= 4:
+                        _store_state_tile(
+                            s_base, 3 * BK, offs_k, offs_v, Dk, Dv, v_mask, S3
+                        )
 
             u_base = chunk_idx * 64 * Dv + c_v_off + offs_v[None, :]
-            U_n = tl.load(U_ptr + u_base, mask=cv_mask, other=0.0)
-
             qk_off = chunk_idx * 64 * Dk
-            W_base = W_ptr + qk_off
-            ws = tl.dot(
-                _load_ck_tile(W_base, 0, offs_c, offs_k, Dk), S0, input_precision="ieee"
-            )
-            if NUM_K_TILES >= 2:
-                ws += tl.dot(
-                    _load_ck_tile(W_base, BK, offs_c, offs_k, Dk), S1, input_precision="ieee"
+
+            if has_S:
+                W_base = W_ptr + qk_off
+                Q_base = q_norm_ptr + qk_off
+
+                # Tile 0: single-scalar power-of-2 scaled fp16x3; reuse S0 split for W and Q.
+                sm = tl.max(tl.abs(S0))
+                s_safe = tl.where(sm > 1e-34, sm, 1.0)
+                s_exp = s_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                s_inv = tl.where(
+                    sm > 1e-34,
+                    ((0x7F000000 - s_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 3:
-                ws += tl.dot(
-                    _load_ck_tile(W_base, 2 * BK, offs_c, offs_k, Dk),
-                    S2,
-                    input_precision="ieee",
+                s_out = tl.where(
+                    sm > 1e-34,
+                    (s_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 4:
-                ws += tl.dot(
-                    _load_ck_tile(W_base, 3 * BK, offs_c, offs_k, Dk),
-                    S3,
-                    input_precision="ieee",
+                Ss = S0 * s_inv
+                S_hi = Ss.to(tl.float16, fp_downcast_rounding="rtne")
+                S_lo = ((Ss - S_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
                 )
-            V_new = U_n - ws
+
+                W_tile = _load_ck_tile(W_base, 0, offs_c, offs_k, Dk)
+                wm = tl.max(tl.abs(W_tile))
+                w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                w_inv = tl.where(
+                    wm > 1e-34,
+                    ((0x7F000000 - w_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                w_out = tl.where(
+                    wm > 1e-34,
+                    (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ws = W_tile * w_inv
+                W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+                d_lo_ws = _xd1(W_hi, S_lo, ONE)
+                d_lo_ws = _xd2(W_lo, S_hi, d_lo_ws, ONE)
+                ws = tl.dot(
+                    W_hi, S_hi, acc=d_lo_ws * (1.0 / 2048.0), out_dtype=tl.float32
+                ) * (w_out * s_out)
+
+                if WRITE_OUT:
+                    Q_tile = _load_ck_tile(Q_base, 0, offs_c, offs_k, Dk)
+                    qm = tl.max(tl.abs(Q_tile))
+                    q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                    q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    q_inv = tl.where(
+                        qm > 1e-34,
+                        ((0x7F000000 - q_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    q_out = tl.where(
+                        qm > 1e-34,
+                        (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Qs = Q_tile * q_inv
+                    Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                    Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_qs = _xd1(Q_hi, S_lo, ONE)
+                    d_lo_qs = _xd2(Q_lo, S_hi, d_lo_qs, ONE)
+                    O_n = tl.dot(
+                        Q_hi, S_hi, acc=d_lo_qs * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (q_out * s_out)
+
+                if NUM_K_TILES >= 2:
+                    sm = tl.max(tl.abs(S1))
+                    s_safe = tl.where(sm > 1e-34, sm, 1.0)
+                    s_exp = s_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    s_inv = tl.where(
+                        sm > 1e-34,
+                        ((0x7F000000 - s_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    s_out = tl.where(
+                        sm > 1e-34,
+                        (s_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ss = S1 * s_inv
+                    S_hi = Ss.to(tl.float16, fp_downcast_rounding="rtne")
+                    S_lo = ((Ss - S_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    W_tile = _load_ck_tile(W_base, BK, offs_c, offs_k, Dk)
+                    wm = tl.max(tl.abs(W_tile))
+                    w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                    w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    w_inv = tl.where(
+                        wm > 1e-34,
+                        ((0x7F000000 - w_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    w_out = tl.where(
+                        wm > 1e-34,
+                        (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ws = W_tile * w_inv
+                    W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                    W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ws = _xd1(W_hi, S_lo, ONE)
+                    d_lo_ws = _xd2(W_lo, S_hi, d_lo_ws, ONE)
+                    ws += tl.dot(
+                        W_hi, S_hi, acc=d_lo_ws * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (w_out * s_out)
+
+                    if WRITE_OUT:
+                        Q_tile = _load_ck_tile(Q_base, BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qs = _xd1(Q_hi, S_lo, ONE)
+                        d_lo_qs = _xd2(Q_lo, S_hi, d_lo_qs, ONE)
+                        O_n += tl.dot(
+                            Q_hi,
+                            S_hi,
+                            acc=d_lo_qs * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * s_out)
+
+                if NUM_K_TILES >= 3:
+                    sm = tl.max(tl.abs(S2))
+                    s_safe = tl.where(sm > 1e-34, sm, 1.0)
+                    s_exp = s_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    s_inv = tl.where(
+                        sm > 1e-34,
+                        ((0x7F000000 - s_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    s_out = tl.where(
+                        sm > 1e-34,
+                        (s_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ss = S2 * s_inv
+                    S_hi = Ss.to(tl.float16, fp_downcast_rounding="rtne")
+                    S_lo = ((Ss - S_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    W_tile = _load_ck_tile(W_base, 2 * BK, offs_c, offs_k, Dk)
+                    wm = tl.max(tl.abs(W_tile))
+                    w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                    w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    w_inv = tl.where(
+                        wm > 1e-34,
+                        ((0x7F000000 - w_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    w_out = tl.where(
+                        wm > 1e-34,
+                        (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ws = W_tile * w_inv
+                    W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                    W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ws = _xd1(W_hi, S_lo, ONE)
+                    d_lo_ws = _xd2(W_lo, S_hi, d_lo_ws, ONE)
+                    ws += tl.dot(
+                        W_hi, S_hi, acc=d_lo_ws * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (w_out * s_out)
+
+                    if WRITE_OUT:
+                        Q_tile = _load_ck_tile(Q_base, 2 * BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qs = _xd1(Q_hi, S_lo, ONE)
+                        d_lo_qs = _xd2(Q_lo, S_hi, d_lo_qs, ONE)
+                        O_n += tl.dot(
+                            Q_hi,
+                            S_hi,
+                            acc=d_lo_qs * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * s_out)
+
+                if NUM_K_TILES >= 4:
+                    sm = tl.max(tl.abs(S3))
+                    s_safe = tl.where(sm > 1e-34, sm, 1.0)
+                    s_exp = s_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    s_inv = tl.where(
+                        sm > 1e-34,
+                        ((0x7F000000 - s_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    s_out = tl.where(
+                        sm > 1e-34,
+                        (s_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ss = S3 * s_inv
+                    S_hi = Ss.to(tl.float16, fp_downcast_rounding="rtne")
+                    S_lo = ((Ss - S_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    W_tile = _load_ck_tile(W_base, 3 * BK, offs_c, offs_k, Dk)
+                    wm = tl.max(tl.abs(W_tile))
+                    w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                    w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    w_inv = tl.where(
+                        wm > 1e-34,
+                        ((0x7F000000 - w_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    w_out = tl.where(
+                        wm > 1e-34,
+                        (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ws = W_tile * w_inv
+                    W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                    W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ws = _xd1(W_hi, S_lo, ONE)
+                    d_lo_ws = _xd2(W_lo, S_hi, d_lo_ws, ONE)
+                    ws += tl.dot(
+                        W_hi, S_hi, acc=d_lo_ws * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (w_out * s_out)
+
+                    if WRITE_OUT:
+                        Q_tile = _load_ck_tile(Q_base, 3 * BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qs = _xd1(Q_hi, S_lo, ONE)
+                        d_lo_qs = _xd2(Q_lo, S_hi, d_lo_qs, ONE)
+                        O_n += tl.dot(
+                            Q_hi,
+                            S_hi,
+                            acc=d_lo_qs * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * s_out)
+
+                U_n = tl.load(U_ptr + u_base, mask=cv_mask, other=0.0)
+                V_new = U_n - ws
+            else:
+                V_new = tl.load(U_ptr + u_base, mask=cv_mask, other=0.0)
+                if WRITE_OUT:
+                    O_n = tl.zeros((64, BV), dtype=tl.float32)
 
             if SAVE_STATES:
                 tl.store(V_new_all_ptr + u_base, V_new, mask=cv_mask)
 
-            G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
-            G_last = tl.load(G_ptr + chunk_idx * 64 + 63)
+            if WRITE_FINAL_STATE:
+                need_update = True
+            else:
+                need_update = n + 1 < N
 
             if WRITE_OUT:
-                exp_G = tl.exp(G)
-                Q_base = q_norm_ptr + qk_off
-                O_n = tl.dot(
-                    _load_ck_tile(Q_base, 0, offs_c, offs_k, Dk) * exp_G[:, None],
-                    S0,
-                    input_precision="ieee",
-                )
-                if NUM_K_TILES >= 2:
-                    O_n += tl.dot(
-                        _load_ck_tile(Q_base, BK, offs_c, offs_k, Dk) * exp_G[:, None],
-                        S1,
-                        input_precision="ieee",
-                    )
-                if NUM_K_TILES >= 3:
-                    O_n += tl.dot(
-                        _load_ck_tile(Q_base, 2 * BK, offs_c, offs_k, Dk) * exp_G[:, None],
-                        S2,
-                        input_precision="ieee",
-                    )
-                if NUM_K_TILES >= 4:
-                    O_n += tl.dot(
-                        _load_ck_tile(Q_base, 3 * BK, offs_c, offs_k, Dk) * exp_G[:, None],
-                        S3,
-                        input_precision="ieee",
-                    )
+                G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
                 M_n = tl.load(
                     M_ptr + chunk_idx * 4096 + offs_c[:, None] * 64 + offs_c[None, :]
                 )
-                O_n += tl.dot(M_n, V_new, input_precision="ieee")
+                mm = tl.max(tl.abs(M_n))
+                m_safe = tl.where(mm > 1e-34, mm, 1.0)
+                m_exp = m_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                m_inv = tl.where(
+                    mm > 1e-34,
+                    ((0x7F000000 - m_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                m_out = tl.where(
+                    mm > 1e-34,
+                    (m_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ms = M_n * m_inv
+                M_hi = Ms.to(tl.float16, fp_downcast_rounding="rtne")
+                M_lo = ((Ms - M_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                vm = tl.max(tl.abs(V_new))
+                v_safe = tl.where(vm > 1e-34, vm, 1.0)
+                v_exp = v_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                v_inv = tl.where(
+                    vm > 1e-34,
+                    ((0x7F000000 - v_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                v_out = tl.where(
+                    vm > 1e-34,
+                    (v_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Vs = V_new * v_inv
+                V_hi = Vs.to(tl.float16, fp_downcast_rounding="rtne")
+                V_lo = ((Vs - V_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                d_lo_mv = _xd1(M_hi, V_lo, ONE)
+                d_lo_mv = _xd2(M_lo, V_hi, d_lo_mv, ONE)
+                mv_out = tl.dot(
+                    M_hi, V_hi, acc=d_lo_mv * (1.0 / 2048.0), out_dtype=tl.float32
+                ) * (m_out * v_out)
+                if has_S:
+                    exp_G = tl.exp(G)
+                    O_n = O_n * exp_G[:, None] + mv_out
+                else:
+                    O_n = mv_out
+
                 t_idx = n * 64 + offs_c
                 t_mask = t_idx < T
                 o_ptrs = (
@@ -2058,36 +2571,165 @@ def _load_kernels() -> dict[str, Any]:
                     mask=t_mask[:, None] & v_mask[None, :],
                 )
 
-            gamma = tl.exp(G_last)
-            exp_k = tl.exp(G_last - G)
-            K_base = k_norm_ptr + qk_off
-            S0 = S0 * gamma + tl.dot(
-                tl.trans(_load_ck_tile(K_base, 0, offs_c, offs_k, Dk) * exp_k[:, None]),
-                V_new,
-                input_precision="ieee",
-            )
-            if NUM_K_TILES >= 2:
-                S1 = S1 * gamma + tl.dot(
-                    tl.trans(_load_ck_tile(K_base, BK, offs_c, offs_k, Dk) * exp_k[:, None]),
-                    V_new,
-                    input_precision="ieee",
+            if need_update:
+                if not WRITE_OUT:
+                    G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
+                G_last = tl.load(G_ptr + chunk_idx * 64 + 63)
+                gamma = tl.exp(G_last)
+                exp_k = tl.exp(G_last - G)
+
+                V_exp = V_new * exp_k[:, None]
+                vem = tl.max(tl.abs(V_exp))
+                ve_safe = tl.where(vem > 1e-34, vem, 1.0)
+                ve_exp = ve_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                ve_inv = tl.where(
+                    vem > 1e-34,
+                    ((0x7F000000 - ve_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 3:
-                S2 = S2 * gamma + tl.dot(
-                    tl.trans(
-                        _load_ck_tile(K_base, 2 * BK, offs_c, offs_k, Dk) * exp_k[:, None]
-                    ),
-                    V_new,
-                    input_precision="ieee",
+                ve_out = tl.where(
+                    vem > 1e-34,
+                    (ve_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 4:
-                S3 = S3 * gamma + tl.dot(
-                    tl.trans(
-                        _load_ck_tile(K_base, 3 * BK, offs_c, offs_k, Dk) * exp_k[:, None]
-                    ),
-                    V_new,
-                    input_precision="ieee",
+                Ves = V_exp * ve_inv
+                Ve_hi = Ves.to(tl.float16, fp_downcast_rounding="rtne")
+                Ve_lo = ((Ves - Ve_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
                 )
+
+                K_base = k_norm_ptr + qk_off
+
+                K_tile = _load_ck_tile(K_base, 0, offs_c, offs_k, Dk)
+                km = tl.max(tl.abs(K_tile))
+                k_safe = tl.where(km > 1e-34, km, 1.0)
+                k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                k_inv = tl.where(
+                    km > 1e-34,
+                    ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                k_out = tl.where(
+                    km > 1e-34,
+                    (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ks = K_tile * k_inv
+                K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+                d_lo_kv = _xd1(tl.trans(K_hi), Ve_lo, ONE)
+                d_lo_kv = _xd2(tl.trans(K_lo), Ve_hi, d_lo_kv, ONE)
+                kv_out = tl.dot(
+                    tl.trans(K_hi),
+                    Ve_hi,
+                    acc=d_lo_kv * (1.0 / 2048.0),
+                    out_dtype=tl.float32,
+                ) * (k_out * ve_out)
+                if has_S:
+                    S0 = S0 * gamma + kv_out
+                else:
+                    S0 = kv_out
+
+                if NUM_K_TILES >= 2:
+                    K_tile = _load_ck_tile(K_base, BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_kv = _xd1(tl.trans(K_hi), Ve_lo, ONE)
+                    d_lo_kv = _xd2(tl.trans(K_lo), Ve_hi, d_lo_kv, ONE)
+                    kv_out = tl.dot(
+                        tl.trans(K_hi),
+                        Ve_hi,
+                        acc=d_lo_kv * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (k_out * ve_out)
+                    if has_S:
+                        S1 = S1 * gamma + kv_out
+                    else:
+                        S1 = kv_out
+
+                if NUM_K_TILES >= 3:
+                    K_tile = _load_ck_tile(K_base, 2 * BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_kv = _xd1(tl.trans(K_hi), Ve_lo, ONE)
+                    d_lo_kv = _xd2(tl.trans(K_lo), Ve_hi, d_lo_kv, ONE)
+                    kv_out = tl.dot(
+                        tl.trans(K_hi),
+                        Ve_hi,
+                        acc=d_lo_kv * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (k_out * ve_out)
+                    if has_S:
+                        S2 = S2 * gamma + kv_out
+                    else:
+                        S2 = kv_out
+
+                if NUM_K_TILES >= 4:
+                    K_tile = _load_ck_tile(K_base, 3 * BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_kv = _xd1(tl.trans(K_hi), Ve_lo, ONE)
+                    d_lo_kv = _xd2(tl.trans(K_lo), Ve_hi, d_lo_kv, ONE)
+                    kv_out = tl.dot(
+                        tl.trans(K_hi),
+                        Ve_hi,
+                        acc=d_lo_kv * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (k_out * ve_out)
+                    if has_S:
+                        S3 = S3 * gamma + kv_out
+                    else:
+                        S3 = kv_out
 
         if WRITE_FINAL_STATE:
             fin_base = final_state_ptr + bh64 * Dk * Dv
@@ -2138,6 +2780,7 @@ def _load_kernels() -> dict[str, Any]:
         HAS_DO: tl.constexpr,
         HAS_DS_FINAL: tl.constexpr,
         WRITE_DS_INIT: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_v = tl.program_id(0)
         bh = tl.program_id(1)
@@ -2177,47 +2820,216 @@ def _load_kernels() -> dict[str, Any]:
         for step in range(0, N):
             n = N - 1 - step
             chunk_idx = bh64 * N + n
+            if HAS_DS_FINAL:
+                has_dS = True
+            else:
+                has_dS = step > 0
 
-            ds_base = dS_all_ptr + chunk_idx * Dk * Dv
-            _store_state_tile(ds_base, 0, offs_k, offs_v, Dk, Dv, v_mask, dS0)
-            if NUM_K_TILES >= 2:
-                _store_state_tile(ds_base, BK, offs_k, offs_v, Dk, Dv, v_mask, dS1)
-            if NUM_K_TILES >= 3:
-                _store_state_tile(ds_base, 2 * BK, offs_k, offs_v, Dk, Dv, v_mask, dS2)
-            if NUM_K_TILES >= 4:
-                _store_state_tile(ds_base, 3 * BK, offs_k, offs_v, Dk, Dv, v_mask, dS3)
+            if has_dS:
+                ds_base = dS_all_ptr + chunk_idx * Dk * Dv
+                _store_state_tile(ds_base, 0, offs_k, offs_v, Dk, Dv, v_mask, dS0)
+                if NUM_K_TILES >= 2:
+                    _store_state_tile(ds_base, BK, offs_k, offs_v, Dk, Dv, v_mask, dS1)
+                if NUM_K_TILES >= 3:
+                    _store_state_tile(
+                        ds_base, 2 * BK, offs_k, offs_v, Dk, Dv, v_mask, dS2
+                    )
+                if NUM_K_TILES >= 4:
+                    _store_state_tile(
+                        ds_base, 3 * BK, offs_k, offs_v, Dk, Dv, v_mask, dS3
+                    )
 
             G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
             G_last = tl.load(G_ptr + chunk_idx * 64 + 63)
-            exp_G = tl.exp(G)
-            exp_k = tl.exp(G_last - G)
-            gamma = tl.exp(G_last)
-
             qk_off = chunk_idx * 64 * Dk
-            K_base = k_norm_ptr + qk_off
-            dV_new = tl.dot(
-                _load_ck_tile(K_base, 0, offs_c, offs_k, Dk) * exp_k[:, None],
-                dS0,
-                input_precision="ieee",
-            )
-            if NUM_K_TILES >= 2:
-                dV_new += tl.dot(
-                    _load_ck_tile(K_base, BK, offs_c, offs_k, Dk) * exp_k[:, None],
-                    dS1,
-                    input_precision="ieee",
+
+            if has_dS:
+                K_base = k_norm_ptr + qk_off
+
+                dsm = tl.max(tl.abs(dS0))
+                ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                ds_inv = tl.where(
+                    dsm > 1e-34,
+                    ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 3:
-                dV_new += tl.dot(
-                    _load_ck_tile(K_base, 2 * BK, offs_c, offs_k, Dk) * exp_k[:, None],
-                    dS2,
-                    input_precision="ieee",
+                ds_out = tl.where(
+                    dsm > 1e-34,
+                    (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
                 )
-            if NUM_K_TILES >= 4:
-                dV_new += tl.dot(
-                    _load_ck_tile(K_base, 3 * BK, offs_c, offs_k, Dk) * exp_k[:, None],
-                    dS3,
-                    input_precision="ieee",
+                dSs = dS0 * ds_inv
+                dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
                 )
+
+                K_tile = _load_ck_tile(K_base, 0, offs_c, offs_k, Dk)
+                km = tl.max(tl.abs(K_tile))
+                k_safe = tl.where(km > 1e-34, km, 1.0)
+                k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                k_inv = tl.where(
+                    km > 1e-34,
+                    ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                k_out = tl.where(
+                    km > 1e-34,
+                    (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ks = K_tile * k_inv
+                K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+                d_lo_ks = _xd1(K_hi, dS_lo, ONE)
+                d_lo_ks = _xd2(K_lo, dS_hi, d_lo_ks, ONE)
+                dV_unexp = tl.dot(
+                    K_hi, dS_hi, acc=d_lo_ks * (1.0 / 2048.0), out_dtype=tl.float32
+                ) * (k_out * ds_out)
+
+                if NUM_K_TILES >= 2:
+                    dsm = tl.max(tl.abs(dS1))
+                    ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                    ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    ds_inv = tl.where(
+                        dsm > 1e-34,
+                        ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    ds_out = tl.where(
+                        dsm > 1e-34,
+                        (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dSs = dS1 * ds_inv
+                    dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    K_tile = _load_ck_tile(K_base, BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ks = _xd1(K_hi, dS_lo, ONE)
+                    d_lo_ks = _xd2(K_lo, dS_hi, d_lo_ks, ONE)
+                    dV_unexp += tl.dot(
+                        K_hi, dS_hi, acc=d_lo_ks * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (k_out * ds_out)
+
+                if NUM_K_TILES >= 3:
+                    dsm = tl.max(tl.abs(dS2))
+                    ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                    ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    ds_inv = tl.where(
+                        dsm > 1e-34,
+                        ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    ds_out = tl.where(
+                        dsm > 1e-34,
+                        (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dSs = dS2 * ds_inv
+                    dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    K_tile = _load_ck_tile(K_base, 2 * BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ks = _xd1(K_hi, dS_lo, ONE)
+                    d_lo_ks = _xd2(K_lo, dS_hi, d_lo_ks, ONE)
+                    dV_unexp += tl.dot(
+                        K_hi, dS_hi, acc=d_lo_ks * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (k_out * ds_out)
+
+                if NUM_K_TILES >= 4:
+                    dsm = tl.max(tl.abs(dS3))
+                    ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                    ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    ds_inv = tl.where(
+                        dsm > 1e-34,
+                        ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    ds_out = tl.where(
+                        dsm > 1e-34,
+                        (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dSs = dS3 * ds_inv
+                    dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    K_tile = _load_ck_tile(K_base, 3 * BK, offs_c, offs_k, Dk)
+                    km = tl.max(tl.abs(K_tile))
+                    k_safe = tl.where(km > 1e-34, km, 1.0)
+                    k_exp = k_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    k_inv = tl.where(
+                        km > 1e-34,
+                        ((0x7F000000 - k_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    k_out = tl.where(
+                        km > 1e-34,
+                        (k_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ks = K_tile * k_inv
+                    K_hi = Ks.to(tl.float16, fp_downcast_rounding="rtne")
+                    K_lo = ((Ks - K_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_ks = _xd1(K_hi, dS_lo, ONE)
+                    d_lo_ks = _xd2(K_lo, dS_hi, d_lo_ks, ONE)
+                    dV_unexp += tl.dot(
+                        K_hi, dS_hi, acc=d_lo_ks * (1.0 / 2048.0), out_dtype=tl.float32
+                    ) * (k_out * ds_out)
+
+                exp_k = tl.exp(G_last - G)
+                dV_new = dV_unexp * exp_k[:, None]
+            else:
+                dV_unexp = tl.zeros((64, BV), dtype=tl.float32)
+                dV_new = tl.zeros((64, BV), dtype=tl.float32)
 
             if HAS_DO:
                 t_idx = n * 64 + offs_c
@@ -2235,7 +3047,53 @@ def _load_kernels() -> dict[str, Any]:
                 M_n = tl.load(
                     M_ptr + chunk_idx * 4096 + offs_c[:, None] * 64 + offs_c[None, :]
                 )
-                dV_new += tl.dot(tl.trans(M_n), dO_n, input_precision="ieee")
+
+                mm = tl.max(tl.abs(M_n))
+                m_safe = tl.where(mm > 1e-34, mm, 1.0)
+                m_exp = m_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                m_inv = tl.where(
+                    mm > 1e-34,
+                    ((0x7F000000 - m_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                m_out = tl.where(
+                    mm > 1e-34,
+                    (m_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ms = M_n * m_inv
+                M_hi = Ms.to(tl.float16, fp_downcast_rounding="rtne")
+                M_lo = ((Ms - M_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                dom = tl.max(tl.abs(dO_n))
+                do_safe = tl.where(dom > 1e-34, dom, 1.0)
+                do_exp = do_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                do_inv = tl.where(
+                    dom > 1e-34,
+                    ((0x7F000000 - do_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                do_out = tl.where(
+                    dom > 1e-34,
+                    (do_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dOs = dO_n * do_inv
+                dO_hi = dOs.to(tl.float16, fp_downcast_rounding="rtne")
+                dO_lo = ((dOs - dO_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                d_lo_mo = _xd1(tl.trans(M_hi), dO_lo, ONE)
+                d_lo_mo = _xd2(tl.trans(M_lo), dO_hi, d_lo_mo, ONE)
+                dV_new += tl.dot(
+                    tl.trans(M_hi),
+                    dO_hi,
+                    acc=d_lo_mo * (1.0 / 2048.0),
+                    out_dtype=tl.float32,
+                ) * (m_out * do_out)
 
             tl.store(
                 dV_new_all_ptr + chunk_idx * 64 * Dv + c_v_off + offs_v[None, :],
@@ -2243,63 +3101,473 @@ def _load_kernels() -> dict[str, Any]:
                 mask=cv_mask,
             )
 
-            W_base = W_ptr + qk_off
-            Q_base = q_norm_ptr + qk_off
-            dS0 = dS0 * gamma - tl.dot(
-                tl.trans(_load_ck_tile(W_base, 0, offs_c, offs_k, Dk)),
-                dV_new,
-                input_precision="ieee",
-            )
-            if HAS_DO:
-                dS0 += tl.dot(
-                    tl.trans(_load_ck_tile(Q_base, 0, offs_c, offs_k, Dk) * exp_G[:, None]),
-                    dO_n,
-                    input_precision="ieee",
-                )
-            if NUM_K_TILES >= 2:
-                dS1 = dS1 * gamma - tl.dot(
-                    tl.trans(_load_ck_tile(W_base, BK, offs_c, offs_k, Dk)),
-                    dV_new,
-                    input_precision="ieee",
-                )
+            if WRITE_DS_INIT:
+                need_update = True
+            else:
+                need_update = n > 0
+
+            if need_update:
+                gamma = tl.exp(G_last)
+                W_base = W_ptr + qk_off
+
                 if HAS_DO:
-                    dS1 += tl.dot(
-                        tl.trans(
-                            _load_ck_tile(Q_base, BK, offs_c, offs_k, Dk) * exp_G[:, None]
-                        ),
-                        dO_n,
-                        input_precision="ieee",
+                    dvm = tl.max(tl.abs(dV_new))
+                    dv_safe = tl.where(dvm > 1e-34, dvm, 1.0)
+                    dv_exp = dv_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    dv_inv = tl.where(
+                        dvm > 1e-34,
+                        ((0x7F000000 - dv_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
                     )
-            if NUM_K_TILES >= 3:
-                dS2 = dS2 * gamma - tl.dot(
-                    tl.trans(_load_ck_tile(W_base, 2 * BK, offs_c, offs_k, Dk)),
-                    dV_new,
-                    input_precision="ieee",
-                )
-                if HAS_DO:
-                    dS2 += tl.dot(
-                        tl.trans(
-                            _load_ck_tile(Q_base, 2 * BK, offs_c, offs_k, Dk)
-                            * exp_G[:, None]
-                        ),
-                        dO_n,
-                        input_precision="ieee",
+                    dv_out = tl.where(
+                        dvm > 1e-34,
+                        (dv_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
                     )
-            if NUM_K_TILES >= 4:
-                dS3 = dS3 * gamma - tl.dot(
-                    tl.trans(_load_ck_tile(W_base, 3 * BK, offs_c, offs_k, Dk)),
-                    dV_new,
-                    input_precision="ieee",
-                )
-                if HAS_DO:
-                    dS3 += tl.dot(
-                        tl.trans(
-                            _load_ck_tile(Q_base, 3 * BK, offs_c, offs_k, Dk)
-                            * exp_G[:, None]
-                        ),
-                        dO_n,
-                        input_precision="ieee",
+                    dVs = dV_new * dv_inv
+                    dV_hi = dVs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dV_lo = ((dVs - dV_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
                     )
+
+                    W_tile = _load_ck_tile(W_base, 0, offs_c, offs_k, Dk)
+                    wm = tl.max(tl.abs(W_tile))
+                    w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                    w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    w_inv = tl.where(
+                        wm > 1e-34,
+                        ((0x7F000000 - w_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    w_out = tl.where(
+                        wm > 1e-34,
+                        (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Ws = W_tile * w_inv
+                    W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                    W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_wv = _xd1(tl.trans(W_hi), dV_lo, ONE)
+                    d_lo_wv = _xd2(tl.trans(W_lo), dV_hi, d_lo_wv, ONE)
+                    dS0 = dS0 * gamma - tl.dot(
+                        tl.trans(W_hi),
+                        dV_hi,
+                        acc=d_lo_wv * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (w_out * dv_out)
+
+                    if NUM_K_TILES >= 2:
+                        W_tile = _load_ck_tile(W_base, BK, offs_c, offs_k, Dk)
+                        wm = tl.max(tl.abs(W_tile))
+                        w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                        w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        w_inv = tl.where(
+                            wm > 1e-34,
+                            ((0x7F000000 - w_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        w_out = tl.where(
+                            wm > 1e-34,
+                            (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Ws = W_tile * w_inv
+                        W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                        W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wv = _xd1(tl.trans(W_hi), dV_lo, ONE)
+                        d_lo_wv = _xd2(tl.trans(W_lo), dV_hi, d_lo_wv, ONE)
+                        dS1 = dS1 * gamma - tl.dot(
+                            tl.trans(W_hi),
+                            dV_hi,
+                            acc=d_lo_wv * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (w_out * dv_out)
+
+                    if NUM_K_TILES >= 3:
+                        W_tile = _load_ck_tile(W_base, 2 * BK, offs_c, offs_k, Dk)
+                        wm = tl.max(tl.abs(W_tile))
+                        w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                        w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        w_inv = tl.where(
+                            wm > 1e-34,
+                            ((0x7F000000 - w_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        w_out = tl.where(
+                            wm > 1e-34,
+                            (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Ws = W_tile * w_inv
+                        W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                        W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wv = _xd1(tl.trans(W_hi), dV_lo, ONE)
+                        d_lo_wv = _xd2(tl.trans(W_lo), dV_hi, d_lo_wv, ONE)
+                        dS2 = dS2 * gamma - tl.dot(
+                            tl.trans(W_hi),
+                            dV_hi,
+                            acc=d_lo_wv * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (w_out * dv_out)
+
+                    if NUM_K_TILES >= 4:
+                        W_tile = _load_ck_tile(W_base, 3 * BK, offs_c, offs_k, Dk)
+                        wm = tl.max(tl.abs(W_tile))
+                        w_safe = tl.where(wm > 1e-34, wm, 1.0)
+                        w_exp = w_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        w_inv = tl.where(
+                            wm > 1e-34,
+                            ((0x7F000000 - w_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        w_out = tl.where(
+                            wm > 1e-34,
+                            (w_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Ws = W_tile * w_inv
+                        W_hi = Ws.to(tl.float16, fp_downcast_rounding="rtne")
+                        W_lo = ((Ws - W_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wv = _xd1(tl.trans(W_hi), dV_lo, ONE)
+                        d_lo_wv = _xd2(tl.trans(W_lo), dV_hi, d_lo_wv, ONE)
+                        dS3 = dS3 * gamma - tl.dot(
+                            tl.trans(W_hi),
+                            dV_hi,
+                            acc=d_lo_wv * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (w_out * dv_out)
+
+                    exp_G = tl.exp(G)
+                    dO_exp = dO_n * exp_G[:, None]
+                    doem = tl.max(tl.abs(dO_exp))
+                    doe_safe = tl.where(doem > 1e-34, doem, 1.0)
+                    doe_exp = doe_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    doe_inv = tl.where(
+                        doem > 1e-34,
+                        ((0x7F000000 - doe_exp) + 0x02800000).to(
+                            tl.float32, bitcast=True
+                        ),
+                        0.0,
+                    )
+                    doe_out = tl.where(
+                        doem > 1e-34,
+                        (doe_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dOes = dO_exp * doe_inv
+                    dOe_hi = dOes.to(tl.float16, fp_downcast_rounding="rtne")
+                    dOe_lo = ((dOes - dOe_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    Q_base = q_norm_ptr + qk_off
+
+                    Q_tile = _load_ck_tile(Q_base, 0, offs_c, offs_k, Dk)
+                    qm = tl.max(tl.abs(Q_tile))
+                    q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                    q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    q_inv = tl.where(
+                        qm > 1e-34,
+                        ((0x7F000000 - q_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    q_out = tl.where(
+                        qm > 1e-34,
+                        (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Qs = Q_tile * q_inv
+                    Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                    Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_qo = _xd1(tl.trans(Q_hi), dOe_lo, ONE)
+                    d_lo_qo = _xd2(tl.trans(Q_lo), dOe_hi, d_lo_qo, ONE)
+                    dS0 = dS0 + tl.dot(
+                        tl.trans(Q_hi),
+                        dOe_hi,
+                        acc=d_lo_qo * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (q_out * doe_out)
+
+                    if NUM_K_TILES >= 2:
+                        Q_tile = _load_ck_tile(Q_base, BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qo = _xd1(tl.trans(Q_hi), dOe_lo, ONE)
+                        d_lo_qo = _xd2(tl.trans(Q_lo), dOe_hi, d_lo_qo, ONE)
+                        dS1 = dS1 + tl.dot(
+                            tl.trans(Q_hi),
+                            dOe_hi,
+                            acc=d_lo_qo * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * doe_out)
+
+                    if NUM_K_TILES >= 3:
+                        Q_tile = _load_ck_tile(Q_base, 2 * BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qo = _xd1(tl.trans(Q_hi), dOe_lo, ONE)
+                        d_lo_qo = _xd2(tl.trans(Q_lo), dOe_hi, d_lo_qo, ONE)
+                        dS2 = dS2 + tl.dot(
+                            tl.trans(Q_hi),
+                            dOe_hi,
+                            acc=d_lo_qo * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * doe_out)
+
+                    if NUM_K_TILES >= 4:
+                        Q_tile = _load_ck_tile(Q_base, 3 * BK, offs_c, offs_k, Dk)
+                        qm = tl.max(tl.abs(Q_tile))
+                        q_safe = tl.where(qm > 1e-34, qm, 1.0)
+                        q_exp = q_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        q_inv = tl.where(
+                            qm > 1e-34,
+                            ((0x7F000000 - q_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        q_out = tl.where(
+                            qm > 1e-34,
+                            (q_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Qs = Q_tile * q_inv
+                        Q_hi = Qs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Q_lo = ((Qs - Q_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_qo = _xd1(tl.trans(Q_hi), dOe_lo, ONE)
+                        d_lo_qo = _xd2(tl.trans(Q_lo), dOe_hi, d_lo_qo, ONE)
+                        dS3 = dS3 + tl.dot(
+                            tl.trans(Q_hi),
+                            dOe_hi,
+                            acc=d_lo_qo * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        ) * (q_out * doe_out)
+                else:
+                    # Final-state-only backward: gamma factored out, so W*exp(-G) and dV_unexp
+                    # stay O(1).
+                    G_c = tl.maximum(tl.minimum(G, 30.0), -30.0)
+                    exp_negGc = tl.exp(-G_c)
+                    dV_bal = dV_unexp * tl.exp(G_c - G)[:, None]
+                    dvbm = tl.max(tl.abs(dV_bal))
+                    dvb_safe = tl.where(dvbm > 1e-34, dvbm, 1.0)
+                    dvb_exp = dvb_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    dvb_inv = tl.where(
+                        dvbm > 1e-34,
+                        ((0x7F000000 - dvb_exp) + 0x02800000).to(
+                            tl.float32, bitcast=True
+                        ),
+                        0.0,
+                    )
+                    dvb_out = tl.where(
+                        dvbm > 1e-34,
+                        (dvb_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dVbs = dV_bal * dvb_inv
+                    dVb_hi = dVbs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dVb_lo = ((dVbs - dVb_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    W_bal = _load_ck_tile(W_base, 0, offs_c, offs_k, Dk) * exp_negGc[:, None]
+                    wbm = tl.max(tl.abs(W_bal))
+                    wb_safe = tl.where(wbm > 1e-34, wbm, 1.0)
+                    wb_exp = wb_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    wb_inv = tl.where(
+                        wbm > 1e-34,
+                        ((0x7F000000 - wb_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    wb_out = tl.where(
+                        wbm > 1e-34,
+                        (wb_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Wbs = W_bal * wb_inv
+                    Wb_hi = Wbs.to(tl.float16, fp_downcast_rounding="rtne")
+                    Wb_lo = ((Wbs - Wb_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+                    d_lo_wvb = _xd1(tl.trans(Wb_hi), dVb_lo, ONE)
+                    d_lo_wvb = _xd2(tl.trans(Wb_lo), dVb_hi, d_lo_wvb, ONE)
+                    dS0 = (
+                        dS0
+                        - tl.dot(
+                            tl.trans(Wb_hi),
+                            dVb_hi,
+                            acc=d_lo_wvb * (1.0 / 2048.0),
+                            out_dtype=tl.float32,
+                        )
+                        * (wb_out * dvb_out)
+                    ) * gamma
+
+                    if NUM_K_TILES >= 2:
+                        W_bal = (
+                            _load_ck_tile(W_base, BK, offs_c, offs_k, Dk)
+                            * exp_negGc[:, None]
+                        )
+                        wbm = tl.max(tl.abs(W_bal))
+                        wb_safe = tl.where(wbm > 1e-34, wbm, 1.0)
+                        wb_exp = wb_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        wb_inv = tl.where(
+                            wbm > 1e-34,
+                            ((0x7F000000 - wb_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        wb_out = tl.where(
+                            wbm > 1e-34,
+                            (wb_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Wbs = W_bal * wb_inv
+                        Wb_hi = Wbs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Wb_lo = ((Wbs - Wb_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wvb = _xd1(tl.trans(Wb_hi), dVb_lo, ONE)
+                        d_lo_wvb = _xd2(tl.trans(Wb_lo), dVb_hi, d_lo_wvb, ONE)
+                        dS1 = (
+                            dS1
+                            - tl.dot(
+                                tl.trans(Wb_hi),
+                                dVb_hi,
+                                acc=d_lo_wvb * (1.0 / 2048.0),
+                                out_dtype=tl.float32,
+                            )
+                            * (wb_out * dvb_out)
+                        ) * gamma
+
+                    if NUM_K_TILES >= 3:
+                        W_bal = (
+                            _load_ck_tile(W_base, 2 * BK, offs_c, offs_k, Dk)
+                            * exp_negGc[:, None]
+                        )
+                        wbm = tl.max(tl.abs(W_bal))
+                        wb_safe = tl.where(wbm > 1e-34, wbm, 1.0)
+                        wb_exp = wb_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        wb_inv = tl.where(
+                            wbm > 1e-34,
+                            ((0x7F000000 - wb_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        wb_out = tl.where(
+                            wbm > 1e-34,
+                            (wb_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Wbs = W_bal * wb_inv
+                        Wb_hi = Wbs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Wb_lo = ((Wbs - Wb_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wvb = _xd1(tl.trans(Wb_hi), dVb_lo, ONE)
+                        d_lo_wvb = _xd2(tl.trans(Wb_lo), dVb_hi, d_lo_wvb, ONE)
+                        dS2 = (
+                            dS2
+                            - tl.dot(
+                                tl.trans(Wb_hi),
+                                dVb_hi,
+                                acc=d_lo_wvb * (1.0 / 2048.0),
+                                out_dtype=tl.float32,
+                            )
+                            * (wb_out * dvb_out)
+                        ) * gamma
+
+                    if NUM_K_TILES >= 4:
+                        W_bal = (
+                            _load_ck_tile(W_base, 3 * BK, offs_c, offs_k, Dk)
+                            * exp_negGc[:, None]
+                        )
+                        wbm = tl.max(tl.abs(W_bal))
+                        wb_safe = tl.where(wbm > 1e-34, wbm, 1.0)
+                        wb_exp = wb_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                        wb_inv = tl.where(
+                            wbm > 1e-34,
+                            ((0x7F000000 - wb_exp) + 0x02800000).to(
+                                tl.float32, bitcast=True
+                            ),
+                            0.0,
+                        )
+                        wb_out = tl.where(
+                            wbm > 1e-34,
+                            (wb_exp - 0x02800000).to(tl.float32, bitcast=True),
+                            0.0,
+                        )
+                        Wbs = W_bal * wb_inv
+                        Wb_hi = Wbs.to(tl.float16, fp_downcast_rounding="rtne")
+                        Wb_lo = ((Wbs - Wb_hi.to(tl.float32)) * 2048.0).to(
+                            tl.float16, fp_downcast_rounding="rtne"
+                        )
+                        d_lo_wvb = _xd1(tl.trans(Wb_hi), dVb_lo, ONE)
+                        d_lo_wvb = _xd2(tl.trans(Wb_lo), dVb_hi, d_lo_wvb, ONE)
+                        dS3 = (
+                            dS3
+                            - tl.dot(
+                                tl.trans(Wb_hi),
+                                dVb_hi,
+                                acc=d_lo_wvb * (1.0 / 2048.0),
+                                out_dtype=tl.float32,
+                            )
+                            * (wb_out * dvb_out)
+                        ) * gamma
 
         if WRITE_DS_INIT:
             init_base = dS_init_ptr + bh64 * Dk * Dv
@@ -2370,6 +3638,7 @@ def _load_kernels() -> dict[str, Any]:
         BV: tl.constexpr,
         WRITE_DV: tl.constexpr,
         CAST_DV: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         # Axis 0 splits (dv, dL_v, dbeta_v) from dM_acc so at most two [64, 64] tiles live.
         pid_kind = tl.program_id(0)
@@ -2394,6 +3663,25 @@ def _load_kernels() -> dict[str, Any]:
                 beta_ptr + b64 * sb_b + t64 * sb_t + h64 * sb_h, mask=t_mask, other=0.0
             ).to(tl.float32)
             T_mat_T = tl.trans(tl.load(T_ptr + chunk_idx * 4096 + mat_offs))
+            tm = tl.max(tl.abs(T_mat_T))
+            t_safe = tl.where(tm > 1e-34, tm, 1.0)
+            t_exp = t_safe.to(tl.int32, bitcast=True) & 0x7F800000
+            t_inv = tl.where(
+                tm > 1e-34,
+                ((0x7F000000 - t_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            t_out = tl.where(
+                tm > 1e-34,
+                (t_exp - 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            Ts = T_mat_T * t_inv
+            T_hi = Ts.to(tl.float16, fp_downcast_rounding="rtne")
+            T_lo = ((Ts - T_hi.to(tl.float32)) * 2048.0).to(
+                tl.float16, fp_downcast_rounding="rtne"
+            )
+
             dL_v = tl.zeros((64, 64), dtype=tl.float32)
             dbeta_v = tl.zeros((64,), dtype=tl.float32)
 
@@ -2406,7 +3694,29 @@ def _load_kernels() -> dict[str, Any]:
 
                 u_base = chunk_idx * 64 * Dv + c_v_off + offs_v[None, :]
                 dV_new = tl.load(dV_new_all_ptr + u_base, mask=cv_mask, other=0.0)
-                dV_beta = tl.dot(T_mat_T, dV_new, input_precision="ieee")
+                dvm = tl.max(tl.abs(dV_new))
+                dv_safe = tl.where(dvm > 1e-34, dvm, 1.0)
+                dv_exp = dv_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                dv_inv = tl.where(
+                    dvm > 1e-34,
+                    ((0x7F000000 - dv_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dv_out = tl.where(
+                    dvm > 1e-34,
+                    (dv_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dVs = dV_new * dv_inv
+                dV_hi = dVs.to(tl.float16, fp_downcast_rounding="rtne")
+                dV_lo = ((dVs - dV_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+                d_lo_tv = _xd1(T_hi, dV_lo, ONE)
+                d_lo_tv = _xd2(T_lo, dV_hi, d_lo_tv, ONE)
+                dV_beta = tl.dot(
+                    T_hi, dV_hi, acc=d_lo_tv * (1.0 / 2048.0), out_dtype=tl.float32
+                ) * (t_out * dv_out)
 
                 if WRITE_DV:
                     dv_ptrs = (
@@ -2426,8 +3736,53 @@ def _load_kernels() -> dict[str, Any]:
                 V_tile = tl.load(v_ptrs, mask=tv_mask, other=0.0).to(tl.float32)
                 dbeta_v += tl.sum(dV_beta * V_tile, axis=1)
 
+                bm = tl.max(tl.abs(dV_beta))
+                b_safe = tl.where(bm > 1e-34, bm, 1.0)
+                b_exp = b_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                b_inv = tl.where(
+                    bm > 1e-34,
+                    ((0x7F000000 - b_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                b_out = tl.where(
+                    bm > 1e-34,
+                    (b_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Bs = dV_beta * b_inv
+                B_hi = Bs.to(tl.float16, fp_downcast_rounding="rtne")
+                B_lo = ((Bs - B_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
                 U_tile = tl.load(U_ptr + u_base, mask=cv_mask, other=0.0)
-                dL_v -= tl.dot(dV_beta, tl.trans(U_tile), input_precision="ieee")
+                um = tl.max(tl.abs(U_tile))
+                u_safe = tl.where(um > 1e-34, um, 1.0)
+                u_exp = u_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                u_inv = tl.where(
+                    um > 1e-34,
+                    ((0x7F000000 - u_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                u_out = tl.where(
+                    um > 1e-34,
+                    (u_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Us = U_tile * u_inv
+                U_hi = Us.to(tl.float16, fp_downcast_rounding="rtne")
+                U_lo = ((Us - U_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                d_lo_bu = _xd1(B_hi, tl.trans(U_lo), ONE)
+                d_lo_bu = _xd2(B_lo, tl.trans(U_hi), d_lo_bu, ONE)
+                dL_v -= tl.dot(
+                    B_hi,
+                    tl.trans(U_hi),
+                    acc=d_lo_bu * (1.0 / 2048.0),
+                    out_dtype=tl.float32,
+                ) * (b_out * u_out)
 
             tl.store(dL_v_ptr + chunk_idx * 4096 + mat_offs, dL_v)
             tl.store(dbeta_v_ptr + chunk_idx * 64 + offs_c, dbeta_v)
@@ -2449,8 +3804,53 @@ def _load_kernels() -> dict[str, Any]:
                     + v64 * sdo_d
                 )
                 dO_tile = tl.load(do_ptrs, mask=tv_mask, other=0.0).to(tl.float32)
+                dom = tl.max(tl.abs(dO_tile))
+                do_safe = tl.where(dom > 1e-34, dom, 1.0)
+                do_exp = do_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                do_inv = tl.where(
+                    dom > 1e-34,
+                    ((0x7F000000 - do_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                do_out = tl.where(
+                    dom > 1e-34,
+                    (do_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dOs = dO_tile * do_inv
+                dO_hi = dOs.to(tl.float16, fp_downcast_rounding="rtne")
+                dO_lo = ((dOs - dO_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
                 V_new_tile = tl.load(V_new_all_ptr + u_base, mask=cv_mask, other=0.0)
-                dM_acc += tl.dot(dO_tile, tl.trans(V_new_tile), input_precision="ieee")
+                vnm = tl.max(tl.abs(V_new_tile))
+                vn_safe = tl.where(vnm > 1e-34, vnm, 1.0)
+                vn_exp = vn_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                vn_inv = tl.where(
+                    vnm > 1e-34,
+                    ((0x7F000000 - vn_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                vn_out = tl.where(
+                    vnm > 1e-34,
+                    (vn_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Vns = V_new_tile * vn_inv
+                Vn_hi = Vns.to(tl.float16, fp_downcast_rounding="rtne")
+                Vn_lo = ((Vns - Vn_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                d_lo_ov = _xd1(dO_hi, tl.trans(Vn_lo), ONE)
+                d_lo_ov = _xd2(dO_lo, tl.trans(Vn_hi), d_lo_ov, ONE)
+                dM_acc += tl.dot(
+                    dO_hi,
+                    tl.trans(Vn_hi),
+                    acc=d_lo_ov * (1.0 / 2048.0),
+                    out_dtype=tl.float32,
+                ) * (do_out * vn_out)
             tl.store(dM_acc_ptr + chunk_idx * 4096 + mat_offs, dM_acc)
 
     @triton.jit(
@@ -2490,8 +3890,12 @@ def _load_kernels() -> dict[str, Any]:
         sdo_d,
         BK: tl.constexpr,
         BV: tl.constexpr,
-        NUM_K_TILES: tl.constexpr,
+        NUM_K_TILES_OUT: tl.constexpr,
+        K_SUB: tl.constexpr,
         HAS_DO: tl.constexpr,
+        HAS_INIT_STATE: tl.constexpr,
+        HAS_DS_FINAL: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_k = tl.program_id(0)
         n = tl.program_id(1)
@@ -2517,54 +3921,312 @@ def _load_kernels() -> dict[str, Any]:
         dW = tl.zeros((64, BK), dtype=tl.float32)
         dgamma_k = tl.zeros((BK,), dtype=tl.float32)
 
+        if HAS_INIT_STATE:
+            has_S = True
+        else:
+            has_S = n > 0
+        if HAS_DS_FINAL:
+            has_dS = True
+        else:
+            has_dS = n < N - 1
+
         s_base = chunk_idx * Dk * Dv
         k_v_off = offs_k[:, None].to(tl.int64) * Dv
         c_v_off = offs_c[:, None].to(tl.int64) * Dv
 
-        for v_tile in range(0, num_v_tiles):
-            offs_v = v_tile * BV + tl.arange(0, BV)
-            v_mask = offs_v < Dv
-            kv_mask = k_mask[:, None] & v_mask[None, :]
-            cv_mask = (offs_c[:, None] >= 0) & v_mask[None, :]
-            tv_mask = t_mask[:, None] & v_mask[None, :]
+        if has_S:
+            for v_tile in range(0, num_v_tiles):
+                offs_v = v_tile * BV + tl.arange(0, BV)
+                v_mask = offs_v < Dv
+                kv_mask = k_mask[:, None] & v_mask[None, :]
+                cv_mask = (offs_c[:, None] >= 0) & v_mask[None, :]
+                tv_mask = t_mask[:, None] & v_mask[None, :]
+                u_base = chunk_idx * 64 * Dv + c_v_off + offs_v[None, :]
 
-            S_tile = tl.load(
-                S_all_ptr + s_base + k_v_off + offs_v[None, :], mask=kv_mask, other=0.0
-            )
-            dS_tile = tl.load(
-                dS_all_ptr + s_base + k_v_off + offs_v[None, :], mask=kv_mask, other=0.0
-            )
-            dgamma_k += tl.sum(dS_tile * S_tile, axis=1)
-
-            u_base = chunk_idx * 64 * Dv + c_v_off + offs_v[None, :]
-            V_new_tile = tl.load(V_new_all_ptr + u_base, mask=cv_mask, other=0.0)
-            dV_new_tile = tl.load(dV_new_all_ptr + u_base, mask=cv_mask, other=0.0)
-
-            dK_e += tl.dot(V_new_tile, tl.trans(dS_tile), input_precision="ieee")
-            dW -= tl.dot(dV_new_tile, tl.trans(S_tile), input_precision="ieee")
-
-            if HAS_DO:
-                do_ptrs = (
-                    dO_ptr
-                    + b64 * sdo_b
-                    + t64[:, None] * sdo_t
-                    + h64 * sdo_h
-                    + offs_v[None, :].to(tl.int64) * sdo_d
+                S_tile = tl.load(
+                    S_all_ptr + s_base + k_v_off + offs_v[None, :],
+                    mask=kv_mask,
+                    other=0.0,
                 )
-                dO_tile = tl.load(do_ptrs, mask=tv_mask, other=0.0).to(tl.float32)
-                dQ_e += tl.dot(dO_tile, tl.trans(S_tile), input_precision="ieee")
+
+                if has_dS:
+                    dS_tile = tl.load(
+                        dS_all_ptr + s_base + k_v_off + offs_v[None, :],
+                        mask=kv_mask,
+                        other=0.0,
+                    )
+                    dgamma_k += tl.sum(dS_tile * S_tile, axis=1)
+
+                    dsm = tl.max(tl.abs(dS_tile))
+                    ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                    ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    ds_inv = tl.where(
+                        dsm > 1e-34,
+                        ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    ds_out = tl.where(
+                        dsm > 1e-34,
+                        (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dSs = dS_tile * ds_inv
+                    dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    V_new_tile = tl.load(V_new_all_ptr + u_base, mask=cv_mask, other=0.0)
+                    vnm = tl.max(tl.abs(V_new_tile))
+                    vn_safe = tl.where(vnm > 1e-34, vnm, 1.0)
+                    vn_exp = vn_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    vn_inv = tl.where(
+                        vnm > 1e-34,
+                        ((0x7F000000 - vn_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    vn_out = tl.where(
+                        vnm > 1e-34,
+                        (vn_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Vns = V_new_tile * vn_inv
+                    Vn_hi = Vns.to(tl.float16, fp_downcast_rounding="rtne")
+                    Vn_lo = ((Vns - Vn_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    d_lo_ke = _xd1(Vn_hi, tl.trans(dS_lo), ONE)
+                    d_lo_ke = _xd2(Vn_lo, tl.trans(dS_hi), d_lo_ke, ONE)
+                    dK_e += tl.dot(
+                        Vn_hi,
+                        tl.trans(dS_hi),
+                        acc=d_lo_ke * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (vn_out * ds_out)
+
+                # Split S_tile once and reuse for both dW and dQ_e.
+                sm = tl.max(tl.abs(S_tile))
+                s_safe = tl.where(sm > 1e-34, sm, 1.0)
+                s_exp = s_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                s_inv = tl.where(
+                    sm > 1e-34,
+                    ((0x7F000000 - s_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                s_out = tl.where(
+                    sm > 1e-34,
+                    (s_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                Ss = S_tile * s_inv
+                S_hi = Ss.to(tl.float16, fp_downcast_rounding="rtne")
+                S_lo = ((Ss - S_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                dV_new_tile = tl.load(dV_new_all_ptr + u_base, mask=cv_mask, other=0.0)
+                dvnm = tl.max(tl.abs(dV_new_tile))
+                dvn_safe = tl.where(dvnm > 1e-34, dvnm, 1.0)
+                dvn_exp = dvn_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                dvn_inv = tl.where(
+                    dvnm > 1e-34,
+                    ((0x7F000000 - dvn_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dvn_out = tl.where(
+                    dvnm > 1e-34,
+                    (dvn_exp - 0x02800000).to(tl.float32, bitcast=True),
+                    0.0,
+                )
+                dVns = dV_new_tile * dvn_inv
+                dVn_hi = dVns.to(tl.float16, fp_downcast_rounding="rtne")
+                dVn_lo = ((dVns - dVn_hi.to(tl.float32)) * 2048.0).to(
+                    tl.float16, fp_downcast_rounding="rtne"
+                )
+
+                d_lo_dw = _xd1(dVn_hi, tl.trans(S_lo), ONE)
+                d_lo_dw = _xd2(dVn_lo, tl.trans(S_hi), d_lo_dw, ONE)
+                dW -= tl.dot(
+                    dVn_hi,
+                    tl.trans(S_hi),
+                    acc=d_lo_dw * (1.0 / 2048.0),
+                    out_dtype=tl.float32,
+                ) * (dvn_out * s_out)
+
+                if HAS_DO:
+                    do_ptrs = (
+                        dO_ptr
+                        + b64 * sdo_b
+                        + t64[:, None] * sdo_t
+                        + h64 * sdo_h
+                        + offs_v[None, :].to(tl.int64) * sdo_d
+                    )
+                    dO_tile = tl.load(do_ptrs, mask=tv_mask, other=0.0).to(tl.float32)
+                    dom = tl.max(tl.abs(dO_tile))
+                    do_safe = tl.where(dom > 1e-34, dom, 1.0)
+                    do_exp = do_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    do_inv = tl.where(
+                        dom > 1e-34,
+                        ((0x7F000000 - do_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    do_out = tl.where(
+                        dom > 1e-34,
+                        (do_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dOs = dO_tile * do_inv
+                    dO_hi = dOs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dO_lo = ((dOs - dO_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    d_lo_qe = _xd1(dO_hi, tl.trans(S_lo), ONE)
+                    d_lo_qe = _xd2(dO_lo, tl.trans(S_hi), d_lo_qe, ONE)
+                    dQ_e += tl.dot(
+                        dO_hi,
+                        tl.trans(S_hi),
+                        acc=d_lo_qe * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (do_out * s_out)
+        else:
+            if has_dS:
+                for v_tile in range(0, num_v_tiles):
+                    offs_v = v_tile * BV + tl.arange(0, BV)
+                    v_mask = offs_v < Dv
+                    kv_mask = k_mask[:, None] & v_mask[None, :]
+                    cv_mask = (offs_c[:, None] >= 0) & v_mask[None, :]
+                    u_base = chunk_idx * 64 * Dv + c_v_off + offs_v[None, :]
+
+                    dS_tile = tl.load(
+                        dS_all_ptr + s_base + k_v_off + offs_v[None, :],
+                        mask=kv_mask,
+                        other=0.0,
+                    )
+                    dsm = tl.max(tl.abs(dS_tile))
+                    ds_safe = tl.where(dsm > 1e-34, dsm, 1.0)
+                    ds_exp = ds_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    ds_inv = tl.where(
+                        dsm > 1e-34,
+                        ((0x7F000000 - ds_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    ds_out = tl.where(
+                        dsm > 1e-34,
+                        (ds_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    dSs = dS_tile * ds_inv
+                    dS_hi = dSs.to(tl.float16, fp_downcast_rounding="rtne")
+                    dS_lo = ((dSs - dS_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    V_new_tile = tl.load(V_new_all_ptr + u_base, mask=cv_mask, other=0.0)
+                    vnm = tl.max(tl.abs(V_new_tile))
+                    vn_safe = tl.where(vnm > 1e-34, vnm, 1.0)
+                    vn_exp = vn_safe.to(tl.int32, bitcast=True) & 0x7F800000
+                    vn_inv = tl.where(
+                        vnm > 1e-34,
+                        ((0x7F000000 - vn_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    vn_out = tl.where(
+                        vnm > 1e-34,
+                        (vn_exp - 0x02800000).to(tl.float32, bitcast=True),
+                        0.0,
+                    )
+                    Vns = V_new_tile * vn_inv
+                    Vn_hi = Vns.to(tl.float16, fp_downcast_rounding="rtne")
+                    Vn_lo = ((Vns - Vn_hi.to(tl.float32)) * 2048.0).to(
+                        tl.float16, fp_downcast_rounding="rtne"
+                    )
+
+                    d_lo_ke = _xd1(Vn_hi, tl.trans(dS_lo), ONE)
+                    d_lo_ke = _xd2(Vn_lo, tl.trans(dS_hi), d_lo_ke, ONE)
+                    dK_e += tl.dot(
+                        Vn_hi,
+                        tl.trans(dS_hi),
+                        acc=d_lo_ke * (1.0 / 2048.0),
+                        out_dtype=tl.float32,
+                    ) * (vn_out * ds_out)
 
         k_out_base = chunk_idx * 64 * Dk + offs_c[:, None].to(tl.int64) * Dk + offs_k[None, :]
         tl.store(dQ_e_ptr + k_out_base, dQ_e, mask=ck_mask)
         tl.store(dK_e_ptr + k_out_base, dK_e, mask=ck_mask)
-        tl.store(dgamma_part_ptr + chunk_idx * NUM_K_TILES + pid_k, tl.sum(dgamma_k, axis=0))
+
+        if K_SUB == 2:
+            k_local = tl.arange(0, BK)
+            dg0 = tl.sum(tl.where(k_local < 32, dgamma_k, 0.0), axis=0)
+            dg1 = tl.sum(tl.where(k_local >= 32, dgamma_k, 0.0), axis=0)
+            dg_base = chunk_idx * NUM_K_TILES_OUT + pid_k * 2
+            tl.store(dgamma_part_ptr + dg_base, dg0)
+            if pid_k * 2 + 1 < NUM_K_TILES_OUT:
+                tl.store(dgamma_part_ptr + dg_base + 1, dg1)
+        else:
+            tl.store(
+                dgamma_part_ptr + chunk_idx * NUM_K_TILES_OUT + pid_k,
+                tl.sum(dgamma_k, axis=0),
+            )
 
         # Apply T^T while dW is resident so later kernels never need dW or T.
-        T_mat = tl.load(
-            T_ptr + chunk_idx * 4096 + offs_c[:, None] * 64 + offs_c[None, :]
-        )
-        dK_be = tl.dot(tl.trans(T_mat), dW, input_precision="ieee")
-        tl.store(dK_be_ptr + k_out_base, dK_be, mask=ck_mask)
+        if has_S:
+            T_mat_T = tl.trans(
+                tl.load(
+                    T_ptr + chunk_idx * 4096 + offs_c[:, None] * 64 + offs_c[None, :]
+                )
+            )
+            tm = tl.max(tl.abs(T_mat_T))
+            t_safe = tl.where(tm > 1e-34, tm, 1.0)
+            t_exp = t_safe.to(tl.int32, bitcast=True) & 0x7F800000
+            t_inv = tl.where(
+                tm > 1e-34,
+                ((0x7F000000 - t_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            t_out = tl.where(
+                tm > 1e-34,
+                (t_exp - 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            Ts = T_mat_T * t_inv
+            T_hi = Ts.to(tl.float16, fp_downcast_rounding="rtne")
+            T_lo = ((Ts - T_hi.to(tl.float32)) * 2048.0).to(
+                tl.float16, fp_downcast_rounding="rtne"
+            )
+
+            dwm = tl.max(tl.abs(dW))
+            dw_safe = tl.where(dwm > 1e-34, dwm, 1.0)
+            dw_exp = dw_safe.to(tl.int32, bitcast=True) & 0x7F800000
+            dw_inv = tl.where(
+                dwm > 1e-34,
+                ((0x7F000000 - dw_exp) + 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            dw_out = tl.where(
+                dwm > 1e-34,
+                (dw_exp - 0x02800000).to(tl.float32, bitcast=True),
+                0.0,
+            )
+            dWs = dW * dw_inv
+            dW_hi = dWs.to(tl.float16, fp_downcast_rounding="rtne")
+            dW_lo = ((dWs - dW_hi.to(tl.float32)) * 2048.0).to(
+                tl.float16, fp_downcast_rounding="rtne"
+            )
+
+            d_lo_kbe = _xd1(T_hi, dW_lo, ONE)
+            d_lo_kbe = _xd2(T_lo, dW_hi, d_lo_kbe, ONE)
+            dK_be = tl.dot(
+                T_hi, dW_hi, acc=d_lo_kbe * (1.0 / 2048.0), out_dtype=tl.float32
+            ) * (t_out * dw_out)
+            tl.store(dK_be_ptr + k_out_base, dK_be, mask=ck_mask)
+        else:
+            tl.store(
+                dK_be_ptr + k_out_base,
+                tl.zeros((64, BK), dtype=tl.float32),
+                mask=ck_mask,
+            )
 
     @triton.jit(do_not_specialize=["N", "Dk", "num_k_tiles"])
     def _bwd_dL_dM_P_kernel(
@@ -2580,6 +4242,7 @@ def _load_kernels() -> dict[str, Any]:
         num_k_tiles,
         BK: tl.constexpr,
         HAS_DO: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         n = tl.program_id(0)
         bh = tl.program_id(1)
@@ -2595,11 +4258,24 @@ def _load_kernels() -> dict[str, Any]:
         for kt in range(0, num_k_tiles):
             offs_k = kt * BK + tl.arange(0, BK)
             ck_mask = (offs_c[:, None] >= 0) & (offs_k[None, :] < Dk)
-            W_t = tl.load(W_ptr + qk_base + c_k_off + offs_k[None, :], mask=ck_mask, other=0.0)
-            dK_be_t = tl.load(
-                dK_be_ptr + qk_base + c_k_off + offs_k[None, :], mask=ck_mask, other=0.0
+            W_t = tl.load(
+                W_ptr + qk_base + c_k_off + offs_k[None, :],
+                mask=ck_mask,
+                other=0.0,
             )
-            dL -= tl.dot(dK_be_t, tl.trans(W_t), input_precision="ieee")
+            dK_be_t = tl.load(
+                dK_be_ptr + qk_base + c_k_off + offs_k[None, :],
+                mask=ck_mask,
+                other=0.0,
+            )
+            # Per-row power-of-two scaling preserves full 22-bit precision even when
+            # W rows span many orders of magnitude under intra-chunk exp(G) decay.
+            bh_t, bl_t, bo_t = _fp16x3_split_row(dK_be_t)
+            wh_t, wl_t, wo_t = _fp16x3_split_row(W_t)
+            dL -= (
+                _fp16x3_dot_core(bh_t, bl_t, tl.trans(wh_t), tl.trans(wl_t), ONE)
+                * bo_t[:, None]
+            ) * wo_t[None, :]
 
         G = tl.load(G_ptr + chunk_idx * 64 + offs_c)
         lower_mask = offs_c[:, None] >= offs_c[None, :]
@@ -2607,12 +4283,20 @@ def _load_kernels() -> dict[str, Any]:
         diff = G[:, None] - G[None, :]
         P = tl.where(lower_mask, tl.exp(tl.where(lower_mask, diff, 0.0)), 0.0)
 
-        tl.store(dL_P_ptr + mat_base + mat_offs, tl.where(strict_lower_mask, dL * P, 0.0))
+        tl.store(
+            dL_P_ptr + mat_base + mat_offs, tl.where(strict_lower_mask, dL * P, 0.0)
+        )
         if HAS_DO:
             dM_acc = tl.load(dM_acc_ptr + mat_base + mat_offs)
-            tl.store(dM_P_ptr + mat_base + mat_offs, tl.where(lower_mask, dM_acc * P, 0.0))
+            tl.store(
+                dM_P_ptr + mat_base + mat_offs,
+                tl.where(lower_mask, dM_acc * P, 0.0),
+            )
         else:
-            tl.store(dM_P_ptr + mat_base + mat_offs, tl.zeros((64, 64), dtype=tl.float32))
+            tl.store(
+                dM_P_ptr + mat_base + mat_offs,
+                tl.zeros((64, 64), dtype=tl.float32),
+            )
 
     @triton.jit(
         do_not_specialize=[
@@ -2672,6 +4356,7 @@ def _load_kernels() -> dict[str, Any]:
         WRITE_DK: tl.constexpr,
         CAST_DQ: tl.constexpr,
         CAST_DK: tl.constexpr,
+        ONE: tl.constexpr,
     ):
         pid_k = tl.program_id(0)
         n = tl.program_id(1)
@@ -2708,8 +4393,8 @@ def _load_kernels() -> dict[str, Any]:
         K_t = tl.load(k_norm_ptr + qk_base, mask=ck_mask, other=0.0)
         dM_P = tl.load(dM_P_ptr + mat_base)
 
-        dQ_M = tl.dot(dM_P, K_t, input_precision="ieee")
-        dK_M = tl.dot(tl.trans(dM_P), Q_t, input_precision="ieee")
+        dQ_M = _pdot(dM_P, K_t, ONE)
+        dK_M = _pdot(tl.trans(dM_P), Q_t, ONE)
         dG_t = tl.sum(Q_t * dQ_M, axis=1) - tl.sum(K_t * dK_M, axis=1)
 
         dQ_e_t = tl.load(dQ_e_ptr + qk_base, mask=ck_mask, other=0.0)
@@ -2738,8 +4423,8 @@ def _load_kernels() -> dict[str, Any]:
         dL_P = tl.load(dL_P_ptr + mat_base)
         K_beta_t = K_t * beta[:, None]
 
-        dK_beta_L = tl.dot(dL_P, K_t, input_precision="ieee")
-        dK_L = tl.dot(tl.trans(dL_P), K_beta_t, input_precision="ieee")
+        dK_beta_L = _pdot(dL_P, K_t, ONE)
+        dK_L = _pdot(tl.trans(dL_P), K_beta_t, ONE)
         dG_t += tl.sum(K_beta_t * dK_beta_L, axis=1) - tl.sum(K_t * dK_L, axis=1)
 
         dK_be_t = tl.load(dK_be_ptr + qk_base, mask=ck_mask, other=0.0)
@@ -2989,12 +4674,29 @@ def _launch_window_prep(
     beta: torch.Tensor,
     use_l2norm: bool,
 ) -> dict[str, torch.Tensor]:
-    B, T, H, Dk = q.shape
-    Dv = v.shape[-1]
+    B, T, H, Dv = v.shape  # q and k: H // GROUP heads (supports_kernel)
+    Dk = q.shape[-1]
     N = (T + 63) // 64
     device = q.device
     bk, num_k_tiles, _, bv_mat = _choose_tile_dims(Dk, Dv)
     scale = float(Dk**-0.5)
+    cdiv = kernels["cdiv"]
+
+    if Dk <= 16:
+        bk_norm, single_pass_norm, norm_warps = 16, True, 4
+    elif Dk <= 32:
+        bk_norm, single_pass_norm, norm_warps = 32, True, 4
+    elif Dk <= 64:
+        bk_norm, single_pass_norm, norm_warps = 64, True, 4
+    elif Dk <= 128:
+        bk_norm, single_pass_norm, norm_warps = 128, True, 8
+    else:
+        bk_norm, single_pass_norm, norm_warps = 64, False, 4
+    num_k_norm = cdiv(Dk, bk_norm)
+
+    bk_gram = 16 if Dk <= 16 else (32 if Dk <= 32 else 64)
+    num_k_gram = cdiv(Dk, bk_gram)
+    gram_warps = 8 if bk_gram == 64 else 4
 
     q_norm = torch.empty((B, H, N * 64, Dk), dtype=torch.float32, device=device)
     k_norm = torch.empty((B, H, N * 64, Dk), dtype=torch.float32, device=device)
@@ -3015,8 +4717,7 @@ def _launch_window_prep(
     U = torch.empty((B, H, N * 64, Dv), dtype=torch.float32, device=device)
     W = torch.empty((B, H, N * 64, Dk), dtype=torch.float32, device=device)
 
-    cdiv = kernels["cdiv"]
-    kernels["fwd_norm_g"][(N, B * H)](
+    kernels["fwd_norm_g"][(N, B * H, 2)](
         q,
         k,
         g,
@@ -3029,7 +4730,7 @@ def _launch_window_prep(
         N,
         H,
         Dk,
-        num_k_tiles,
+        num_k_norm,
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -3042,9 +4743,11 @@ def _launch_window_prep(
         g.stride(1),
         g.stride(2),
         scale,
-        BK=bk,
+        BK=bk_norm,
+        SINGLE_PASS=single_pass_norm,
         USE_L2NORM=use_l2norm,
-        num_warps=4,
+        GROUP=H // q.shape[2],
+        num_warps=norm_warps,
         num_stages=1,
     )
     kernels["fwd_gram"][(2, N, B * H)](
@@ -3058,19 +4761,20 @@ def _launch_window_prep(
         N,
         H,
         Dk,
-        num_k_tiles,
+        num_k_gram,
         beta.stride(0),
         beta.stride(1),
         beta.stride(2),
-        BK=bk,
-        num_warps=8,
+        BK=bk_gram,
+        num_warps=gram_warps,
         num_stages=1,
+        ONE=_ONE[0],
     )
     kernels["fwd_tril_inv_64"][(N, B * H)](
         L,
         T_mat,
         N,
-        num_warps=4,
+        num_warps=2,
         num_stages=1,
     )
     kernels["fwd_u"][(cdiv(Dv, bv_mat), N, B * H)](
@@ -3092,6 +4796,7 @@ def _launch_window_prep(
         BV=bv_mat,
         num_warps=4,
         num_stages=1,
+        ONE=_ONE[0],
     )
     kernels["fwd_w"][(num_k_tiles, N, B * H)](
         T_mat,
@@ -3109,6 +4814,7 @@ def _launch_window_prep(
         BK=bk,
         num_warps=4,
         num_stages=1,
+        ONE=_ONE[0],
     )
     return {
         "q_norm": q_norm,
@@ -3134,12 +4840,19 @@ def _kernel_window_forward(
     init_state: torch.Tensor | None,
     use_l2norm: bool,
     write_final_state: bool,
+    keep: list | None = None,
 ) -> torch.Tensor | None:
+    """One window's forward. ``keep`` (a list): the window's preparation and its per-chunk
+    states and new values (the forward recurrence's SAVE_STATES outputs, written beside its
+    output in the same sweep) are appended to it, for ``_kernel_window_backward`` to take
+    instead of computing them again: the same kernels on the same inputs, so the same values."""
     kernels = _load_kernels()
-    B, T, H, Dk = q.shape
-    Dv = v.shape[-1]
+    B, T, H, Dv = v.shape
+    Dk = q.shape[-1]
     N = (T + 63) // 64
-    bk, num_k_tiles, bv_rec, _ = _choose_tile_dims(Dk, Dv)
+    bk_rec = 16 if Dk <= 16 else (32 if Dk <= 32 else 64)
+    num_k_rec = (Dk + bk_rec - 1) // bk_rec
+    bv_rec = 16 if Dv <= 16 else 32
     cdiv = kernels["cdiv"]
 
     with torch.cuda.device(q.device):
@@ -3150,6 +4863,11 @@ def _kernel_window_forward(
             else ws["U"]
         )
         init_arg = init_state.contiguous() if init_state is not None else ws["U"]
+        S_all = V_new_all = ws["U"]
+        if keep is not None:
+            S_all = torch.empty((B, H, N, Dk, Dv), dtype=torch.float32, device=q.device)
+            V_new_all = torch.empty((B, H, N, 64, Dv), dtype=torch.float32, device=q.device)
+            keep.append((ws, S_all, V_new_all))
         kernels["fwd_recurrence"][(cdiv(Dv, bv_rec), B * H)](
             ws["q_norm"],
             ws["k_norm"],
@@ -3160,8 +4878,8 @@ def _kernel_window_forward(
             init_arg,
             out,
             final_state,
-            ws["U"],
-            ws["U"],
+            S_all,
+            V_new_all,
             T,
             N,
             H,
@@ -3171,16 +4889,17 @@ def _kernel_window_forward(
             out.stride(1),
             out.stride(2),
             out.stride(3),
-            BK=bk,
+            BK=bk_rec,
             BV=bv_rec,
-            NUM_K_TILES=num_k_tiles,
+            NUM_K_TILES=num_k_rec,
             HAS_INIT_STATE=init_state is not None,
             WRITE_OUT=True,
             WRITE_FINAL_STATE=write_final_state,
-            SAVE_STATES=False,
+            SAVE_STATES=keep is not None,
             CAST_OUT=out.dtype != torch.float32,
-            num_warps=8,
+            num_warps=4,
             num_stages=1,
+            ONE=_ONE[0],
         )
     return final_state if write_final_state else None
 
@@ -3201,57 +4920,89 @@ def _kernel_window_backward(
     grad_beta: torch.Tensor | None,
     need_ds_init: bool,
     use_l2norm: bool,
+    kept: tuple | None = None,
 ) -> torch.Tensor | None:
+    """One window's backward; ``kept``: its forward's preparation and states
+    (``_kernel_window_forward``'s ``keep``), taken instead of computing them again (its
+    buffers are the backward's scratch from here)."""
     kernels = _load_kernels()
-    B, T, H, Dk = q.shape
-    Dv = v.shape[-1]
+    B, T, H, Dv = v.shape
+    Dk = q.shape[-1]
     N = (T + 63) // 64
     device = q.device
-    bk, num_k_tiles, bv_rec, bv_mat = _choose_tile_dims(Dk, Dv)
-    num_v_tiles_rec = (Dv + bv_rec - 1) // bv_rec
-    num_v_tiles_mat = (Dv + bv_mat - 1) // bv_mat
+    bk, num_k_tiles, _, _ = _choose_tile_dims(Dk, Dv)
+    bk_rec = 16 if Dk <= 16 else (32 if Dk <= 32 else 64)
+    num_k_rec = (Dk + bk_rec - 1) // bk_rec
+    bv_rec = 16 if Dv <= 16 else 32
+    # For bwd_state_recurrence, BK=128 (8 warps) wins at large B*H (768 CTAs = 6 full waves),
+    # whereas BK=64 (4 warps) keeps 2-3 CTAs/SM and avoids 2-wave quantization at B=1 (192 CTAs).
+    if Dk > 64 and B * H >= 128:
+        bk_bwd_rec = 128
+        bwd_rec_warps = 8
+    else:
+        bk_bwd_rec = bk_rec
+        bwd_rec_warps = 4
+    num_k_bwd_rec = (Dk + bk_bwd_rec - 1) // bk_bwd_rec
+    bv_vred = 16 if Dv <= 16 else (32 if Dv <= 32 else 64)
+    num_v_tiles_vred = (Dv + bv_vred - 1) // bv_vred
+    vred_warps = 8 if bv_vred == 64 else 4
+    bk_kred = 16 if Dk <= 16 else (32 if Dk <= 32 else 64)
+    num_k_kred = (Dk + bk_kred - 1) // bk_kred
+    bv_kred = 16 if Dv <= 16 else (32 if Dv <= 32 else 64)
+    num_v_tiles_kred = (Dv + bv_kred - 1) // bv_kred
+    kred_warps = 8 if bk_kred == 64 else 4
+    k_sub = bk_kred // bk
     scale = float(Dk**-0.5)
     inv_scale = float(math.sqrt(Dk))
     cdiv = kernels["cdiv"]
 
+    bk_dldm = 16 if Dk <= 16 else (32 if Dk <= 32 else 64)
+    num_k_dldm = cdiv(Dk, bk_dldm)
+    dldm_warps = 8 if bk_dldm == 64 else 4
+
     with torch.cuda.device(device):
-        ws = _launch_window_prep(kernels, q, k, v, g, beta, use_l2norm)
-        S_all = torch.empty((B, H, N, Dk, Dv), dtype=torch.float32, device=device)
-        V_new_all = torch.empty((B, H, N, 64, Dv), dtype=torch.float32, device=device)
+        if kept is not None:
+            ws, S_all, V_new_all = kept
+        else:
+            ws = _launch_window_prep(kernels, q, k, v, g, beta, use_l2norm)
+            S_all = torch.empty((B, H, N, Dk, Dv), dtype=torch.float32, device=device)
+            V_new_all = torch.empty((B, H, N, 64, Dv), dtype=torch.float32, device=device)
         init_arg = init_state.contiguous() if init_state is not None else ws["U"]
 
-        kernels["fwd_recurrence"][(cdiv(Dv, bv_rec), B * H)](
-            ws["q_norm"],
-            ws["k_norm"],
-            ws["G"],
-            ws["M"],
-            ws["U"],
-            ws["W"],
-            init_arg,
-            ws["U"],
-            ws["U"],
-            S_all,
-            V_new_all,
-            T,
-            N,
-            H,
-            Dk,
-            Dv,
-            0,
-            0,
-            0,
-            0,
-            BK=bk,
-            BV=bv_rec,
-            NUM_K_TILES=num_k_tiles,
-            HAS_INIT_STATE=init_state is not None,
-            WRITE_OUT=False,
-            WRITE_FINAL_STATE=False,
-            SAVE_STATES=True,
-            CAST_OUT=False,
-            num_warps=8,
-            num_stages=1,
-        )
+        if kept is None:  # the forward's states again (else its own, kept)
+            kernels["fwd_recurrence"][(cdiv(Dv, bv_rec), B * H)](
+                ws["q_norm"],
+                ws["k_norm"],
+                ws["G"],
+                ws["M"],
+                ws["U"],
+                ws["W"],
+                init_arg,
+                ws["U"],
+                ws["U"],
+                S_all,
+                V_new_all,
+                T,
+                N,
+                H,
+                Dk,
+                Dv,
+                0,
+                0,
+                0,
+                0,
+                BK=bk_rec,
+                BV=bv_rec,
+                NUM_K_TILES=num_k_rec,
+                HAS_INIT_STATE=init_state is not None,
+                WRITE_OUT=False,
+                WRITE_FINAL_STATE=False,
+                SAVE_STATES=True,
+                CAST_OUT=False,
+                num_warps=4,
+                num_stages=1,
+                ONE=_ONE[0],
+            )
 
         dS_all = torch.empty((B, H, N, Dk, Dv), dtype=torch.float32, device=device)
         dV_new_all = torch.empty((B, H, N, 64, Dv), dtype=torch.float32, device=device)
@@ -3290,14 +5041,15 @@ def _kernel_window_backward(
             sdo[1],
             sdo[2],
             sdo[3],
-            BK=bk,
+            BK=bk_bwd_rec,
             BV=bv_rec,
-            NUM_K_TILES=num_k_tiles,
+            NUM_K_TILES=num_k_bwd_rec,
             HAS_DO=has_do,
             HAS_DS_FINAL=has_ds_final,
             WRITE_DS_INIT=need_ds_init,
-            num_warps=8,
+            num_warps=bwd_rec_warps,
             num_stages=1,
+            ONE=_ONE[0],
         )
 
         # L is dead after triangular inversion and M is dead after state sweep; reuse across
@@ -3329,7 +5081,7 @@ def _kernel_window_backward(
             N,
             H,
             Dv,
-            num_v_tiles_rec,
+            num_v_tiles_vred,
             v.stride(0),
             v.stride(1),
             v.stride(2),
@@ -3345,11 +5097,12 @@ def _kernel_window_backward(
             sdv[1],
             sdv[2],
             sdv[3],
-            BV=bv_rec,
+            BV=bv_vred,
             WRITE_DV=write_dv,
             CAST_DV=write_dv and grad_v.dtype != torch.float32,
-            num_warps=8,
+            num_warps=vred_warps,
             num_stages=1,
+            ONE=_ONE[0],
         )
 
         dQ_e = torch.empty((B, H, N * 64, Dk), dtype=torch.float32, device=device)
@@ -3359,7 +5112,7 @@ def _kernel_window_backward(
             (B, H, N, num_k_tiles), dtype=torch.float32, device=device
         )
 
-        kernels["bwd_k_reduce"][(num_k_tiles, N, B * H)](
+        kernels["bwd_k_reduce"][(num_k_kred, N, B * H)](
             S_all,
             dS_all,
             V_new_all,
@@ -3375,17 +5128,21 @@ def _kernel_window_backward(
             H,
             Dk,
             Dv,
-            num_v_tiles_mat,
+            num_v_tiles_kred,
             sdo[0],
             sdo[1],
             sdo[2],
             sdo[3],
-            BK=bk,
-            BV=bv_mat,
-            NUM_K_TILES=num_k_tiles,
+            BK=bk_kred,
+            BV=bv_kred,
+            NUM_K_TILES_OUT=num_k_tiles,
+            K_SUB=k_sub,
             HAS_DO=has_do,
-            num_warps=8,
+            HAS_INIT_STATE=init_state is not None,
+            HAS_DS_FINAL=has_ds_final,
+            num_warps=kred_warps,
             num_stages=1,
+            ONE=_ONE[0],
         )
 
         # T_mat is dead after bwd_k_reduce; reuse it for dL_P.
@@ -3401,11 +5158,12 @@ def _kernel_window_backward(
             dM_P,
             N,
             Dk,
-            num_k_tiles,
-            BK=bk,
+            num_k_dldm,
+            BK=bk_dldm,
             HAS_DO=has_do,
-            num_warps=8,
+            num_warps=dldm_warps,
             num_stages=1,
+            ONE=_ONE[0],
         )
 
         write_dq = grad_q is not None
@@ -3505,6 +5263,7 @@ def _kernel_window_backward(
             CAST_DK=cast_dk_stage,
             num_warps=8,
             num_stages=1,
+            ONE=_ONE[0],
         )
 
         dq_arg = grad_q if write_dq else q
@@ -3601,8 +5360,7 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
         use_qk_l2norm_in_kernel: bool,
     ):
         ctx.set_materialize_grads(False)
-        batch_size, seq_len, num_heads, _ = key.shape
-        v_head_dim = value.shape[-1]
+        batch_size, seq_len, num_heads, v_head_dim = value.shape
         out = torch.empty(
             (batch_size, seq_len, num_heads, v_head_dim),
             dtype=query.dtype,
@@ -3613,6 +5371,25 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
         num_windows = len(bounds)
         edge_states: list[torch.Tensor] = []
         state = initial_state
+        # in a rematerialization (keeping_forward): the last windows' preparation and states,
+        # up to KEEP_TOKENS tokens across the rows (one row of 2,048 tokens: both its windows),
+        # kept for their backwards (the first windows the backward takes; it computed them again
+        # from the inputs): the same values, those windows' backwards less a forward. Held only
+        # until that backward, which follows at once; a longer call's earlier windows compute
+        # theirs again as before, so what a call keeps does not grow with its length.
+        kept: list = [[] for _ in range(num_windows)]
+        rows = int(query.shape[0])
+        first_kept = num_windows
+        # not in a graph's capture: its backward frees what it kept into the graphs' shared
+        # pool, which a later capture may take while this forward's backward still waits
+        if _KEEPING[0] > 0 and not torch.cuda.is_current_stream_capturing():
+            tokens = 0
+            while first_kept > 0:
+                s, e = bounds[first_kept - 1]
+                if tokens + rows * (e - s) > KEEP_TOKENS:
+                    break
+                tokens += rows * (e - s)
+                first_kept -= 1
 
         for w, (s, e) in enumerate(bounds):
             need_state_out = (w + 1 < num_windows) or output_final_state
@@ -3626,6 +5403,7 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
                 state,
                 use_qk_l2norm_in_kernel,
                 need_state_out,
+                keep=kept[w] if w >= first_kept else None,
             )
             if w + 1 < num_windows:
                 assert state is not None
@@ -3633,6 +5411,7 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
 
         final_state = state if output_final_state else None
         ctx.save_for_backward(query, key, value, g, beta, initial_state, *edge_states)
+        ctx.kept = kept
         ctx.chunk_size = chunk_size
         ctx.bounds = bounds
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
@@ -3665,11 +5444,16 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
 
         # Match the reference's [B, H, T, ...]-transposed gradient layout; query stays None
         # on final-state-only backward because query never enters the state update.
-        grad_q = _alloc_bht_empty(query) if (needs[0] and grad_out is not None) else None
-        grad_k = _alloc_bht_empty(key) if needs[1] else None
-        grad_v = _alloc_bht_empty(value) if needs[2] else None
-        grad_g = _alloc_bht_empty(g) if needs[3] else None
-        grad_beta = _alloc_bht_empty(beta) if needs[4] else None
+        heads = value.shape[2]  # q and k may have fewer (supports_kernel): summed back below
+        grad_q = (_alloc_bht_heads(query, heads) if (needs[0] and grad_out is not None)
+                  else None)
+        grad_k = _alloc_bht_heads(key, heads) if needs[1] else None
+        # v's, g's and beta's in their [B, T, ...] order: their backward reshapes them so (a copy
+        # of the [B, H, T] layout) and sums nothing over them, so the same values
+        grad_v, grad_g, grad_beta = (torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                                     if need else None
+                                     for t, need in ((value, needs[2]), (g, needs[3]),
+                                                     (beta, needs[4])))
         grad_init: torch.Tensor | None = None
 
         grad_state = (
@@ -3678,9 +5462,13 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
             else None
         )
         need_carry_grad = any(needs[1:6])
+        kept = [k[0] if k else None for k in (getattr(ctx, "kept", None) or [])]
+        kept += [None] * (num_windows - len(kept))
+        ctx.kept = None  # one backward takes them (its scratch from here)
 
         for w in range(num_windows - 1, -1, -1):
             s, e = bounds[w]
+            window_kept, kept[w] = kept[w], None  # freed as the windows go
             win_state_in = initial_state if w == 0 else edge_states[w - 1]
             need_ds_init = (w > 0 and need_carry_grad) or (
                 w == 0 and needs[5] and initial_state is not None
@@ -3702,7 +5490,9 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
                 grad_beta[:, s:e] if grad_beta is not None else None,
                 need_ds_init,
                 use_l2norm,
+                kept=window_kept,
             )
+            del window_kept
             if w == 0 and need_ds_init and next_grad_state is not None:
                 assert initial_state is not None
                 grad_init = (
@@ -3713,6 +5503,10 @@ class _KernelWindowedGatedDeltaRuleFn(torch.autograd.Function):
             else:
                 grad_state = next_grad_state
 
+        if grad_q is not None and query.shape[2] != heads:
+            grad_q = _sum_heads(grad_q, query.shape[2])
+        if grad_k is not None and key.shape[2] != heads:
+            grad_k = _sum_heads(grad_k, key.shape[2])
         return (
             grad_q,
             grad_k,
@@ -3751,10 +5545,11 @@ def supports_kernel(
         return False, "unsupported input dtype"
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4 or g.ndim != 3 or beta.ndim != 3:
         return False, "unexpected tensor ranks"
-    B, T, Hq, Dk = query.shape
-    if key.shape != (B, T, Hq, Dk):
+    B, T, Hk, Dk = query.shape
+    if key.shape != (B, T, Hk, Dk):
         return False, "query and key shapes must match"
-    if value.shape[:3] != (B, T, Hq):
+    Hq = value.shape[2]  # q and k of Hq or a divisor of it: read at head h // (Hq // Hk)
+    if value.shape[:2] != (B, T) or Hk < 1 or Hq % Hk:
         return False, "head count must match across query, key and value"
     if g.shape != (B, T, Hq) or beta.shape != (B, T, Hq):
         return False, "g and beta shapes must match [B, T, H]"
@@ -3763,6 +5558,8 @@ def supports_kernel(
         return False, "initial_state shape mismatch"
     if Dk < 1 or Dk > 128 or Dv < 1:
         return False, f"unsupported head dims ({Dk}, {Dv}); kernel supports Dk in 1..128"
+    if not 0 < B * Hq <= 65535:  # the launches put rows x heads on a grid axis capped at 65,535
+        return False, f"{B} rows x {Hq} heads (the kernel takes 1 to 65,535)"
     return True, "supported"
 
 
@@ -3778,8 +5575,8 @@ def _run_kernel_unchecked(
     use_qk_l2norm_in_kernel: bool,
     window_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    batch_size, seq_len, num_heads, k_head_dim = key.shape
-    v_head_dim = value.shape[-1]
+    batch_size, seq_len, num_heads, v_head_dim = value.shape
+    k_head_dim = key.shape[-1]
     if seq_len == 0:
         out = torch.empty(
             (batch_size, 0, num_heads, v_head_dim),
@@ -3864,7 +5661,16 @@ def clear_probe_cache() -> None:
 
 
 def _probe_in_process(dev: torch.device, chunk_size: int) -> dict[str, Any]:
-    """Execute the Stage 2 accuracy and determinism checks directly on ``dev``."""
+    """Execute the Stage 2 accuracy and determinism checks directly on ``dev``: always of the
+    fp32-accurate kernels (``_ONE``), at the probe's own tolerances."""
+    one, _ONE[0] = _ONE[0], False
+    try:
+        return _probe_checks(dev, chunk_size)
+    finally:
+        _ONE[0] = one
+
+
+def _probe_checks(dev: torch.device, chunk_size: int) -> dict[str, Any]:
     try:
         _load_kernels()
 
@@ -4136,9 +5942,9 @@ def _reference_instead(why: str, *args: Any, **kwargs: Any):
 # A kernel that failed during a run.
 KERNEL_FAILED = ("A linear-attention kernel call failed ({why}). The run stopped and discarded "
                  "this update instead of switching to standard mode.")
-KERNEL_FAILED_REMEDY = ("Unset linear_attention and POROS_LINEAR_ATTENTION, then start a new "
-                        "run (from scratch or with --from) to use the standard implementation. "
-                        "Resuming a checkpoint keeps its recorded mode.")
+KERNEL_FAILED_REMEDY = ("Set linear_attention: reference and unset POROS_LINEAR_ATTENTION, then "
+                        "start a new run (from scratch or with --from) to use the standard "
+                        "implementation. Resuming a checkpoint keeps its recorded mode.")
 
 
 def _is_out_of_memory(exc: BaseException) -> bool:
@@ -4219,6 +6025,9 @@ def kernel_chunk_gated_delta_rule(
         query, key, value, g, beta, chunk_size=chunk_size, initial_state=initial_state
     )
     if not ok:
+        if query.ndim == key.ndim == value.ndim == 4 and 0 < query.shape[2] < value.shape[2]:
+            r = value.shape[2] // query.shape[2]  # the reference takes them repeated
+            query, key = query.repeat_interleave(r, dim=2), key.repeat_interleave(r, dim=2)
         return _reference_instead(
             f"inputs the kernel does not take: {why}",
             query,
@@ -4236,6 +6045,9 @@ def kernel_chunk_gated_delta_rule(
         res = probe(query.device, chunk_size=chunk_size)
         if not res["ok"]:
             raise _kernel_failed(f"the GPU kernel probe did not pass: {res['why']}")
+    if window_size == DEFAULT_WINDOW_SIZE:  # the default: as wide as KERNEL_WINDOW_TOKENS allows
+        rows = max(1, int(query.shape[0]))
+        window_size = max(window_size, KERNEL_WINDOW_TOKENS // rows // chunk_size * chunk_size)
 
     try:
         return _run_kernel_unchecked(
@@ -4322,6 +6134,7 @@ class _ModelRule:
         self.path: str | None = None
         self.why = ""
         self.on_verdict = on_verdict
+        self.window = DEFAULT_WINDOW_SIZE  # the window a graphed call runs (_kernel_out)
 
     def bind_kernel(self, why: str) -> None:
         """Decide the kernel now, before any call (a training resume of a kernel run on a card
@@ -4349,7 +6162,24 @@ class _ModelRule:
         if not ok:
             raise _kernel_failed(f"later call unsupported after kernel selection: "
                                  f"{self.why}; {why}")
+        window = int(kwargs.get("window_size", DEFAULT_WINDOW_SIZE))
+        if (initial_state is None and not output_final_state and use_qk_l2norm_in_kernel
+                and chunk_size == DEFAULT_CHUNK_SIZE and query.is_cuda
+                and set(kwargs) <= {"window_size"}):
+            from poros.core import rule_graphs
+
+            if rule_graphs.graphs_on():  # replayed from a CUDA graph of its shape where one serves
+                from poros.moe.qwen4.gdn_graphs import chunk
+
+                self.window = window
+                return chunk(query, key, value, g, beta, rule=self._kernel_out), None
         return kernel_chunk_gated_delta_rule(query, key, value, g, beta, **args, **kwargs)
+
+    def _kernel_out(self, query, key, value, g, beta):
+        """The kernel's output alone, as a graph captures it (its card probed at the first call)."""
+        return kernel_chunk_gated_delta_rule(query, key, value, g, beta,
+                                             use_qk_l2norm_in_kernel=True,
+                                             window_size=self.window, require_probe=False)[0]
 
 
 def _infer_probe_device(
@@ -4368,6 +6198,16 @@ def _infer_probe_device(
     return None
 
 
+def _conv4_silu_ok(module: nn.Module, mixed_qkv: torch.Tensor) -> bool:
+    """Whether a call's causal conv is the one ``_CausalConv4SiLUFn`` computes: fp32 on CUDA, a
+    frozen depthwise k = 4 kernel without bias, SiLU after it."""
+    w = module.conv1d.weight
+    return (mixed_qkv.is_cuda and mixed_qkv.dtype == torch.float32 and w.dtype == torch.float32
+            and not w.requires_grad and module.conv1d.bias is None
+            and tuple(w.shape) == (mixed_qkv.shape[1], 1, 4)
+            and module.activation in ("silu", "swish") and not torch.is_autocast_enabled())
+
+
 def _make_patched_forward(
     orig_bound_forward: Callable[..., Any],
     rule_fn: Callable[..., tuple[torch.Tensor, torch.Tensor | None]],
@@ -4376,6 +6216,17 @@ def _make_patched_forward(
     window_size: int,
     chunk_size: int,
 ) -> Callable[..., Any]:
+    # the kernel path's conv is a kernel too; the reference paths keep F.conv1d (a model rule
+    # whose verdict is the reference, from its first call on)
+    def fused_conv() -> bool:
+        if isinstance(rule_fn, _ModelRule):
+            return rule_fn.path != "reference"
+        return rule_fn is kernel_chunk_gated_delta_rule
+
+    def kernel_rule() -> bool:  # decided on the kernel (a model's first call decides on copies)
+        if isinstance(rule_fn, _ModelRule):
+            return rule_fn.path == "kernel"
+        return rule_fn is kernel_chunk_gated_delta_rule
     def _patched_forward(
         self: nn.Module,
         hidden_states: torch.Tensor,
@@ -4428,16 +6279,22 @@ def _make_patched_forward(
         a = self.in_proj_a(hidden_states)
 
         conv_weight = self.conv1d.weight
-        padding = conv_weight.shape[-1] - 1
-        conv_out = F.conv1d(
-            mixed_qkv.to(conv_weight.dtype),
-            weight=conv_weight,
-            bias=self.conv1d.bias,
-            padding=padding,
-            groups=mixed_qkv.shape[1],
-        )[:, :, :seq_len]
-        conv_out = _apply_activation(conv_out, self.activation)
-        mixed_qkv = conv_out.to(mixed_qkv.dtype).transpose(1, 2)
+        if fused_conv() and _conv4_silu_ok(self, mixed_qkv):
+            # the kernel's own conv: k = 4 and its SiLU in one pass each way on [B, T, C]
+            from poros.moe.qwen4.gdn_kernels import _CausalConv4SiLUFn
+
+            mixed_qkv = _CausalConv4SiLUFn.apply(mixed_qkv.transpose(1, 2), conv_weight)
+        else:
+            padding = conv_weight.shape[-1] - 1
+            conv_out = F.conv1d(
+                mixed_qkv.to(conv_weight.dtype),
+                weight=conv_weight,
+                bias=self.conv1d.bias,
+                padding=padding,
+                groups=mixed_qkv.shape[1],
+            )[:, :, :seq_len]
+            conv_out = _apply_activation(conv_out, self.activation)
+            mixed_qkv = conv_out.to(mixed_qkv.dtype).transpose(1, 2)
 
         query, key, value = torch.split(
             mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1
@@ -4449,7 +6306,7 @@ def _make_patched_forward(
         beta = b.sigmoid()
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         repeat_factor = self.num_v_heads // self.num_k_heads
-        if repeat_factor > 1:
+        if repeat_factor > 1 and not kernel_rule():  # the kernel reads them at h // factor
             query = query.repeat_interleave(repeat_factor, dim=2)
             key = key.repeat_interleave(repeat_factor, dim=2)
 

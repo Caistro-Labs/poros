@@ -44,7 +44,8 @@ def checkpoint(request, tmp_path_factory):
 
 def _prepared(path) -> nn.Module:
     model = load_moe_streamed(str(path), torch.float32)
-    prepare_moe(model, MoeConfig(streamed=False, look_ahead=0, lora_rank=4, lora_alpha=8))
+    prepare_moe(model, MoeConfig(streamed=False, look_ahead=0, lora_rank=4, lora_alpha=8,
+                                 lora_target_modules="experts"))
     gen = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for param in model.parameters():

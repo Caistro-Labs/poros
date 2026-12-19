@@ -35,39 +35,42 @@ def _notes(model=DENSE, seq=2048, gpu=RTX4090, **said):
 
 
 def test_the_notes_say_the_setting():
-    assert LONG == ("rows this long ran faster in less GPU memory with linear_attention=kernel "
-                    "where measured (off by default)")
+    assert LONG == ("rows this long ran faster in less GPU memory with the kernel, the default "
+                    "where measured (linear_attention=reference is set)")
+    # no longer said (the kernel measured faster at every length at the rule level), kept for
+    # the filters that read LINEAR_ATTENTION_HINTS
     assert SHORT == ("linear_attention=kernel measured slower than the standard implementation "
                      "on rows this short")
 
 
 @pytest.mark.parametrize("seq", [2048, 4096, 8192])
-def test_unset_at_long_rows_on_a_4090_the_kernel_is_suggested(seq):
-    p, said = _notes(seq=seq)
+def test_the_reference_set_at_long_rows_on_a_4090_the_default_is_noted(seq):
+    p, said = _notes(seq=seq, linear_attention="reference")
     assert p.model_type == "qwen3_5"
     assert said == [LONG]
     assert LONG in p.model_dump(by_alias=True)["warnings"]  # in the plan's JSON
 
 
-@pytest.mark.parametrize("seq", [512, 1024, 2047])
-def test_unset_at_shorter_rows_nothing_is_said(seq):
+@pytest.mark.parametrize("seq", [512, 1024, 2047, 2048, 8192])
+def test_unset_nothing_is_said(seq):  # the kernel runs: nothing to suggest
     assert _notes(seq=seq)[1] == []
 
 
 @pytest.mark.parametrize("seq", [512, 1024])
-def test_the_kernel_at_short_rows_is_said_to_be_slower(seq):
-    assert _notes(seq=seq, linear_attention="kernel")[1] == [SHORT]
+def test_the_kernel_at_short_rows_is_said_nothing(seq):
+    assert _notes(seq=seq, linear_attention="kernel")[1] == []
 
 
 def test_the_variable_counts_as_set(monkeypatch):
+    monkeypatch.setenv(ENV, "reference")
+    assert _notes(seq=2048)[1] == [LONG]
+    assert _notes(seq=1024)[1] == []
     monkeypatch.setenv(ENV, "kernel")
-    assert _notes(seq=1024)[1] == [SHORT]
-    assert _notes(seq=2048)[1] == []  # asked for: nothing to suggest
+    assert _notes(seq=1024)[1] == [] and _notes(seq=2048)[1] == []
 
 
-@pytest.mark.parametrize("mode, seq", [("kernel", 2048), ("kernel", 4096), ("reference", 2048),
-                                       ("windowed", 2048), ("reference", 512),
-                                       ("windowed", 512)])
+@pytest.mark.parametrize("mode, seq", [("kernel", 2048), ("kernel", 4096), ("windowed", 2048),
+                                       ("reference", 512), ("windowed", 512)])
 def test_set_otherwise_nothing_is_said(mode, seq):
     assert _notes(seq=seq, linear_attention=mode)[1] == []
 
@@ -83,7 +86,7 @@ def test_a_mac_gets_no_note():
 
 
 def test_without_a_cuda_gpu_there_is_no_note():
-    cfg = types.SimpleNamespace(max_seq_length=4096, linear_attention=None)
+    cfg = types.SimpleNamespace(max_seq_length=4096, linear_attention="reference")
     assert core.linear_attention_hint(cfg, model_type="qwen3_5", cuda=False) is None
     assert core.linear_attention_hint(cfg, model_type="qwen3_5", cuda=True) == LONG
     assert core.linear_attention_hint(cfg, model_type="qwen3_5_text", cuda=True) == LONG
@@ -133,7 +136,7 @@ def test_poros_trains_check_says_the_note(monkeypatch):
     printed = []
     monkeypatch.setattr(cli_commands_train, "_ui", lambda: (types.SimpleNamespace(
         print=lambda lines: printed.append(lines)), None, 100))
-    p, _ = _notes(seq=2048)
+    p, _ = _notes(seq=2048, linear_attention="reference")
     fit = types.SimpleNamespace(p=p, path=None, offload=None, inputs=None, block=None, cap=None,
                                 host_warning=None, note=None, warning=None, vram=None, host=None)
     cfg = types.SimpleNamespace(block_size=None, path="efficient")
@@ -156,23 +159,22 @@ def test_no_resume_gets_a_note(mode, seq):
     from poros.preflight.fit import run_planner
 
     plan = run_planner("qwen3_5", gpu=RTX4090, model_config=None, host_free_gib=120.0)
-    for field in (None, "kernel"):
+    for field in (None, "kernel", "reference"):
         cfg = PorosConfig(model_name_or_path=DENSE, dataset="synthetic", max_seq_length=seq,
                           linear_attention=field)
         fresh = [w for w in plan(cfg).warnings if w in core.LINEAR_ATTENTION_HINTS]
         cfg._resumed_linear_attention = {"mode": mode, "reason": "asked"}
         assert [w for w in plan(cfg).warnings if w in core.LINEAR_ATTENTION_HINTS] == []
-        assert fresh == ([LONG] if field is None and seq == 2048
-                         else [SHORT] if field == "kernel" and seq == 1024 else [])
+        assert fresh == ([LONG] if field == "reference" and seq == 2048 else [])
 
 
 @pytest.mark.parametrize("held", [{"mode": "", "reason": None},
                                   {"mode": "reference", "reason": "asked"}])
 def test_a_resume_of_a_1_0_0_or_reference_checkpoint_gets_no_note(held):
-    cfg = types.SimpleNamespace(max_seq_length=2048, linear_attention=None,
+    cfg = types.SimpleNamespace(max_seq_length=2048, linear_attention="reference",
                                 _resumed_linear_attention=held)
     assert core.linear_attention_hint(cfg, model_type="qwen3_5", cuda=True) is None
-    fresh = types.SimpleNamespace(max_seq_length=2048, linear_attention=None)
+    fresh = types.SimpleNamespace(max_seq_length=2048, linear_attention="reference")
     assert core.linear_attention_hint(fresh, model_type="qwen3_5", cuda=True) == LONG
 
 
@@ -188,7 +190,7 @@ def test_a_simulated_16_gb_m4_gets_no_note_at_2048():
     from poros.plan import make
 
     # the plan's own gate too, should a unified card ever reach its leaf: CUDA, not unified
-    assert "cuda=gpu is not None and not gpu.unified" in inspect.getsource(make.make_plan)
+    assert "cuda=gpu is not None and not gpu.unified" in inspect.getsource(make._make_plan)
 
 
 def test_the_load_re_check_does_not_say_the_note_again(monkeypatch):
@@ -197,7 +199,7 @@ def test_the_load_re_check_does_not_say_the_note_again(monkeypatch):
     printed = []
     monkeypatch.setattr(cli_commands_train, "_ui", lambda: (types.SimpleNamespace(
         print=lambda lines: printed.append(lines)), None, 100))
-    p, _ = _notes(seq=2048)
+    p, _ = _notes(seq=2048, linear_attention="reference")
     fit = types.SimpleNamespace(p=p, path=None, offload=None, inputs=None, block=None, cap=None,
                                 host_warning=None, note=None, warning=None, vram=None, host=None)
     cli_commands_train._tell_fit(types.SimpleNamespace(block_size=None, path="efficient"), fit,

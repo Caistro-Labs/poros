@@ -60,6 +60,7 @@ class PorosModel:
         loader: Optional[Callable[[], nn.Module]] = None,
         resident: Optional[Tuple[int, int]] = None,
         defer_table_cast: bool = False,
+        dense_store: Optional[Any] = None,
     ) -> "PorosModel":
         """Load a HF model with its base in NF4 + LoRA adapters.
 
@@ -87,6 +88,9 @@ class PorosModel:
                 load dtype and are listed in ``uncast_tables``; whoever places
                 them makes that exact cast there (``poros.core.tables``), as
                 PorosTrainer does.
+            dense_store: ``store: ssd`` on CUDA (``poros.sss.dense.DenseStore``): the
+                decoder layers' 4-bit weights live in its file, not in host RAM. It takes the
+                streamed load, with no fallback to the standard loader.
 
         Returns:
             PorosModel with loaded model and adapters.
@@ -119,6 +123,7 @@ class PorosModel:
             revision=revision,
             nf4_load_strategy=nf4_load_strategy,
             resident=resident,
+            dense_store=dense_store,
         )
         instance._model = model
 
@@ -282,6 +287,7 @@ def _load_model(
     revision: Optional[str] = None,
     nf4_load_strategy: str = "gpu",
     resident: Optional[Tuple[int, int]] = None,
+    dense_store: Optional[Any] = None,
 ) -> nn.Module:
     """Load a HuggingFace causal LM with its frozen base quantized to NF4."""
     try:
@@ -313,6 +319,19 @@ def _load_model(
             f"Unknown nf4_load_strategy: {nf4_load_strategy!r} "
             "(expected 'auto', 'gpu' or 'block_streamed')"
         )
+    if dense_store is not None:
+        # store: ssd: only the streamed load writes the layers to the store; no fallback
+        from poros.train.streamed_load import StreamedLoadUnsupported, load_nf4_block_streamed
+
+        try:
+            return load_nf4_block_streamed(
+                model_name_or_path, dtype, trust_remote_code=trust_remote_code,
+                attn_implementation=attn_implementation, revision=revision,
+                dense_store=dense_store)
+        except StreamedLoadUnsupported as exc:
+            raise PorosConfigError(
+                f"store: ssd needs the streamed NF4 load, which does not take this checkpoint "
+                f"({exc}).", remediation="Use store: ram (the default) for this model.") from exc
     if nf4_load_strategy == "block_streamed":
         # Bounded-GPU load (see poros/train/streamed_load.py). No
         # fallback: the caller opted into this path explicitly, so
