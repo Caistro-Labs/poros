@@ -293,18 +293,23 @@ def train(family, *, data: Path, output: Path, **settings) -> dict:
         summed = getattr(model.config, "ctc_loss_reduction", "mean") == "sum"  # wav2vec2's
 
         def accumulate(batch, micro, step):
-            """One update's gradients, in micro-batches of ``micro`` rows; their mean loss."""
+            """One update's gradients, in micro-batches of ``micro`` rows; their mean loss.
+            Whisper's loss averages tokens: each micro-batch weighs by its share of them."""
+            tokens = (_labels(proc, kind, [t for _, t in batch], model).ne(-100).sum().item()
+                      if kind == "seq2seq" else 0)
             total = 0.0
             for i in range(0, len(batch), micro):
                 part = batch[i:i + micro]
                 if kind == "tts":
                     loss = model(**_spoken(proc, part, model)).loss
                 else:
+                    labels = _labels(proc, kind, [t for _, t in part], model)
                     loss = model(**_features(proc, kind, [a for a, _ in part], model),
-                                 labels=_labels(proc, kind, [t for _, t in part], model)).loss
+                                 labels=labels).loss
                 if not torch.isfinite(loss):
                     raise PorosDataError(f"Non-finite loss at step {step}")
-                share = 1.0 if summed else len(part) / len(batch)
+                share = (1.0 if summed else labels.ne(-100).sum().item() / tokens if tokens
+                         else len(part) / len(batch))
                 (loss * share).backward()
                 total += loss.item() * share
             return total

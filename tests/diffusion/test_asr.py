@@ -200,7 +200,8 @@ def test_out_of_memory_halves_the_micro_batch_and_keeps_the_update(tmp_path, mon
     for i in range(2):
         _tone(tmp_path / f"{i}.wav", 0.5, 220 + 110 * i)
     (tmp_path / "train.jsonl").write_text("".join(
-        json.dumps({"audio": f"{i}.wav", "text": f"tone {i}"}) + "\n" for i in range(2)))
+        json.dumps({"audio": f"{i}.wav", "text": ["tone", "a much longer tone of two parts"][i]})
+        + "\n" for i in range(2)))  # unequal lengths: the halves weigh by their tokens
     options = dict(data=tmp_path / "train.jsonl", local_model=root, device="cpu", steps=2,
                    batch_size=2)
     whole = media.train("whisper", output=tmp_path / "a", **options)
@@ -214,9 +215,11 @@ def test_out_of_memory_halves_the_micro_batch_and_keeps_the_update(tmp_path, mon
     monkeypatch.setattr(asr, "_features", short_of_memory)
     halved = media.train("whisper", output=tmp_path / "b", **options)
     assert "micro_batch_size" not in whole and halved["micro_batch_size"] == 1
-    assert halved["loss"] == pytest.approx(whole["loss"], rel=1e-4)
+    assert halved["loss"] == pytest.approx(whole["loss"], rel=1e-6)
     a, b = (load_file(tmp_path / n / "adapter" / "adapter_model.safetensors") for n in "ab")
-    assert all(torch.allclose(a[k], b[k], atol=1e-5) for k in a)
+    # Under half an AdamW step (lr 1e-4): its first steps turn rounding on near-zero gradients
+    # into gaps up to ~2e-5; weighting the halves by rows instead of tokens gave 4e-4.
+    assert all(torch.allclose(a[k], b[k], atol=5e-5) for k in a)
 
 
 def test_out_of_memory_at_one_row_is_raised(tmp_path, monkeypatch):

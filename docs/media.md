@@ -89,7 +89,7 @@ On NVIDIA, the plan checks host RAM first, before any weights download. If the d
 
 `receipt.json` records the plan (`plan`: placement, kept blocks, predicted peak, each candidate's prediction and the probe's figures) beside the measured peaks: `encode_pixels_cuda_peak_allocated_bytes`, `encode_text_cuda_peak_allocated_bytes` and `cuda_peak_allocated_bytes` for training.
 
-`--check` prints the plan and trains nothing. It never downloads. If the weights are not on disk yet, it says so and gives the size a run would fetch. Once they are, it encodes the data and runs the probe. With `--json` or `poros agents`, it returns the placement, kept blocks, predicted peak, each candidate, the encode peaks, the image size and, for several runs, each run's adapter bytes. Its seconds per step are marked measured only when the probe ran the placement the plan chose; otherwise they are an estimate.
+`--check` prints the plan and trains nothing. It downloads no model weights. If the weights are not on disk yet, it says so and gives the size a run would fetch. Once they are, it encodes the data and runs the probe. With `--json` or `poros agents`, it returns the placement, kept blocks, predicted peak, each candidate, the encode peaks, the image size and, for several runs, each run's adapter bytes. Its seconds per step are marked measured only when the probe ran the placement the plan chose; otherwise they are an estimate.
 
 ### SSD store
 

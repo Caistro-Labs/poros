@@ -106,6 +106,7 @@ def pick(ctx):
     argv = ["media", "sample", run, "--prompt", values["--prompt"], "-o",
             str(Path(values["-o"]).expanduser())]
     for key in ("--reference-audio", "--reference-text", "--first-frame"):
-        if values.get(key):
-            argv += [key, str(values[key])]
+        if values.get(key):  # the files as typed, ~ included; the text as it is
+            argv += [key, values[key] if key == "--reference-text"
+                     else str(Path(values[key]).expanduser())]
     return _run(argv)

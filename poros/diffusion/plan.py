@@ -55,7 +55,7 @@ def cap(device, cap_gib):
         index = torch.cuda.current_device() if device.index is None else device.index
         was = getattr(torch.cuda, "get_per_process_memory_fraction", lambda i: 1.0)(index)
         _UNCAPPED.setdefault(index, lambda: torch.cuda.set_per_process_memory_fraction(was, index))
-        torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gib * GIB / total), index)
+        torch.cuda.set_per_process_memory_fraction(min(was, cap_gib * GIB / total), index)
 
 
 def uncap():
