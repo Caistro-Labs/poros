@@ -61,3 +61,24 @@ def test_native_unet_parity(device, media):
     for a, b in zip(reference, streamed, strict=True):
         torch.testing.assert_close(a, b, rtol=1e-5 if device == "cuda" else 0,
                                    atol=1e-6 if device == "cuda" else 0)
+
+
+def test_a_retried_placement_starts_with_no_gradients():
+    """An out-of-memory error after backward (before the first optimizer step) leaves gradients;
+    the next placement's first update must not add to them (PR 9 review)."""
+    import torch
+
+    from poros.diffusion.stream import train_placed
+
+    net, seen = torch.nn.Linear(2, 2), []
+
+    def body(manager, updated):
+        seen.append([p.grad is None for p in net.parameters()])
+        net(torch.ones(1, 2)).sum().backward()
+        if len(seen) == 1:
+            raise torch.OutOfMemoryError("during the first update")
+        return "trained"
+
+    order = [("resident", False, {}), ("checkpointed", False, {})]
+    train_placed(net, torch.device("cpu"), "resident", body, order=order)
+    assert seen == [[True, True], [True, True]]

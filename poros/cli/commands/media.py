@@ -198,6 +198,7 @@ def train(
             _manifest(data)
             if not check:
                 _new(output)
+        sdk._refusals(family.id, options)
         _ready(yes, "Training", family.id, options.get("interpreter"),
                options.get("device", "cuda"), None if check else (recipe, options))
         result = _call(sdk.train, recipe, data=data, output=output, **options)
@@ -249,8 +250,9 @@ def train(
             cfg.output = output.resolve()
     cfg = Recipe.of(**{**cfg.model_dump(), **options})
     _manifest(cfg.data)
-    _ready(yes, "Training", download=(next(m.id for m in sdk.models() if m.recipe == cfg.media),
-                                      {"local_model": cfg.local_model}))
+    model_id = next(m.id for m in sdk.models() if m.recipe == cfg.media)
+    sdk._gpu_gate(model_id, cfg.device)
+    _ready(yes, "Training", download=(model_id, {"local_model": cfg.local_model}))
     metrics = _call(sdk.train, cfg)
     _finish(
         MediaOutput(action="train", media=cfg.media, output=str(cfg.output), metrics=metrics),

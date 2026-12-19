@@ -258,3 +258,42 @@ def test_a_check_before_the_download_says_so(monkeypatch, tmp_path):
     assert said.exit_code == 0, said.output
     assert "No plan yet: the weights are not downloaded yet" in said.output
     assert "downloads 6.9 GB" in said.output
+
+
+def test_refusals_come_before_anything_installs(monkeypatch, tmp_path):
+    """A T4 refuses VoxCPM2 and F5-TTS, and Whisper takes no --check, before the one question
+    installs the media packages or makes VoxCPM2's environment (PR 9 review); --device cpu
+    still trains there."""
+    torch = pytest.importorskip("torch")
+    from typer.testing import CliRunner
+
+    from poros.cli.commands import media as cmd
+
+    (tmp_path / "d.jsonl").write_text("{}\n")
+    asked = []
+    monkeypatch.setattr(cmd, "_ready", lambda *a, **k: asked.append(a))
+    monkeypatch.setattr(sdk, "_native", lambda *a, **k: {"loss": 1.0})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "Tesla T4")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (7, 5))
+    for args in (["voxcpm2", "--yes"], ["f5-tts", "--yes"], ["whisper", "--check"],
+                 ["voxcpm2", "--device", "cpu", "--yes"]):
+        said = CliRunner().invoke(cmd.media_app, ["train", *args, "--data",
+                                                  str(tmp_path / "d.jsonl"), "-o",
+                                                  str(tmp_path / args[0])])
+        assert (said.exit_code == 0) == ("cpu" in args), (args, said.output)
+        assert len(asked) == ("cpu" in args), args
+
+
+def test_the_picker_asks_wan_for_its_first_frame(tmp_path):
+    """Wan 2.2 TI2V samples from a first frame: the picker's sample form asks for one and the
+    command carries it (PR 9 review: sampling after training always failed)."""
+    from poros.cli import media_cards
+    from poros.cli.ui import sheet
+
+    form = media_cards.sample_form(Context(cwd=tmp_path), "wan", "runs/turn")
+    form.values.update({"--prompt": "It turns.", "-o": "turn.mp4"})
+    assert not sheet.Sheet(form).view.ready
+    form.values["--first-frame"] = "frame.png"
+    view = sheet.Sheet(form).view
+    assert view.ready and "--first-frame frame.png" in view.command

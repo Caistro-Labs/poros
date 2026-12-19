@@ -23,7 +23,7 @@ from poros.diffusion.data import audio_tensor, image_tensor, read_splits
 from poros.diffusion.noise import training_pair
 from poros.diffusion.publish import publish
 from poros.diffusion.recipe import Recipe
-from poros.diffusion.resume import Resume
+from poros.diffusion.resume import Resume, stamped
 from poros.diffusion.stream import execution, placements, train_placed
 from poros.runs import write_json
 
@@ -253,7 +253,7 @@ def _train(recipe, device, dtype, out):
         # A resume point beside the output (checkpoint_every): the same recipe and rows go on
         # from the step it saved, with its optimizer, data order and noise where they were.
         resume = Resume(recipe.output, {"recipe": recipe.model_dump(mode="json"),
-                                        "rows": [[str(a), c] for a, c in rows + held]},
+                                        "rows": stamped(rows), "held": stamped(held)},
                         recipe.checkpoint_every)
         point = resume.load()
         if point is not None:
@@ -277,6 +277,7 @@ def _train(recipe, device, dtype, out):
                     pipe, recipe, scheduler, cache, len(rows), len(held), device
                 )
             loop_start = time.perf_counter()
+            last = done.pop("last", 0.0)  # a point saved after the final update trains no more
             for step in range(first, recipe.steps):
                 last = 0.0
                 for micro in range(recipe.gradient_accumulation):
@@ -303,7 +304,8 @@ def _train(recipe, device, dtype, out):
                     )
                 )
                 if resume.due(step):
-                    resume.save(step, order=order, done=done, optimizer=opt.state_dict(),
+                    resume.save(step, order=order, done={**done, "last": last},
+                                optimizer=opt.state_dict(),
                                 adapter={n: p.detach() for n, p in trained},
                                 order_gen=order_gen.get_state(), noise_gen=noise_gen.get_state())
             accel.synchronize(device)

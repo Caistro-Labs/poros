@@ -328,7 +328,10 @@ def train_placed(net, device, execution_setting, body, context=None, order=None,
                 raise
         finally:
             _checkpointing(net, False)
-        # Out of the handler, whose traceback held the failed attempt's activations.
+        # Out of the handler, whose traceback held the failed attempt's activations; its
+        # gradients go too, so the next placement's first update starts from none.
+        for p in net.parameters():
+            p.grad = None
         net.to("cpu")
         if device.type == "cuda":
             torch.cuda.empty_cache()

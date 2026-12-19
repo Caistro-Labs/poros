@@ -83,8 +83,30 @@ def test_a_budget_on_an_index_less_cuda_device_names_the_current_one(monkeypatch
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda device: SimpleNamespace(total_memory=24 * GIB))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device: 1.0)
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
                         lambda fraction, device: calls.append((fraction, device)))
     plan.cap(torch.device("cuda"), 12)
     plan.cap(torch.device("cuda", 0), 48)
     assert calls == [(0.5, 1), (1.0, 0)]
+    plan.uncap()
+
+
+def test_a_budget_ends_with_its_call(monkeypatch):
+    """vram_budget capped the whole process: a notebook's later runs stayed held to it
+    (PR 9 review). The fraction it found is put back when train returns, a check's too."""
+    from types import SimpleNamespace
+
+    from poros.diffusion import families
+
+    held = {0: 0.8}
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(total_memory=24 * GIB))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda device: held[device])
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
+                        lambda fraction, device: held.__setitem__(device, fraction))
+    monkeypatch.setattr(families, "_train", lambda *a: (
+        plan.cap(torch.device("cuda"), 6), {"plan": None})[1])
+    families.train("sdxl", data="d.jsonl", output="out", check=True, vram_budget=6)
+    assert held == {0: 0.8}

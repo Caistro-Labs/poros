@@ -252,6 +252,12 @@ def sample_form(ctx, family, run):
                                     required=True, hint="What the reference says")]
                 cmd += ["--reference-audio", ref or "WAV", "--reference-text", said or "TEXT"]
                 ready = ready and bool(ref and said)
+            if family == "wan":  # TI2V samples from a first frame
+                frame = values.get("--first-frame") or ""
+                fields.append(sh.Field("--first-frame", "First frame", kind="text", value=frame,
+                                       files=True, required=True, hint="The image it starts from"))
+                cmd += ["--first-frame", frame or "IMAGE"]
+                ready = ready and bool(frame)
         return sh.View(f"Try {model.name}", fields, go="Transcribe" if words else "Render",
                        ready=ready, error=error, command=c.command(shlex.join(cmd)))
 

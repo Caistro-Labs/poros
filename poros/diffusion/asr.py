@@ -84,7 +84,7 @@ def _load(family, cfg, device):
     cls = getattr(transformers, {"seq2seq": "AutoModelForSpeechSeq2Seq", "ctc": "AutoModelForCTC",
                                  "tts": "DiaForConditionalGeneration"}[kind])
     dtype = (torch.bfloat16 if device.type == "mps" or device.type == "cuda"
-             and torch.cuda.is_bf16_supported() else torch.float32)
+             and torch.cuda.is_bf16_supported(including_emulation=False) else torch.float32)
     try:
         model = cls.from_pretrained(source, torch_dtype=dtype)
     except ValueError as exc:  # the auto class has no mapping for this checkpoint
@@ -217,7 +217,7 @@ def train(family, *, data: Path, output: Path, **settings) -> dict:
 
     from poros.diffusion import accel
     from poros.diffusion.output import stage_directory
-    from poros.diffusion.resume import Resume
+    from poros.diffusion.resume import Resume, stamped
     from poros.media import _mark_run
 
     try:
@@ -274,7 +274,7 @@ def train(family, *, data: Path, output: Path, **settings) -> dict:
 
         trained = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
         resume = Resume(output, {"settings": cfg.model_dump(mode="json"),
-                                 "rows": [[str(a), t] for a, t in rows + held]},
+                                 "rows": stamped(rows), "held": stamped(held)},
                         cfg.checkpoint_every)
         point = resume.load()
         first = 0
@@ -311,7 +311,7 @@ def train(family, *, data: Path, output: Path, **settings) -> dict:
 
         # A card short of memory (Whisper small in fp32 on a 16 GB T4) halves the micro-batch;
         # every update still averages batch_size rows.
-        micro = cfg.batch_size
+        micro = metrics.get("micro_batch_size", cfg.batch_size)  # a resume's, as it was halved
         model.train()
         clock = time.perf_counter()
         for step in range(first, cfg.steps):

@@ -105,7 +105,7 @@ def pick(ctx):
         return _run(["media", "transcribe", run, str(Path(values["audio"]).expanduser())])
     argv = ["media", "sample", run, "--prompt", values["--prompt"], "-o",
             str(Path(values["-o"]).expanduser())]
-    for key in ("--reference-audio", "--reference-text"):
+    for key in ("--reference-audio", "--reference-text", "--first-frame"):
         if values.get(key):
             argv += [key, str(values[key])]
     return _run(argv)

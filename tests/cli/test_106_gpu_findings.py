@@ -16,7 +16,7 @@ import pytest
 
 from poros.cli.context import Context
 from poros.cli.schemas import PlanGpu
-from tests.conftest import checkout_env
+from tests.conftest import checkout_env, hub_holding_configs
 
 LAPTOP = PlanGpu(name="NVIDIA GeForce RTX 4060 Laptop GPU", total_gib=7.65, free_gib=7.0,
                  source="nvidia-smi")
@@ -70,9 +70,10 @@ def _check(tmp_path, model, gpu, host, *extra):
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def test_a_card_short_of_memory_is_offered_a_smaller_block_before_force(tmp_path):
+def test_a_card_short_of_memory_is_offered_a_smaller_block_before_force(tmp_path, monkeypatch):
     """The only answer was --force; a smaller block the check does not refuse comes first, as a
     command that runs as written."""
+    hub_holding_configs(monkeypatch, tmp_path / "hub", "Qwen/Qwen2.5-7B-Instruct")
     out = _check(tmp_path, "Qwen/Qwen2.5-7B-Instruct", "NVIDIA GeForce RTX 4080:16:8.3", 60)
     (q,) = [q for q in out["questions"] if q["id"] == "wont_fit"]
     commands = [c["command"] for c in q["choices"]]
@@ -83,10 +84,18 @@ def test_a_card_short_of_memory_is_offered_a_smaller_block_before_force(tmp_path
     assert not [q for q in again["questions"] if q["id"] == "wont_fit"]
 
 
-def test_a_verdict_refused_for_host_ram_says_host_ram(tmp_path):
+OLMOE = {"revision": "6d84c48581ece794365f2b8e9cfb043c68ade9c5", "fields": {
+    "hidden_act": "silu", "hidden_size": 2048, "intermediate_size": 1024, "model_type": "olmoe",
+    "num_attention_heads": 16, "num_experts": 64, "num_experts_per_tok": 8,
+    "num_hidden_layers": 16, "num_key_value_heads": 16, "output_router_logits": False,
+    "router_aux_loss_coef": 0.01, "tie_word_embeddings": False, "vocab_size": 50304}}
+
+
+def test_a_verdict_refused_for_host_ram_says_host_ram(tmp_path, monkeypatch):
     """OLMoE on the laptop: fits false, and its reason said only that the GPU took it."""
-    out = _check(tmp_path, "allenai/OLMoE-1B-7B-0924", "NVIDIA GeForce RTX 4060 Laptop GPU:7.65:7",
-                 7.64)
+    model = "allenai/OLMoE-1B-7B-0924"
+    hub_holding_configs(monkeypatch, tmp_path / "hub", model, more={model: OLMOE})
+    out = _check(tmp_path, model, "NVIDIA GeForce RTX 4060 Laptop GPU:7.65:7", 7.64)
     assert out["fits"] is False and out["fit_basis"].startswith("peak host RAM ")
     assert "> 7.64 GiB available" in out["fit_basis"]
 

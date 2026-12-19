@@ -351,8 +351,10 @@ def test_cli_runs_and_check_print_the_plan_and_train_nothing(tmp_path):
     for name in ("a", "b"):
         (tmp_path / f"{name}.yaml").write_text(f"data: {data.name}\noutput: out/{name}\n")
     (tmp_path / "s.json").write_text(json.dumps({"local_model": root, "size": 32, "rank": 4}))
+    start = ("import poros.cli.media_setup as m; m.missing = list\n"
+             "from poros.cli.main import cli; cli()")
     result = subprocess.run(
-        [sys.executable, "-P", "-m", "poros.cli.main", "agents", "media", "train", "sd3",
+        [sys.executable, "-P", "-c", start, "agents", "media", "train", "sd3",
          "--runs", "a.yaml", "b.yaml", "--settings", "s.json", "--device", "cpu",
          "--placement", "stream", "--keep-blocks", "1", "--check"],
         capture_output=True, text=True, cwd=tmp_path, stdin=subprocess.DEVNULL,
@@ -587,3 +589,55 @@ def test_a_base_render_is_the_stock_pipelines_for_the_same_seed(tmp_path):
         generator=torch.Generator("cpu").manual_seed(7)).images[0]
     ours = np.asarray(Image.open(tmp_path / "ours.png"), dtype=int)
     assert np.abs(ours - np.asarray(stock, dtype=int)).max() <= 1
+
+
+def test_one_run_given_as_runs_returns_the_runs_list(tmp_path):
+    """`poros media train sdxl --runs one.yaml` read result["runs"] after publishing: one run
+    passed as runs comes back as a list of one (PR 9 review)."""
+    root = _tiny(TINY["sd3"])
+    data, _ = _dataset(tmp_path, False)
+    result = media.train("sd3", runs=[dict(data=data, output=tmp_path / "a")], local_model=root,
+                         device="cpu", size=32, steps=1, rank=4)
+    assert len(result["runs"]) == 1 and "loss" in result["runs"][0]
+
+
+def test_the_ssd_store_takes_one_weight_variant_of_a_full_snapshot(tmp_path):
+    """A complete local snapshot holds the default and the .fp16 denoiser files: the store is
+    built from the ones a full load takes, not both (overlapping writes, PR 9 review)."""
+    import torch
+
+    from poros.diffusion.families import _ssd_denoiser
+
+    root = tmp_path / "both"
+    shutil.copytree(_tiny(TINY["sd3"]), root, symlinks=False)
+    for path in (root / "transformer").glob("*.safetensors"):
+        shutil.copy(path, path.with_name(path.name.replace(".safetensors", ".fp16.safetensors")))
+    net, store = _ssd_denoiser(root, torch.bfloat16, tmp_path / "store", None)
+    store.close()
+
+
+def test_a_resume_is_not_refused_for_another_placement(tmp_path, monkeypatch):
+    """On CUDA the free host RAM at launch can move execution from auto to ssd: the placement
+    changes where blocks live, not what trains, so a resume point does not hold it against a
+    retry (PR 9 review). Shown here with two placements set by hand."""
+    from poros.diffusion import families
+
+    root = _tiny(TINY["sd3"])
+    data, _ = _dataset(tmp_path, False)
+    options = dict(local_model=root, device="cpu", size=32, steps=4, rank=4, checkpoint_every=2)
+    media.train("sd3", data=data, output=tmp_path / "a" / "run", **options)
+    loss = families._loss
+
+    def stop_at_step_three(net, objective, sched, row, seed, device):
+        if seed == 42 + 3 + 1:
+            raise KeyboardInterrupt
+        return loss(net, objective, sched, row, seed, device)
+
+    monkeypatch.setattr(families, "_loss", stop_at_step_three)
+    with pytest.raises(KeyboardInterrupt):
+        media.train("sd3", data=data, output=tmp_path / "b" / "run", execution="streamed",
+                    **options)
+    monkeypatch.setattr(families, "_loss", loss)
+    media.train("sd3", data=data, output=tmp_path / "b" / "run", **options)
+    weights = "run/adapter/pytorch_lora_weights.safetensors"
+    assert (tmp_path / "a" / weights).read_bytes() == (tmp_path / "b" / weights).read_bytes()

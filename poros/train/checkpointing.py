@@ -717,11 +717,25 @@ class _Checkpointing(_TrainerState):
                     "Resume from an earlier complete checkpoint "
                     "(--resume-from latest skips torn ones)."
                 )
+            # A run whose expert state was in host RAM resumes with it there: read to the CPU.
+            from poros.train.compute import OPTIMIZER_STATE_ENV
+
+            try:
+                said = json.loads((ckpt / "poros_config.json").read_text())["ran_compute"][
+                    "optimizer_state"]
+            except (OSError, ValueError, KeyError, TypeError):
+                said = None
+            hosted = (str(said).startswith("host") and hasattr(self.optimizer, "state_to_host")
+                      and os.environ.get(OPTIMIZER_STATE_ENV, "").strip().lower() != "device")
+            if hosted:
+                self.optimizer.state_to_host()
+                if getattr(self, "compute", None) is not None:
+                    self.compute.note(optimizer_state=said)  # the next checkpoint says so too
             # On mps from the CPU: AdamW's step counters stay there, as in a run that never
             # stopped, so they add no sync and the next save has the same bytes.
             saved_state = torch.load(
                 opt_path,
-                map_location="cpu" if self.device.type == "mps" else self.device,
+                map_location="cpu" if hosted or self.device.type == "mps" else self.device,
                 weights_only=True,
                 # on a Mac, read from the file as the tensors are moved to the GPU, not copied
                 # whole into memory first (ExpertAdamW.load_state_dict moves them one at a time)

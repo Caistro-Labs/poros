@@ -12,6 +12,20 @@ import torch
 from poros.core.errors import PorosConfigError
 
 
+def stamped(rows):
+    """Each row's asset path, caption or text, and the asset's size and modification time: a
+    file replaced at the same path no longer matches the resume point."""
+    return [[str(a), c, *_stamp(a)] for a, c in rows]
+
+
+def _stamp(path):
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return [None, None]
+    return [st.st_size, st.st_mtime_ns]
+
+
 class Resume:
     def __init__(self, output, identity, every):
         output = Path(output)
@@ -47,6 +61,7 @@ def _rng():
     _, keys, pos, gauss, cached = np.random.get_state()
     return {"torch": torch.get_rng_state(), "python": random.getstate(),
             "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else [],
+            "mps": torch.mps.get_rng_state() if torch.backends.mps.is_available() else None,
             "numpy": [torch.from_numpy(keys.astype("int64")), int(pos), int(gauss), float(cached)]}
 
 
@@ -57,5 +72,7 @@ def _restore(state):
     random.setstate(state["python"])
     if state["cuda"]:
         torch.cuda.set_rng_state_all(state["cuda"])
+    if state["mps"] is not None:
+        torch.mps.set_rng_state(state["mps"])
     keys, pos, gauss, cached = state["numpy"]
     np.random.set_state(("MT19937", keys.numpy().astype("uint32"), pos, gauss, cached))

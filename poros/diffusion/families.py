@@ -635,10 +635,13 @@ def _features(root, rows, family, cfg, device, dtype, folder, room):
 MAC_POSITION_BYTES = 3_000_000
 
 
-def _mac_recompute(side, room, execution):
+def _mac_recompute(shape, room, execution):
     """On a Mac, why every block is recomputed (gradient checkpointing), or None: a latent of
     more than 64x64 positions that, held resident, would outgrow the GPU's ``room`` bytes. A Mac
     swaps rather than running out of memory, so no fallback after an out-of-memory error comes."""
+    if len(shape) == 3:  # packed tokens (FLUX.1, Chroma, Qwen-Image, LTX-Video), not a grid
+        return None
+    side = shape[-2:]
     positions = side[0] * side[1]
     if execution == "auto" and positions > 64 * 64 and positions * MAC_POSITION_BYTES > room:
         return (f"a Mac: its {side[0]}x{side[1]} latent held resident would outgrow the GPU's "
@@ -719,10 +722,13 @@ def train(family, *, data: Path | None = None, output: Path | None = None, runs=
     RUN_KEYS). ``check``: encode, probe and return the plan, training nothing."""
     import gc
 
+    from poros.diffusion.plan import uncap
+
     try:
         return _train(family, data, output, runs, check, settings)
     finally:  # the base and its page-locked copies go now, not at some later collection
         gc.collect()
+        uncap()  # vram_budget holds this call only
 
 
 def _train(family, data, output, runs, check, settings):
@@ -878,10 +884,13 @@ def _train(family, data, output, runs, check, settings):
             for p in t.values():
                 p.data = p.data.to(device)
         # A resume point beside the output: the same settings and rows continue where it stopped.
-        # Parameters are named before streaming wraps the blocks.
+        # Parameters are named before streaming wraps the blocks. The placement is not in it:
+        # free host RAM at launch can turn auto into ssd.
+        from poros.diffusion.resume import stamped
+
         resume = jobs[0][2].with_name(f".{jobs[0][2].name}.resume.pt")
-        identity = {"settings": cfg.model_dump(mode="json"),
-                    "rows": [[str(a), c] for a, c in everything]}
+        identity = {"settings": cfg.model_dump(mode="json", exclude={"execution"}),
+                    "rows": [[stamped(rows), stamped(held)] for rows, held in splits]}
         first, point = 0, None
         if n == 1 and resume.exists():
             point = torch.load(resume, weights_only=True)
@@ -948,7 +957,7 @@ def _train(family, data, output, runs, check, settings):
                                       f"{cfg.keep_blocks} set")
             if device.type == "mps":
                 chosen.budget = room
-                if why := _mac_recompute(row(0, 0)["mean"].shape[-2:], room, cfg.execution):
+                if why := _mac_recompute(row(0, 0)["mean"].shape, room, cfg.execution):
                     chosen.placement, chosen.reason = "checkpointed", why
         if check:
             return {"plan": chosen.json(), "runs": n, "download_bytes": 0, "size": cfg.size,
@@ -1064,7 +1073,7 @@ def _train(family, data, output, runs, check, settings):
                                                 "multi_run": shared, "metrics": m})
             _mark_run(stage, family)
     resume.unlink(missing_ok=True)
-    return metrics[0] if n == 1 else {"runs": metrics}
+    return metrics[0] if runs is None else {"runs": metrics}  # runs given: a list, of one too
 
 
 def _ssd_denoiser(root, dtype, store_path, revision):
@@ -1098,7 +1107,8 @@ def _ssd_denoiser(root, dtype, store_path, revision):
                 entries.append((f"{prefix}.{name}", dtype, tuple(param.shape)))
         layers.append(entries)
     folder = root / sub
-    files = sorted(folder.glob("*.safetensors"))
+    # the files a full load takes (_denoiser): one variant where a snapshot holds several
+    files = sorted(folder / n for n in accel.loaded([p.name for p in folder.iterdir()])[0])
     if not files:
         raise PorosConfigError(f"{folder} has no safetensors files to build an SSD store from")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "--", str(root).strip("/"))[-120:]

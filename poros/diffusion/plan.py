@@ -43,6 +43,9 @@ def budget(device, cap_gib=None):
     return (min(have, int(cap_gib * GIB)) if cap_gib else have), total
 
 
+_UNCAPPED = {}  # device index: what puts its fraction before cap back (uncap)
+
+
 def cap(device, cap_gib):
     """Hold this process to ``cap_gib`` on ``device``: the allocator refuses past it."""
     import torch
@@ -50,7 +53,15 @@ def cap(device, cap_gib):
     if cap_gib and device.type == "cuda":
         total = torch.cuda.get_device_properties(device).total_memory
         index = torch.cuda.current_device() if device.index is None else device.index
+        was = getattr(torch.cuda, "get_per_process_memory_fraction", lambda i: 1.0)(index)
+        _UNCAPPED.setdefault(index, lambda: torch.cuda.set_per_process_memory_fraction(was, index))
         torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gib * GIB / total), index)
+
+
+def uncap():
+    """The fractions before cap, back: a process's next run is not held to this one's budget."""
+    while _UNCAPPED:
+        _UNCAPPED.popitem()[1]()
 
 
 @dataclass

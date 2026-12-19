@@ -180,3 +180,95 @@ def test_an_interrupted_recipe_run_resumes_to_the_same_adapter(tmp_path, monkeyp
     weights = "adapter/adapter_model.safetensors"
     assert (whole.output / weights).read_bytes() == (cut.output / weights).read_bytes()
     assert not resume.exists()
+
+
+def test_a_resume_point_saved_after_the_last_update_still_publishes(tmp_path, monkeypatch):
+    """steps divisible by checkpoint_every: the last update saves a point, and a failure after it
+    (the held-out pass) must not leave a run that cannot finish (PR 9 review)."""
+    from poros.diffusion import music, run
+
+    modes = []
+    (tmp_path / "a").mkdir()
+    whole = _music_recipe(tmp_path / "a", monkeypatch, modes).model_copy(
+        update={"steps": 4, "checkpoint_every": 2})
+    run.train(whole)
+    cut = whole.model_copy(update={"output": tmp_path / "b" / "run"})
+    loss, calls = music.loss, []
+
+    def stop_after_the_last_update(model, row, **kw):
+        calls.append(1)
+        if len(calls) == 6:  # the held-out pass, steps 1 to 4, then the held-out pass after
+            raise KeyboardInterrupt
+        return loss(model, row, **kw)
+
+    monkeypatch.setattr(music, "loss", stop_after_the_last_update)
+    with pytest.raises(KeyboardInterrupt):
+        run.train(cut)
+    assert (tmp_path / "b" / ".run.resume.pt").exists()
+    monkeypatch.setattr(music, "loss", loss)
+    run.train(cut)
+    weights = "adapter/adapter_model.safetensors"
+    assert (whole.output / weights).read_bytes() == (cut.output / weights).read_bytes()
+
+
+def test_a_replaced_asset_no_longer_matches_its_resume_point(tmp_path):
+    from poros.diffusion.resume import stamped
+
+    clip = tmp_path / "a.wav"
+    clip.write_bytes(b"one")
+    before = stamped([(clip, "a tune")])
+    clip.write_bytes(b"other content")
+    assert stamped([(clip, "a tune")]) != before
+
+
+def test_a_row_moved_between_training_and_held_out_no_longer_matches_its_resume_point(
+        tmp_path, monkeypatch):
+    """Rows A, B to train and C, D held out, interrupted, then C moved to training: the rows in
+    order are the same, the run is not (PR 9 review: it resumed, then indexed past its order)."""
+    from poros.core.errors import PorosConfigError
+    from poros.diffusion import music, run
+
+    recipe = _music_recipe(tmp_path, monkeypatch, []).model_copy(
+        update={"steps": 4, "checkpoint_every": 2})
+
+    for clip in "abcd":
+        (tmp_path / f"{clip}.wav").write_bytes(clip.encode())
+
+    def manifest(name, clips):
+        (tmp_path / name).write_text("".join(
+            json.dumps({"audio": f"{c}.wav", "caption": f"{c} tune"}) + "\n" for c in clips))
+
+    manifest("train.jsonl", "ab")
+    manifest("held.jsonl", "cd")
+    loss, calls = music.loss, []
+
+    def stop_in_step_three(model, row, **kw):
+        calls.append(1)
+        if len(calls) == 5:  # two held-out rows, steps 1 and 2, then step 3
+            raise KeyboardInterrupt
+        return loss(model, row, **kw)
+
+    monkeypatch.setattr(music, "loss", stop_in_step_three)
+    with pytest.raises(KeyboardInterrupt):
+        run.train(recipe)
+    assert (tmp_path / ".run.resume.pt").exists()
+    monkeypatch.setattr(music, "loss", loss)
+    manifest("train.jsonl", "abc")
+    manifest("held.jsonl", "d")
+    with pytest.raises(PorosConfigError, match="other settings or data"):
+        run.train(recipe)
+
+
+def test_a_resume_point_restores_a_macs_gpu_random_state(tmp_path, monkeypatch):
+    """F5 draws its masks, noise and timesteps on the training device: on a Mac, the MPS
+    generator's state is saved and set back with the rest (PR 9 review)."""
+    from poros.diffusion.resume import Resume
+
+    state, set_to = torch.tensor([1, 2, 3], dtype=torch.uint8), []
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.mps, "get_rng_state", lambda: state.clone())
+    monkeypatch.setattr(torch.mps, "set_rng_state", set_to.append)
+    point = Resume(tmp_path / "run", {}, 1)
+    point.save(0)
+    point.load()
+    assert len(set_to) == 1 and torch.equal(set_to[0], state)

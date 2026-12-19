@@ -19,7 +19,7 @@ from safetensors.torch import load_file, save_file
 from poros.core.errors import PorosConfigError, PorosStepCheckError
 from poros.core.events import EventWriter, PorosEvent
 from poros.diffusion.data import read_splits
-from poros.diffusion.resume import Resume
+from poros.diffusion.resume import Resume, stamped
 from poros.diffusion.stream import execution, placements
 from poros.diffusion.voice_features import prepare_mels, recording_mel
 from poros.runs import write_json
@@ -139,12 +139,12 @@ def train(r, device, out):
         opt = torch.optim.AdamW(params, lr=r.learning_rate)
         order_rng = torch.Generator().manual_seed(r.seed)
         resume = Resume(r.output, {"recipe": r.model_dump(mode="json"),
-                                   "rows": [[str(a), t] for a, t in records]},
+                                   "rows": stamped(rows), "held": stamped(held)},
                         r.checkpoint_every)
         placement = placements(model.transformer, device, r.execution)[0]
         with execution(model.transformer, device, placement == "streamed") as manager:
             point = resume.load()
-            first, idx, seconds, order = 0, 0, 0.0, None
+            first, idx, seconds, order, last = 0, 0, 0.0, None, 0.0
             if point is None:
                 before = validate() if held else None
             else:  # the adapter, its moments, the data order and every random state it saved
@@ -155,6 +155,7 @@ def train(r, device, out):
                 order_rng.set_state(point["order_rng"])
                 first, idx, order, before = point["step"], point["idx"], point["order"], \
                     point["before"]
+                last = point["last"]  # a point saved after the final update trains no more
             model.train()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -180,7 +181,7 @@ def train(r, device, out):
                     )
                 )
                 if resume.due(step):
-                    resume.save(step, idx=idx, order=order, before=before,
+                    resume.save(step, idx=idx, order=order, before=before, last=last,
                                 order_rng=order_rng.get_state(), optimizer=opt.state_dict(),
                                 adapter={n: p.detach() for n, p in trained})
             if device.type == "cuda":

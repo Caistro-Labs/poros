@@ -196,7 +196,8 @@ def _shipped_facts() -> dict:
     return json.loads((Path(CHECKOUT) / "poros" / "plan" / "config_facts.json").read_text())
 
 
-def hub_holding_configs(monkeypatch, hub: Path, *models: str, weights: bool = False) -> Path:
+def hub_holding_configs(monkeypatch, hub: Path, *models: str, weights: bool = False,
+                        more: Optional[dict] = None) -> Path:
     """A Hugging Face cache at ``hub`` holding only these models' config.json, as the snapshot
     Poros's shipped facts (poros/plan/config_facts.json) came from, and the Hub read from it (in
     this process and, through HF_HUB_CACHE, in its subprocesses): a test of what Poros says once
@@ -207,7 +208,7 @@ def hub_holding_configs(monkeypatch, hub: Path, *models: str, weights: bool = Fa
 
     from huggingface_hub import constants
 
-    facts = _shipped_facts()["models"]
+    facts = {**_shipped_facts()["models"], **(more or {})}
     for model in models:
         entry = facts[model]
         repo = hub / f"models--{model.replace('/', '--')}"

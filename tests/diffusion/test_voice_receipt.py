@@ -89,7 +89,8 @@ def test_an_interrupted_voice_run_resumes_to_the_same_adapter(tmp_path, monkeypa
     monkeypatch.setitem(sys.modules, "poros.diffusion.f5.utils",
                         SimpleNamespace(convert_char_to_pinyin=lambda text: text))
     weights = []
-    for name, stop in (("a", 0), ("b", 4), ("b", 0)):  # b stops in its third step, then resumes
+    # b stops in its third step, then resumes; c stops in the held-out pass after its last update
+    for name, stop in (("a", 0), ("b", 4), ("b", 0), ("c", 6), ("c", 0)):
         calls.clear()
         out = tmp_path / name / "run"
         out.mkdir(parents=True, exist_ok=True)
@@ -101,4 +102,4 @@ def test_an_interrupted_voice_run_resumes_to_the_same_adapter(tmp_path, monkeypa
             assert (tmp_path / name / ".run.resume.pt").exists()
             continue
         weights.append((out / "adapter" / "adapter_model.safetensors").read_bytes())
-    assert weights[0] == weights[1]
+    assert weights[0] == weights[1] == weights[2]

@@ -75,7 +75,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an RTX 4090: 9.1 GiB VRAM reserved, 4.6 s a step.
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
-- **Qwen4-35B-A3B-FP8** on an RTX 4090: 16.1 GiB VRAM allocated, 43.9 GB host RAM, 8.98 s a step (1,024-token rows).
+- **Qwen4-35B-A3B-FP8** on an RTX 4090: 5.63 s/update at 2,048 tokens (down from 9.96 s). Under a 12 GiB VRAM cap at 1,024 tokens, it trains at defaults with no `--force` (4.78 s at 1x4, 2.82 s at 4x1), keeping all routed experts, attention, Gated DeltaNet, hyper-connections, and shared expert trainable while spilling expert optimizer state to pinned host RAM.
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
 
@@ -87,6 +87,21 @@ A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and r
 </p>
 
 <p align="center"><sub><code>poros runs</code> on a finished run: the built-in <code>big-72b</code> recipe's certified run on an RTX 4090.</sub></p>
+## Media (speech, music, image, video)
+
+`poros media` trains LoRA adapters for audio, image, and video models with the same memory planner and JSON agent CLI (`poros agents media`).
+
+- **Speech and audio:** Whisper, wav2vec 2.0, F5-TTS, VoxCPM2, Dia, MusicGen Small, and AudioLDM. On FLEURS Swahili, `whisper-small` drops held-out WER from 0.858 to 0.324 on a Colab L4 (and 0.883 to 0.566 in 9 minutes on a 16 GB M4 Mac). MusicGen Small runs at 2.30 s/update in fp32 vs. 4.38 s for `musicgen-dreamboothing` in fp16.
+- **Image and video:** One Diffusers trainer covers SDXL, SD 3.5, FLUX.1, Chroma, PixArt-Sigma, Sana, Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo, and Qwen-Image, plus recipes for SD 1.5, AnimateDiff, FLUX.2 Klein Base, Wan 2.2 TI2V, and LTX-2.
+- **Bounded memory:** Before step 1, Poros probes one forward/backward pass and picks resident, checkpointed, streamed, or SSD placement (`--placement auto|resident|stream|ssd`), streaming oversized text encoders from disk so they do not set the peak. On a Colab L4, Wan 2.1 1.3B (49 frames, 480p) peaks at 6.17 GiB vs. 11.10 GiB for `finetrainers` (UMT5-XXL at 1.97 GiB), SDXL runs at 0.58 s/update and 9.93 GiB vs. 0.85 s and 11.65 GiB for the `diffusers` script, and full-weight LTX-2 trains from host RAM and renders video with sound.
+
+```bash
+poros media                           # interactive picker: train + render a sample
+poros agents media models             # JSON list for coding agents
+```
+
+All media measurements, including what runs on a 16 GB Mac: [Media benchmarks](https://github.com/Caistro-Labs/poros/blob/main/benchmarks/media.md) · [Media guide](https://github.com/Caistro-Labs/poros/blob/main/docs/media.md).
+
 <!-- /fill:performance -->
 
 The raw benchmark logs live in a companion repository, [Caistro-Labs/poros-benchmarks](https://github.com/Caistro-Labs/poros-benchmarks), at the same `docs/validation/` paths the docs and the paper cite.
@@ -98,6 +113,9 @@ The raw benchmark logs live in a companion repository, [Caistro-Labs/poros-bench
 3. **The adapters.** The base stays frozen, so the adapters are all that learns. Export them, or a merged model.
 
 On a dense model that fits in VRAM, the adapter Poros trains matches a standard resident run under `torch.equal`, and `poros prove` checks it on your machine. More in [Streaming and memory](https://github.com/Caistro-Labs/poros/blob/main/docs/streaming.md).
+
+- Dense models now support `--store ssd` on NVIDIA GPUs (4 GiB default RAM read ring, the same adapter as `--store ram`).
+- Custom Triton kernels and CUDA graphs cut launch and dequant overhead: in-register FP8/NF4/NVFP4/MXFP8 MoE GEMMs, whole-layer and Gated DeltaNet CUDA graphs, deterministic FP32-accurate Triton GQA, single-GEMM chunked LM head, and zero-VRAM `mmap` Engram lookups.
 
 ## Python
 

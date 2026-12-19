@@ -186,6 +186,14 @@ def _gpu_gate(model_id: str, device: str | None) -> None:
         doc_url="docs/media.md#image-and-video-models")
 
 
+def _refusals(model_id: str, settings: dict) -> None:
+    """What refuses a training call before anything installs or downloads for it."""
+    _gpu_gate(model_id, settings.get("device"))
+    backend = model(model_id).backend
+    if backend and backend != "families" and {"runs", "check"} & settings.keys():
+        raise PorosConfigError(f"{model_id} trains one run at a time, with no check")
+
+
 def train(model_id: str | Recipe, *, data=None, output=None, **settings) -> dict:
     """Train a dataset adapter in a new run directory and return its metrics."""
     if isinstance(model_id, Recipe):
@@ -195,10 +203,8 @@ def train(model_id: str | Recipe, *, data=None, output=None, **settings) -> dict
         _gpu_gate(next(m.id for m in _MODELS if m.recipe == cfg.media), cfg.device)
     else:
         family = model(model_id)
-        _gpu_gate(model_id, settings.get("device"))
+        _refusals(model_id, settings)
         if family.backend:
-            if {"runs", "check"} & settings.keys() and family.backend != "families":
-                raise PorosConfigError(f"{model_id} trains one run at a time, with no check")
             runs = settings.pop("runs", None)
             check = settings.get("check", False)
             jobs = [{**r} for r in runs] if runs is not None else [{"data": data,

@@ -199,10 +199,12 @@ def test_a_mac_recomputes_a_latent_too_large_to_hold_resident():
     from poros.diffusion.families import _mac_recompute
 
     m4 = 12_713_115_648
-    assert "128x128 latent" in _mac_recompute(torch.Size([128, 128]), m4, "auto")
-    assert _mac_recompute(torch.Size([64, 64]), m4, "auto") is None
-    assert _mac_recompute(torch.Size([128, 128]), 4 * m4, "auto") is None
-    assert _mac_recompute(torch.Size([128, 128]), m4, "resident") is None
+    assert "128x128 latent" in _mac_recompute(torch.Size([1, 4, 128, 128]), m4, "auto")
+    assert _mac_recompute(torch.Size([1, 4, 64, 64]), m4, "auto") is None
+    assert _mac_recompute(torch.Size([1, 4, 128, 128]), 4 * m4, "auto") is None
+    assert _mac_recompute(torch.Size([1, 4, 128, 128]), m4, "resident") is None
+    # FLUX.1's 1024 latent packed into 4096 tokens is not a 4096x64 grid (PR 9 review)
+    assert _mac_recompute(torch.Size([1, 4096, 64]), 10 * m4, "auto") is None
 
 
 def test_voxcpm2_refuses_a_macs_gpu_before_its_worker_starts(mac, tmp_path):

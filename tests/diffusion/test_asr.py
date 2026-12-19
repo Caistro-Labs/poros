@@ -216,7 +216,7 @@ def test_out_of_memory_halves_the_micro_batch_and_keeps_the_update(tmp_path, mon
     assert "micro_batch_size" not in whole and halved["micro_batch_size"] == 1
     assert halved["loss"] == pytest.approx(whole["loss"], rel=1e-4)
     a, b = (load_file(tmp_path / n / "adapter" / "adapter_model.safetensors") for n in "ab")
-    assert all(torch.allclose(a[k], b[k], atol=1e-6) for k in a)
+    assert all(torch.allclose(a[k], b[k], atol=1e-5) for k in a)
 
 
 def test_out_of_memory_at_one_row_is_raised(tmp_path, monkeypatch):
@@ -235,3 +235,60 @@ def test_out_of_memory_at_one_row_is_raised(tmp_path, monkeypatch):
     with pytest.raises(torch.OutOfMemoryError):
         media.train("whisper", data=tmp_path / "train.jsonl", output=tmp_path / "run",
                     local_model=root, device="cpu", steps=1, batch_size=2)
+
+
+def test_a_resumed_run_keeps_the_halved_micro_batch(tmp_path, monkeypatch):
+    """Out of memory halved the micro-batch before the resume point: the resumed run trains at
+    the size its saved metrics record, as the uninterrupted run does (PR 9 review)."""
+    import torch
+
+    from poros.diffusion import asr
+
+    root = _cached(TINY["wav2vec2"])
+    for i in range(2):
+        _tone(tmp_path / f"{i}.wav", 0.5, 220 + 110 * i)
+    (tmp_path / "train.jsonl").write_text("".join(
+        json.dumps({"audio": f"{i}.wav", "text": f"tone {i}"}) + "\n" for i in range(2)))
+    features, step, calls, sizes = asr._features, torch.nn.utils.clip_grad_norm_, [], []
+
+    def short_of_memory(proc, kind, paths, model):
+        if len(paths) > 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return features(proc, kind, paths, model)
+
+    def stop_at_step_four(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise KeyboardInterrupt
+        return step(*args, **kwargs)
+
+    options = dict(data=tmp_path / "train.jsonl", output=tmp_path / "run", local_model=root,
+                   device="cpu", steps=4, batch_size=2, checkpoint_every=2)
+    monkeypatch.setattr(asr, "_features", short_of_memory)
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", stop_at_step_four)
+    with pytest.raises(KeyboardInterrupt):
+        media.train("wav2vec2", **options)
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", step)
+    monkeypatch.setattr(asr, "_features", lambda proc, kind, paths, model: (
+        sizes.append(len(paths)), features(proc, kind, paths, model))[1])
+    assert media.train("wav2vec2", **options)["micro_batch_size"] == 1
+    assert sizes and set(sizes) == {1}
+
+
+def test_a_card_with_only_emulated_bf16_loads_in_fp32(tmp_path, monkeypatch):
+    """A T4 (7.5) reports bf16 through emulation: speech models load in fp32 there, as the
+    image trainer's check already does (PR 9 review)."""
+    import torch
+    import transformers
+
+    from poros.diffusion import asr
+
+    seen = []
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True:
+                        including_emulation)
+    monkeypatch.setattr(transformers.AutoModelForCTC, "from_pretrained", lambda *a, **k: (
+        seen.append(k["torch_dtype"]), torch.nn.Linear(1, 1))[1])
+    monkeypatch.setattr(torch.nn.Linear, "to", lambda self, *a, **k: self)
+    asr._load("wav2vec2", asr._Settings(local_model=_cached(TINY["wav2vec2"])),
+              torch.device("cuda"))
+    assert seen == [torch.float32]

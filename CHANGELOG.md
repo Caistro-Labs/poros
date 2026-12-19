@@ -127,7 +127,7 @@ All on one NVIDIA L4 (24 GB) on Colab, December 16 to 18. GiB here is bytes divi
 
 ### LLM training
 - Qwen4-35B-A3B-FP8 with rows up to 2,048 tokens (1 row x 4 micro-batches) now takes the
-  efficient path when `path` is unset. On an RTX 4090 an update takes 5.51 s, down from 10.39 s
+  efficient path when `path` is unset. On an RTX 4090 an update takes 5.63 s, down from 9.96 s
   on the sequential path, and trains the same adapter. Median of updates 6 to 30, rank 16.
 - A MoE run keeps its expert optimizer state on the GPU when it fits. When it does not, the state
   starts in page-locked host RAM instead (5.16 GiB for Qwen4-35B-A3B at rank 16).
@@ -171,8 +171,8 @@ All on one NVIDIA L4 (24 GB) on Colab, December 16 to 18. GiB here is bytes divi
 ### Supported releases
 - Install with `pip install poros-train`. The first `poros media` run asks one question, with the
   sizes, then installs the media packages it needs, makes VoxCPM2's own environment and
-  downloads the model's weights before it starts. `--check` downloads nothing: before the
-  download it says how much a run would fetch.
+  downloads the model's weights before it starts. `--check` downloads no model weights: before
+  the download it says how much a run would fetch.
 - Video runs without a system FFmpeg. Poros uses the FFmpeg on PATH, else the build the media
   packages install (imageio-ffmpeg).
 - Images train and render at the checkpoint's own size by default: 1024 for SDXL, PixArt-Sigma,
