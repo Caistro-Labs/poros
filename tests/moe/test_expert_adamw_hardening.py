@@ -920,3 +920,37 @@ def test_a_dense_run_s_refused_setting_is_a_config_refusal_naming_it(field, valu
                        f"tensors, and it refuses its settings: {said}") as err:
         ea.build_optimizer(_peft_bias_model(torch.bfloat16), Cfg)
     assert err.value.info.remediation == f"Change {setting} as the words above say."
+
+
+def test_a_resume_of_a_run_whose_state_was_in_host_ram_restores_it_there(tmp_path, monkeypatch):
+    """A run whose expert optimizer state went to host RAM (ran_compute's optimizer_state
+    "host: ...") resumes with it there: the optimizer holds it in host RAM before the load, and
+    the file loads to the CPU (PR 9 review: a resume under a 12 GiB cap put 5.16 GiB back on the
+    card, twice while it loaded); POROS_OPTIMIZER_STATE=device still keeps it on the GPU."""
+    import json
+
+    pytest.importorskip("peft")
+    pytest.importorskip("transformers")
+    from poros.recipes import sft
+    from tests.test_run_api import _chats
+
+    stepped = _run_on_expert_adamw(torch, tmp_path / "a")
+    sft.main(stepped, _chats(), steps=1)
+    kept = Path(stepped.save("kept"))
+    said = json.loads((kept / "poros_config.json").read_text())
+    said["ran_compute"] = {**(said.get("ran_compute") or {}), "optimizer_state": "host: 3.00 GiB"}
+    (kept / "poros_config.json").write_text(json.dumps(said))
+    load, where = torch.load, []
+    monkeypatch.setattr(torch, "load", lambda *a, **k: (where.append(k.get("map_location")),
+                                                        load(*a, **k))[1])
+    for env, hosted in ((None, True), ("device", False)):
+        if env:
+            monkeypatch.setenv("POROS_OPTIMIZER_STATE", env)
+        resumed = _run_on_expert_adamw(torch, tmp_path / f"b{env}")
+        where.clear()
+        resumed.load(kept)
+        engine = resumed._engine
+        assert engine.optimizer.host_state is hosted and any(engine.optimizer.state.values())
+        if hosted:
+            assert "cpu" in where
+            assert engine.config.ran_compute["optimizer_state"] == "host: 3.00 GiB"

@@ -145,3 +145,32 @@ def test_models_get_refuses_a_download_past_the_free_disk(ctx, capsys, monkeypat
     monkeypatch.setattr(models, "_download", lambda m: pytest.fail("downloaded"))
     code, obj = run(["models", "get", "Qwen/Qwen2.5-7B", "--yes"], ctx, capsys)
     assert obj["error"]["code"] == "E_DISK" and "is a 16.3 GB download" in obj["error"]["message"]
+
+
+@needs_ml
+@pytest.mark.parametrize("force", [False, True])
+def test_agents_train_check_refuses_a_download_past_the_free_disk(ctx, capsys, monkeypatch, force):
+    """`poros agents train <model> --check` refuses a download larger than the free disk as the
+    human start does (E_DISK, with both sizes), unless --force."""
+    import shutil
+    from collections import namedtuple
+
+    from huggingface_hub import constants
+
+    import poros.plan.configs
+    from poros.cli.schemas import Figure
+
+    monkeypatch.setenv("POROS_AGENT", "1")
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)  # the size lookup is stubbed
+    monkeypatch.setattr(poros.plan.configs, "download_size",
+                        lambda cfg: Figure(value=135.4, unit="GiB", source="hub_metadata"))
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(2**40, 2**40 - 7 * 10**9, 7 * 10**9))
+    (ctx.cwd / "d.jsonl").write_text('{"text": "hi"}\n' * 40)
+    words = ["train", "Qwen/Qwen2.5-7B", "--data", "d.jsonl", "--check"]
+    code, obj = run(words + ["--force"] * force, ctx, capsys)
+    if force:
+        assert obj["schema"] == "poros.train_check.v1", obj
+    else:
+        assert obj["error"]["code"] == "E_DISK", obj
+        assert "is a 145.4 GB download and 7 GB is free" in obj["error"]["message"]

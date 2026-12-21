@@ -193,9 +193,14 @@ def _coefficients(key: int, n: int, device: Any = "cpu") -> torch.Tensor:
     order: the three draws' ``_block_coefficients``, for the fused kernels."""
     out = [c for j in range(-(-n // BLOCK))
            for draw in (DRAW_V, DRAW_M, DRAW_REMAINDER) for c in _block_coefficients(key, j, draw)]
-    # a blocking copy: the CPU tensor is a temporary, and a non-blocking copy could read it after
-    # it is freed
-    return torch.tensor(out, dtype=torch.int64).to(device)
+    from poros.moe.pinned import try_pin
+
+    host = torch.tensor(out, dtype=torch.int64)
+    if torch.device(device).type != "cuda":
+        return host.to(device)
+    # from page-locked memory, without waiting: torch's host allocator keeps the temporary until
+    # its copy has run (a pageable copy waited on the GPU once a parameter, 160 times an update)
+    return try_pin(host).to(device, non_blocking=True)
 
 
 # ---- the rule: one function of its inputs, defined operation by operation ----------------------
@@ -714,20 +719,30 @@ STATE_FIX = ("Resume from a checkpoint this run wrote, unchanged, or start a new
              "adapter (--from <checkpoint>).")
 
 
-def _check_saved(name: str, p: torch.Tensor, saved: dict) -> None:
+def _check_saved(name: str, p: torch.Tensor, saved: dict, fp8: bool = False) -> None:
     """One parameter's saved state against the parameter, before anything is restored: every
     tensor the rule keeps (m, v, and a bf16 parameter's remainder), of its shape and dtype, and
     a whole step count at least 0. Refused in words, else a wrong shape would reach a kernel
     that reads it as a flat run of the parameter's elements."""
     from poros.core.errors import PorosConfigError
 
-    want = ("exp_avg", "exp_avg_sq") + (("remainder",) if p.dtype == torch.bfloat16 else ())
-    for k in want:
+    half = p.dtype == torch.bfloat16
+    want = ("exp_avg", "exp_avg_sq") + (("remainder",) if half else ())
+    fp8 = fp8 and half
+    for k in want + (("exp_avg_scale", "exp_avg_sq_scale") if fp8 else ()):
         value = saved.get(k)
         if not torch.is_tensor(value):
             raise PorosConfigError(f"This optimizer state has no {k} tensor for {name}.",
                                    remediation=STATE_FIX)
-        if value.shape != p.shape or value.dtype != p.dtype:
+        if k.endswith("_scale"):
+            if value.shape != (fp8_blocks(p.numel()),) or value.dtype != torch.float32:
+                raise PorosConfigError(
+                    f"This optimizer state's {k} for {name} is {value.dtype} of shape "
+                    f"{tuple(value.shape)}: not the fp32 block scales of its 8-bit moments.",
+                    remediation=STATE_FIX)
+            continue
+        dtype = torch.float8_e4m3fn if fp8 and k != "remainder" else p.dtype
+        if value.shape != p.shape or value.dtype != dtype:
             raise PorosConfigError(
                 f"This optimizer state's {k} for {name} is {value.dtype} of shape "
                 f"{tuple(value.shape)} ({value.numel()} elements), and {name} is {p.dtype} of "
@@ -761,6 +776,52 @@ def _check_grad(name: str, p: torch.Tensor) -> None:
             "a gradient must match its parameter in all three")
 
 
+# ---- 8-bit moments (precision: fast) ------------------------------------------------------
+#
+# ``precision: fast`` keeps a bf16 parameter's m and v in 8 bits: each block of FP8_BLOCK elements
+# (of the flat tensor) as float8 e4m3 codes beside one fp32 scale, its largest magnitude over 448;
+# v kept as its square root, so a block's codes span the root's range, not v's. The step decodes
+# both to bf16, runs the rule above on them unchanged, and encodes what it stores: m to the nearest
+# code, the root of v to the nearest code at or above it (a v read smaller than it is would make
+# its element's step larger: never). Deterministic: elementwise ops and per-block maxima, the same
+# bits on every card. About 2 bytes an element fewer than bf16 m and v.
+
+FP8_BLOCK = 256
+_FP8_MAX = 448.0
+
+
+def fp8_blocks(n: int) -> int:
+    return -(-n // FP8_BLOCK)
+
+
+def _fp8_decode(codes: torch.Tensor, scale: torch.Tensor, square: bool) -> torch.Tensor:
+    """A moment's bf16 values from its codes and block scales."""
+    n = codes.numel()
+    x = torch.nn.functional.pad(codes.reshape(-1).float(), (0, scale.numel() * FP8_BLOCK - n))
+    x = (x.view(-1, FP8_BLOCK) * scale[:, None]).view(-1)[:n]
+    if square:
+        x = x * x
+    return x.to(torch.bfloat16).view(codes.shape)
+
+
+def _fp8_encode(x16: torch.Tensor, codes: torch.Tensor, scale: torch.Tensor, root: bool) -> None:
+    """``x16``'s values into ``codes`` and ``scale``, in place (``root``: v, kept as its root,
+    rounded up)."""
+    x = x16.reshape(-1).float()
+    if root:
+        x = x.sqrt()
+    n = x.numel()
+    xb = torch.nn.functional.pad(x, (0, scale.numel() * FP8_BLOCK - n)).view(-1, FP8_BLOCK)
+    amax = xb.abs().amax(dim=1)
+    s = torch.where(amax > 0, amax / _FP8_MAX, torch.ones_like(amax))
+    y = (xb / s[:, None]).clamp_(-_FP8_MAX, _FP8_MAX)
+    q = y.to(torch.float8_e4m3fn)
+    if root:  # the next code up wherever the nearest one is below the value (all >= 0 here)
+        q.view(torch.uint8).add_((q.float() < y).to(torch.uint8))
+    codes.view(-1).copy_(q.view(-1)[:n])
+    scale.copy_(s)
+
+
 # ---- the optimizer ------------------------------------------------------------------------
 
 
@@ -771,7 +832,8 @@ class ExpertAdamW(torch.optim.Optimizer):
 
     def __init__(self, named_params: Iterable[tuple[str, nn.Parameter]], *, lr: float,
                  betas: tuple[float, float] = (0.9, 0.999), eps: float = 1e-8,
-                 weight_decay: float = 0.01, seed: int = 0, chunk: int = CHUNK) -> None:
+                 weight_decay: float = 0.01, seed: int = 0, chunk: int = CHUNK,
+                 moments: str = "bf16") -> None:
         named = list(named_params)
         try:  # read twice below: a generator would be empty the second time
             betas = tuple(betas)
@@ -780,14 +842,21 @@ class ExpertAdamW(torch.optim.Optimizer):
                              "[0, 1)") from None
         _refuse(named, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, seed=seed,
                 chunk=chunk)
+        if moments not in ("bf16", "fp8"):
+            raise ValueError(f"ExpertAdamW: moments {moments!r} must be bf16 or fp8")
         self._built = False
+        # bf16 parameters' m and v in 8 bits (precision: fast); the default's groups as before
+        extra = {"moments": "fp8"} if moments == "fp8" else {}
         super().__init__([{"params": [p for _, p in named], "names": [n for n, _ in named]}],
                          {"lr": lr, "betas": tuple(betas), "eps": eps,
                           "weight_decay": weight_decay, "rule": RULE, "seed": int(seed),
-                          "block": BLOCK})
+                          "block": BLOCK, **extra})
         self._built = True
         self._names = {id(p): name for name, p in named}
+        self._fp32: dict = {}  # a step's fp32 updates, by device and settings (step)
         self.seed, self.chunk = int(seed), int(chunk)
+        # bf16 parameters' m, v and remainder kept in host RAM (``state_to_host``)
+        self.host_state = False
         # chosen once, for every device that holds a bf16 parameter (``_implementation``)
         devices = dict.fromkeys(str(p.device) for _, p in named if p.dtype == torch.bfloat16)
         self.implementation = {d: _implementation(torch.device(d)) for d in devices}
@@ -860,6 +929,14 @@ class ExpertAdamW(torch.optim.Optimizer):
                 "position, so it would land on other parameters.",
                 remediation="Build the optimizer over the same named parameters, in the same "
                 "order, as the run that wrote the state.")
+        fp8 = self.fp8
+        for g in groups:
+            if (g.get("moments") == "fp8") != fp8:
+                raise PorosConfigError(
+                    f"This optimizer state keeps its moments in "
+                    f"{'8 bits' if g.get('moments') == 'fp8' else 'bf16'}, and this run in "
+                    f"{'8 bits' if fp8 else 'bf16'} (precision: {'fast' if fp8 else 'full'}).",
+                    remediation="Resume with the precision the state was written at.")
         for key, here in (("seed", self.seed), ("block", BLOCK)):
             for g in groups:
                 if g.get(key) != here:
@@ -929,7 +1006,7 @@ class ExpertAdamW(torch.optim.Optimizer):
                     "adapter's carries its weight's remainder, an fp32 one's none).",
                     remediation="Resume with the torch_dtype the state was written at, or start "
                     "a new run from its adapter (--from <checkpoint>).")
-            _check_saved(self._names[id(params[index])], params[index], saved)
+            _check_saved(self._names[id(params[index])], params[index], saved, fp8)
         # each tensor to its parameter's device one at a time, in the copy (a 16 GB Mac's
         # continuation peaked 0.7 GB above a whole run, the file mmap'd)
         # A tensor already where it belongs is copied, so the step's in-place updates never
@@ -949,6 +1026,9 @@ class ExpertAdamW(torch.optim.Optimizer):
                                         for i, saved in state_dict["state"].items()})
         for state in self.state.values():  # the counter lives on the CPU, as an int64
             state["step"] = state["step"].to("cpu", torch.int64)
+        if self.host_state:  # its moments and remainders back in host RAM, as before the load
+            self.host_state = False
+            self.state_to_host()
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -964,6 +1044,7 @@ class ExpertAdamW(torch.optim.Optimizer):
                 said = str(exc).removeprefix("ExpertAdamW: ")
                 raise ValueError(f"ExpertAdamW: at this step, {said}. Nothing was "
                                  "updated") from None
+        self._fp32: dict = {}  # the fp32 updates of this step, stepped together below
         for group in self.param_groups:
             for p in group["params"]:
                 if p.grad is not None:
@@ -973,6 +1054,9 @@ class ExpertAdamW(torch.optim.Optimizer):
                     # 0: what its first update starts from in any case), so a saved state holds
                     # every parameter and a load can refuse one that does not
                     self._new_state(p)
+        for args, items in self._fp32.items():
+            self._update_fp32_many(items, *args)
+        self._fp32 = {}
         return loss
 
     def _new_state(self, p: torch.Tensor) -> None:
@@ -981,8 +1065,18 @@ class ExpertAdamW(torch.optim.Optimizer):
         on the GPU would make .item() wait on it every step)."""
         state = self.state[p]
         state["step"] = torch.zeros((), dtype=torch.int64, device="cpu")
-        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-        state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+        if self._hosts(p):  # its moments and remainder start in host RAM
+            for k in ("exp_avg", "exp_avg_sq", "remainder"):
+                state[k] = _host_zeros(p)
+            return
+        fp8 = self.fp8 and p.dtype == torch.bfloat16
+        dtype = torch.float8_e4m3fn if fp8 else p.dtype
+        state["exp_avg"] = torch.zeros_like(p, dtype=dtype, memory_format=torch.preserve_format)
+        state["exp_avg_sq"] = torch.zeros_like(p, dtype=dtype,
+                                               memory_format=torch.preserve_format)
+        if fp8:
+            for k in ("exp_avg_scale", "exp_avg_sq_scale"):
+                state[k] = torch.ones(fp8_blocks(p.numel()), dtype=torch.float32, device=p.device)
         if p.dtype == torch.bfloat16:
             state["remainder"] = torch.zeros_like(p, memory_format=torch.preserve_format)
 
@@ -1002,8 +1096,10 @@ class ExpertAdamW(torch.optim.Optimizer):
         if not p.is_contiguous():
             raise RuntimeError(f"ExpertAdamW: {name} is no longer contiguous; the step works on "
                                "a parameter's elements as one flat run")
+        fp8 = half and self.fp8
         for k in ("exp_avg", "exp_avg_sq", "remainder") if half else ("exp_avg", "exp_avg_sq"):
-            if state[k].shape != p.shape or state[k].dtype != p.dtype:
+            dtype = torch.float8_e4m3fn if fp8 and k != "remainder" else p.dtype
+            if state[k].shape != p.shape or state[k].dtype != dtype:
                 raise RuntimeError(
                     f"ExpertAdamW: {name}'s {k} is {state[k].dtype} of shape "
                     f"{tuple(state[k].shape)}, and {name} is {p.dtype} of shape "
@@ -1012,8 +1108,8 @@ class ExpertAdamW(torch.optim.Optimizer):
         t = int(state["step"].item())
         if p.numel() == 0:  # nothing to update (its count moves, as every parameter's does)
             return
-        if not half:
-            self._update_fp32(p, state, lr, b1, b2, eps, wd, t)
+        if not half:  # stepped with the step's other fp32 tensors of these settings
+            self._fp32.setdefault((lr, b1, b2, eps, wd, t, p.device), []).append((p, state))
             return
         key = update_key(self.seed, t, self._names[id(p)])
         s = _scalars(lr, b1, b2, eps, wd, t)
@@ -1024,6 +1120,28 @@ class ExpertAdamW(torch.optim.Optimizer):
             if not (state[k].is_contiguous() and state[k].storage_offset() == 0):
                 state[k] = _own(state[k])  # once: then it stays its own
         m, v, lo = state["exp_avg"], state["exp_avg_sq"], state["remainder"]
+        if lo.device != p.device:  # held in host RAM (state_to_host): up for the rule, back after
+            up = [x.to(p.device, non_blocking=True) for x in (lo, m, v)]
+            self._step_bf16(p, up[0], g, up[1], up[2], key, s)
+            for host, dev in zip((lo, m, v), up):
+                host.copy_(dev, non_blocking=True)
+            return
+        if fp8:  # decoded to bf16 for the rule, encoded again after it
+            m = _fp8_decode(m, state["exp_avg_scale"], False)
+            v = _fp8_decode(v, state["exp_avg_sq_scale"], True)
+            self._step_bf16(p, lo, g, m, v, key, s)
+            _fp8_encode(m, state["exp_avg"], state["exp_avg_scale"], False)
+            _fp8_encode(v, state["exp_avg_sq"], state["exp_avg_sq_scale"], True)
+            return
+        self._step_bf16(p, lo, g, m, v, key, s)
+
+    @property
+    def fp8(self) -> bool:
+        """Whether bf16 parameters keep m and v in 8 bits (precision: fast)."""
+        return self.param_groups[0].get("moments") == "fp8"
+
+    def _step_bf16(self, p, lo, g, m, v, key, s) -> None:
+        """The rule on one bf16 parameter, its m and v in bf16, in place."""
         path = self.implementation[str(p.device)]["path"]
         if path == "kernel":
             hi = p if p.storage_offset() == 0 else p.detach().clone()
@@ -1055,7 +1173,8 @@ class ExpertAdamW(torch.optim.Optimizer):
                 f"parameters on {', '.join(self.implementation)}: build the optimizer after "
                 "moving the model")
         for k in ("exp_avg", "exp_avg_sq", "remainder"):
-            if k in state and state[k].device != p.device:
+            if k in state and state[k].device != p.device and not (
+                    self.host_state and half and state[k].device.type == "cpu"):
                 raise RuntimeError(
                     f"ExpertAdamW: {name} is on {p.device} and its {k} on {state[k].device}: "
                     "move the model before building the optimizer or loading its state, not "
@@ -1074,14 +1193,99 @@ class ExpertAdamW(torch.optim.Optimizer):
             w.mul_(1 - lr * wd)
         w.addcdiv_(m, v.sqrt().div_(bc2_sqrt).add_(eps), value=-lr / bc1)
 
+    def _update_fp32_many(self, items, lr, b1, b2, eps, wd, t, device) -> None:
+        """``_update_fp32`` for many tensors of one device and settings at once: the same ops in
+        the same order, each as a multi-tensor kernel over all of them (a MoE run's hundreds of
+        fp32 adapters on the decoder's other linears would otherwise launch eight kernels each),
+        elementwise as the single-tensor ones are."""
+        if len(items) == 1 or device.type != "cuda":
+            for p, state in items:
+                self._update_fp32(p, state, lr, b1, b2, eps, wd, t)
+            return
+        bc1, bc2_sqrt = 1 - b1 ** t, math.sqrt(1 - b2 ** t)
+        ws = [p.detach() for p, _ in items]
+        gs = [p.grad for p, _ in items]
+        ms = [s["exp_avg"] for _, s in items]
+        vs = [s["exp_avg_sq"] for _, s in items]
+        torch._foreach_lerp_(ms, gs, 1 - b1)
+        torch._foreach_mul_(vs, b2)
+        torch._foreach_addcmul_(vs, gs, gs, value=1 - b2)
+        if wd != 0:
+            torch._foreach_mul_(ws, 1 - lr * wd)
+        denom = torch._foreach_sqrt(vs)
+        torch._foreach_div_(denom, bc2_sqrt)
+        torch._foreach_add_(denom, eps)
+        torch._foreach_addcdiv_(ws, ms, denom, value=-lr / bc1)
+
     def weights(self) -> dict[str, torch.Tensor]:
         """Each parameter's weight as the optimizer holds it (hi + remainder, fp32), by name."""
+        self._settle()
         out = {}
         for group in self.param_groups:
             for p in group["params"]:
                 lo = self.state[p].get("remainder") if p in self.state else None
-                out[self._names[id(p)]] = p.detach().float() + (0 if lo is None else lo.float())
+                out[self._names[id(p)]] = p.detach().float() + (
+                    0 if lo is None else lo.to(p.device).float())
         return out
+
+    def _hosts(self, p: torch.Tensor) -> bool:
+        """Whether ``p``'s m, v and remainder live in host RAM: a bf16 parameter on a CUDA
+        device, with ``host_state`` on and the moments in bf16 (precision full)."""
+        return (self.host_state and p.dtype == torch.bfloat16 and p.device.type == "cuda"
+                and not self.fp8)
+
+    def state_to_host(self) -> int:
+        """Keep every bf16 CUDA parameter's m, v and remainder in page-locked host RAM from here
+        on: each step copies a parameter's three up, runs the same kernel on them, and copies
+        them back, on the parameter's stream (the copies run in stream order, so the next step
+        reads what this one wrote). The stored values do not change: the same rule, the same
+        bits. Returns the device bytes this frees (0 where nothing moved: no such parameter,
+        precision fast, or already done)."""
+        if self.host_state or self.fp8:
+            return 0
+        self.host_state = True
+        moving = [(state, k) for group in self.param_groups for p in group["params"]
+                  if self._hosts(p) and (state := self.state.get(p))
+                  for k in ("exp_avg", "exp_avg_sq", "remainder")
+                  if state.get(k) is not None and state[k].device.type == "cuda"]
+        freed = sum(state[k].numel() * state[k].element_size() for state, k in moving)
+        # carved from shared page-locked slabs (poros.sss.pinning.PinnedArena): pinned one by
+        # one, torch's host allocator rounds each up to a power of two (Inkling 2 Mini: 3.9 GiB
+        # locked for these 2.2); the same bytes, page-locked as before
+        from poros.sss.pinning import PinnedArena
+
+        arena = PinnedArena(freed, release_on_free=True)
+        for state, k in moving:
+            state[k] = _storage_of_its_own(arena.pin(state[k].to("cpu")))
+        return freed
+
+    def _settle(self) -> None:
+        """Wait for the copies back to host RAM a step queued (``state_to_host``), so whoever
+        reads the state reads what the step stored."""
+        if self.host_state and torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+    def state_dict(self) -> dict:
+        self._settle()
+        return super().state_dict()
+
+
+def _storage_of_its_own(t: torch.Tensor) -> torch.Tensor:
+    """``t``, a contiguous view into a shared slab, as a tensor over the same memory whose storage
+    is its own bytes alone (offset 0): the step copies a state that is not (``_own``) into
+    pageable memory, and a saved state would write the whole slab with each view."""
+    if t.storage_offset() == 0 and t.untyped_storage().nbytes() == t.numel() * t.element_size():
+        return t
+    raw = t.reshape(-1).view(torch.uint8).numpy()  # keeps the slab alive
+    return torch.frombuffer(raw, dtype=t.dtype).view(t.shape)
+
+
+def _host_zeros(p: torch.Tensor) -> torch.Tensor:
+    """A zeroed host tensor of ``p``'s shape and dtype, page-locked where the machine allows
+    (poros.moe.pinned.try_pin), so the copies to and from the device do not wait."""
+    from poros.moe.pinned import try_pin
+
+    return try_pin(torch.zeros(p.shape, dtype=p.dtype))
 
 
 def build_optimizer(named_params: Sequence[tuple[str, nn.Parameter]], config: Any
@@ -1120,7 +1324,9 @@ def build_optimizer(named_params: Sequence[tuple[str, nn.Parameter]], config: An
     try:
         opt = ExpertAdamW(named_params, lr=config.learning_rate,
                           betas=(config.adam_beta1, config.adam_beta2), eps=config.adam_epsilon,
-                          weight_decay=config.weight_decay, seed=config.seed)
+                          weight_decay=config.weight_decay, seed=config.seed,
+                          moments="fp8" if getattr(config, "precision", "full") == "fast"
+                          else "bf16")
     except ValueError as exc:
         # a dense run whose bf16 tensors bring ExpertAdamW passes no MoE preflight: its settings
         # are judged here, after the load, and refused in words as the preflight would

@@ -2,6 +2,7 @@
 comparison in ``poros.metal.verify``, and a screen with none of the machinery in it."""
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -158,8 +159,18 @@ def words(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(mac_prove, "run", run)
+    from huggingface_hub import constants
+
+    # the plan points the process at the store's Hub cache (poros.metal.store.use): undone here,
+    # or every later test reads this test's empty cache
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", constants.HF_HUB_CACHE)
+    hub = os.environ.get("HF_HUB_CACHE")
     yield tmp_path, seen
     contract.reset()
+    if hub is None:
+        os.environ.pop("HF_HUB_CACHE", None)
+    else:
+        os.environ["HF_HUB_CACHE"] = hub
 
 
 def _say(argv, tmp_path, capsys):

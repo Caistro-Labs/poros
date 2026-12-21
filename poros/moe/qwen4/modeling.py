@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -61,6 +61,8 @@ __all__ = [
 #: Modules kept in fp32 when present (A_log/dt_bias do float() inside forward; router/norms in bf16
 #: match transformers 5.26 defaults; empty tuple keeps exact bf16 parity with checkpoint dtypes).
 FP32_MODULES: Tuple[str, ...] = ()
+#: a block-major update's layer graphs (poros.moe.qwen4.layer_graphs.forward), or None
+_LAYER_GRAPHS: list = [None]
 
 
 # ---------------------------------------------------------------------------
@@ -1039,11 +1041,10 @@ class Qwen4MoeTextGatedResidual(nn.Module):
                     hyper_input,
                     self.hc_norm.weight,
                     self.hc_norm.eps,
-                    self.input_mix_weight_down.weight,
-                    self.input_mix_weight_up.weight,
-                    self.block_inject_weight.weight
-                    if self.block_inject_weight is not None
-                    else None,
+                    # the modules: a LoRA-adapted one has no weight of its own to pass
+                    self.input_mix_weight_down,
+                    self.input_mix_weight_up,
+                    self.block_inject_weight,
                     hc_count=self.hc_count,
                     hidden_size=self.hidden_size,
                 )
@@ -1113,6 +1114,12 @@ class Qwen4MoeTextDecoderLayer(nn.Module):
         ple_embeddings: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
+        graphs = _LAYER_GRAPHS[0]
+        if graphs is not None:
+            out = graphs(self, hidden_states, position_embeddings, attention_mask, conv_mask,
+                         ple_embeddings)
+            if out is not None:
+                return out
         if self.ple is not None:
             hidden_states = hidden_states + self.ple(
                 hidden_states,
@@ -1179,6 +1186,36 @@ class Qwen4MoeTextModel(PreTrainedModel):
     def poros_expand_hidden(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         """Expand ``[B, S, H]`` -> ``[B, S, hc_count * H]`` before layer 0."""
         return inputs_embeds.repeat(1, 1, self.config.hc_count)
+
+    def poros_warm_ple(self, rows: Sequence[Sequence[int]]) -> None:
+        """Hint the PLE store the n-gram rows these token rows (a later step's, unpadded) will
+        gather, so its pages are read ahead of that step (``SafetensorsMmapPleStore.warm``: a
+        worker thread computes the ids and asks the kernel for the pages). Rows padded in that
+        step gather their padding's few n-grams cold. No value changes."""
+        ple_layer = getattr(self, "_ple_layer", None)
+        emb = getattr(ple_layer, "ple_embedding", None) if ple_layer is not None else None
+        store = getattr(emb, "ple_store", None)
+        if store is None or not hasattr(store, "warm") or not rows:
+            return
+        rows = [list(r) for r in rows if len(r)]
+        if not rows:
+            return
+        cpu = getattr(emb, "_cpu_ngram_buffers", None)
+
+        def make_ids() -> torch.Tensor:
+            nonlocal cpu
+            if cpu is None:  # once, on the worker: the buffers' copy waits on the GPU there
+                cpu = emb._cpu_ngram_buffers = tuple(
+                    b.detach().to("cpu") for b in (emb.layer_multipliers,
+                                                    emb.ngram_heads_vocab_sizes,
+                                                    emb.ngram_heads_offsets))
+            return torch.cat([compute_ngram_ids(
+                torch.tensor(r, dtype=torch.long)[None], ngram_size=emb.ngram_size,
+                heads_per_ngram=emb.heads_per_ngram, eos_token_id=int(emb.eos_token_id),
+                layer_multipliers=cpu[0], head_vocab_sizes=cpu[1], head_offsets=cpu[2],
+            ).reshape(-1) for r in rows])
+
+        store.warm(make_ids)
 
     def poros_pre_gather_ple(
         self,

@@ -48,6 +48,167 @@ def test_qwen4_bf16_streamed_load_and_ple_mmap_parity(tmp_path: Path) -> None:
     ple_emb.ple_store.close()
 
 
+
+class _RecordingMap:
+    """An mmap stand-in for the read-ahead: records each madvise, or refuses it."""
+
+    def __init__(self, refuse: bool = False) -> None:
+        self.calls: list = []
+        self.refuse = refuse
+
+    def madvise(self, advice: int, start: int, length: int) -> None:
+        if self.refuse:
+            raise OSError("madvise refused")
+        self.calls.append((advice, start, length))
+
+
+def _record_fadvise(monkeypatch, maps, real) -> None:
+    """``os.posix_fadvise`` recorded into each shard's ``_RecordingMap`` (by the shard's file
+    descriptor), as a madvise of the same range: the store's hint through the file."""
+    import mmap
+
+    from poros.moe.qwen4 import ple as ple_mod
+
+    by_fd = {}
+    for m, entry in zip(maps, real):
+        by_fd.setdefault(entry[3], []).append(m)
+
+    def fadvise(fd, start, length, advice):
+        assert advice == ple_mod.os.POSIX_FADV_WILLNEED
+        for m in by_fd[fd]:
+            m.madvise(mmap.MADV_WILLNEED, start, length)
+    monkeypatch.setattr(ple_mod.os, "posix_fadvise", fadvise)
+
+
+@pytest.mark.parametrize("through", ["madvise", "fadvise"])
+@pytest.mark.parametrize("quantized_fp8", [False, True])
+def test_qwen4_ple_read_ahead_covers_every_row_and_changes_nothing(
+        tmp_path: Path, quantized_fp8: bool, through: str, monkeypatch) -> None:
+    import mmap
+
+    import numpy as np
+
+    ckpt, _cfg, _ref = write_tiny_checkpoint(tmp_path / "ckpt", quantized_fp8=quantized_fp8)
+    loaded = load_moe_streamed(str(ckpt), dtype=torch.bfloat16)
+    ple_emb = loaded.model.layers[1].ple.ple_embedding
+    store = ple_emb.ple_store
+    torch.manual_seed(3)
+    ids = torch.randint(3, 250, (2, 12))
+    cpu = torch.device("cpu")
+    store._advise = False
+    plain = ple_emb(ids, dtype=torch.bfloat16, device=cpu)
+    if not hasattr(mmap, "MADV_WILLNEED"):  # no madvise here: nothing more to check
+        return
+    real = list(store._shard_maps)
+    maps = [_RecordingMap() for _ in real]
+    store._shard_maps = [(m, base, rb, fd) for m, (_, base, rb, fd) in zip(maps, real)]
+    store._advise = True
+    if through == "fadvise":
+        if not store._fadvise:
+            pytest.skip("no posix_fadvise here")
+        _record_fadvise(monkeypatch, maps, real)
+    store._fadvise = through == "fadvise"
+    # rows in the page cache (this tiny table, just written): no hint, the same rows
+    store._cold = lambda shard_idx, local_idx: False
+    assert torch.equal(ple_emb(ids, dtype=torch.bfloat16, device=cpu), plain)
+    assert not any(m.calls for m in maps)
+    store._cold = lambda shard_idx, local_idx: True  # rows on the disk: every page asked for
+    from poros.moe.qwen4 import ple as ple_mod
+
+    longest = ple_mod._READ_AHEAD_MAX_LENGTH
+    ple_mod._READ_AHEAD_MAX_LENGTH = ids.shape[1] - 1  # rows longer than the hint's limit: none
+    try:
+        assert torch.equal(ple_emb(ids, dtype=torch.bfloat16, device=cpu), plain)
+    finally:
+        ple_mod._READ_AHEAD_MAX_LENGTH = longest
+    assert not any(m.calls for m in maps)
+    assert torch.equal(ple_emb(ids, dtype=torch.bfloat16, device=cpu), plain)
+    # every byte a gathered row occupies lies in a page asked for, page-aligned
+    from poros.moe.qwen4.ple import compute_ngram_ids
+
+    rows = compute_ngram_ids(
+        ids, ngram_size=ple_emb.ngram_size, heads_per_ngram=ple_emb.heads_per_ngram,
+        eos_token_id=int(ple_emb.eos_token_id), layer_multipliers=ple_emb.layer_multipliers,
+        head_vocab_sizes=ple_emb.ngram_heads_vocab_sizes,
+        head_offsets=ple_emb.ngram_heads_offsets).reshape(-1).tolist()
+    starts = store._offsets
+    for row in rows:
+        s = max(i for i, o in enumerate(starts) if o <= row)
+        _, base, rb, _ = real[s]
+        lo, hi = base + (row - starts[s]) * rb, base + (row - starts[s] + 1) * rb
+        asked = maps[s].calls
+        assert all(a == mmap.MADV_WILLNEED and st % mmap.PAGESIZE == 0 for a, st, _ in asked)
+        assert any(st <= lo and hi <= st + n for _, st, n in asked), row
+    # a refusal turns the hint off and the gather still returns the same rows
+    store._shard_maps = [(_RecordingMap(refuse=True), base, rb, fd) for _, base, rb, fd in real]
+    if through == "fadvise":
+        def refuse(*_):
+            raise OSError("fadvise refused")
+        monkeypatch.setattr(ple_mod.os, "posix_fadvise", refuse)
+    assert torch.equal(ple_emb(ids, dtype=torch.bfloat16, device=cpu), plain)
+    assert store._advise is False
+    store._shard_maps = real
+    del store._cold
+    store._advise = True
+    assert store._cold(np.zeros(3, dtype=np.int64), np.arange(3)) in (True, False)
+    store.close()
+
+@pytest.mark.parametrize("through", ["madvise", "fadvise"])
+def test_qwen4_ple_warm_asks_for_the_pages_a_later_lookup_reads(tmp_path: Path, through: str,
+                                                                monkeypatch) -> None:
+    """A later step's rows hinted (poros_warm_ple, run by poros.Run._warm): its worker computes
+    the n-gram ids the step's lookup will gather and asks for every page they sit on; the lookup
+    then returns what it returns without the hint."""
+    import mmap
+
+    from poros.moe.qwen4 import ple as ple_mod
+
+    if not hasattr(mmap, "MADV_WILLNEED"):
+        pytest.skip("no madvise here")
+    ckpt, _cfg, _ref = write_tiny_checkpoint(tmp_path / "ckpt", quantized_fp8=False)
+    loaded = load_moe_streamed(str(ckpt), dtype=torch.bfloat16)
+    ple_emb = loaded.model.layers[1].ple.ple_embedding
+    store = ple_emb.ple_store
+    torch.manual_seed(5)
+    ids = torch.randint(3, 250, (1, 12))
+    cpu = torch.device("cpu")
+    store._advise = False
+    plain = ple_emb(ids, dtype=torch.bfloat16, device=cpu)
+    real = list(store._shard_maps)
+    maps = [_RecordingMap() for _ in real]
+    store._shard_maps = [(m, base, rb, fd) for m, (_, base, rb, fd) in zip(maps, real)]
+    if through == "fadvise":
+        if not store._fadvise:
+            pytest.skip("no posix_fadvise here")
+        _record_fadvise(monkeypatch, maps, real)
+    store._fadvise = through == "fadvise"
+    store._advise, store._cold = True, lambda shard_idx, local_idx: True
+    import threading
+
+    # cold on the warm's worker only: the next lookup's own rows ask for no page
+    store._cold = lambda shard_idx, local_idx: threading.current_thread().name.startswith(
+        "poros-ple-warm")
+    loaded.model.poros_warm_ple([ids[0].tolist(), []])
+    assert not any(m.calls for m in maps)  # waits for the next lookup to have gathered
+    ple_emb(torch.randint(3, 250, (1, 4)), dtype=torch.bfloat16, device=cpu)
+    ple_mod._warm_pool().submit(lambda: None).result()  # the warm has run
+    rows = ple_mod.compute_ngram_ids(
+        ids, ngram_size=ple_emb.ngram_size, heads_per_ngram=ple_emb.heads_per_ngram,
+        eos_token_id=int(ple_emb.eos_token_id), layer_multipliers=ple_emb.layer_multipliers,
+        head_vocab_sizes=ple_emb.ngram_heads_vocab_sizes,
+        head_offsets=ple_emb.ngram_heads_offsets).reshape(-1).tolist()
+    starts = store._offsets
+    for row in rows:
+        s = max(i for i, o in enumerate(starts) if o <= row)
+        _, base, rb, _ = real[s]
+        lo, hi = base + (row - starts[s]) * rb, base + (row - starts[s] + 1) * rb
+        assert any(st <= lo and hi <= st + n for _, st, n in maps[s].calls), row
+    store._shard_maps, store._advise = real, False
+    del store._cold
+    assert torch.equal(ple_emb(ids, dtype=torch.bfloat16, device=cpu), plain)
+    store.close()
+
+
 @pytest.mark.parametrize("quantized_fp8", [False, True])
 def test_qwen4_streamed_equals_resident_bitwise(tmp_path: Path, quantized_fp8: bool) -> None:
     ckpt, _cfg, _ref = write_tiny_checkpoint(

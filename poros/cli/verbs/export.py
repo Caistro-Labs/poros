@@ -35,6 +35,7 @@ from typing import ClassVar, Literal, Optional
 from pydantic import Field
 
 from poros import runs
+from poros.cli import contract
 from poros.cli.action import Action, Draft, Source
 from poros.cli.context import Context
 from poros.cli.schemas import Choice, Output, Question
@@ -444,7 +445,8 @@ def run(a: ExportAction, ctx: Context) -> ExportOut:
         load = serve = None
         note = (f"this adapter is Poros's own format (adapter_weights.pt): it loads with Poros "
                 f"as a new run's start: poros.Run.create({base!r}, init_adapter={str(out)!r}), "
-                f"or init_adapter: {out} in a train config. poros export {r.id} --format merged "
+                f"or init_adapter: {out} in a train config. "
+                f"{contract.as_agent(f'poros export {r.id} --format merged')} "
                 "gives a model any server loads")
     return ExportOut(
         adapter=str(files), output=str(out), format=a.format, run=r.id, fidelity=fidelity,

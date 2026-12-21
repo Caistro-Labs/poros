@@ -492,6 +492,13 @@ HEAD_LONG = ("full fp32 logits ({rows} x {length} tokens, vocab {vocab}) would t
 HEAD_SHORT = ("full fp32 logits ({rows} x {length} tokens, vocab {vocab}) take {logits}, within "
               "{share:.1%} of the GPU's {total} memory")
 HEAD_NOT_PLAIN = "the LM head must be a frozen, bias-free fp32 linear layer without LoRA"
+#: 1.0.5: a dense Qwen3.5 model's run head is chunked at every length (no published or certified
+#: run is of one): only the positions with a target, in bf16 halves. At Qwen3.8-27B's head (RTX
+#: 4090), its log probabilities within 5e-5 of the full fp32 logits' (|log p| up to 28: 2e-6
+#: relative), the hidden state's gradient within 5e-5 (relative, norm), in about half the time
+#: (1 x 2,048 tokens, a third without a target: 130 ms against 242).
+HEAD_GRAPHED = ("a dense Qwen3.5 model's head: the logits of the positions with a target only, a "
+                "chunk of rows at a time")
 
 
 @dataclass(frozen=True)
@@ -510,13 +517,14 @@ def logits_bytes(length: int, vocab: int, rows: int = 1) -> int:
 
 
 def head_choice(cfg: Any, *, vocab: int, total_bytes: Optional[int], rows: Optional[int] = None,
-                plain: bool = True) -> HeadChoice:
+                plain: bool = True, graphed: bool = False) -> HeadChoice:
     """How ``poros.Run`` takes a dense model's per-token log probabilities on a CUDA GPU of
     ``total_bytes`` total memory (None: unknown), decided once a run, from inputs that are the
     same for a config on a card every time (the plan before the download decides alike):
 
     * ``plain`` false (the head is not a frozen fp32-computing linear without a bias): "full";
     * ``chunked_head`` set: as set;
+    * ``graphed`` (a dense Qwen3.5 model, 1.0.5): "chunked" (HEAD_GRAPHED);
     * else "chunked" exactly where ``logits_bytes(max_seq_length, vocab, rows)`` > ``HEAD_SHARE``
       x ``total_bytes`` (``rows``: ``pass_rows(cfg)`` unless given); total unknown: "full".
     """
@@ -527,6 +535,8 @@ def head_choice(cfg: Any, *, vocab: int, total_bytes: Optional[int], rows: Optio
         return HeadChoice("chunked", HEAD_SET_ON)
     if want is False:
         return HeadChoice("full", HEAD_SET_OFF)
+    if graphed:
+        return HeadChoice("chunked", HEAD_GRAPHED)
     rows = int(rows if rows is not None else pass_rows(cfg))
     length = int(cfg.max_seq_length)
     need = logits_bytes(length, vocab, rows)
@@ -571,6 +581,8 @@ class RunHeadInputs:
     pinned: Optional[str] = None
     #: why the checkpoint's run took its head, as it recorded it (with ``pinned``)
     pinned_reason: Optional[str] = None
+    #: a dense Qwen3.5 model (poros.preflight.fit.graphed_model): its head is chunked unset
+    graphed: bool = False
 
 
 #: Rows the classic loop's fused head takes a chunk at a time (poros.core.fused.head.CHUNK_ROWS).
@@ -708,7 +720,7 @@ def run_head_decision(cfg: Any, inputs: RunHeadInputs) -> RunHead:
     else:
         plain = inputs.linear_no_bias and inputs.frozen and inputs.table_fp32
         choice = head_choice(cfg, vocab=inputs.vocab, total_bytes=inputs.total_bytes,
-                             rows=inputs.rows, plain=plain)
+                             rows=inputs.rows, plain=plain, graphed=inputs.graphed)
         kernel, reason = choice.kernel, choice.reason
     chunked = kernel == "chunked"
     return RunHead(kernel, reason, RUN_HEAD_CHUNK if chunked else None,
@@ -717,11 +729,13 @@ def run_head_decision(cfg: Any, inputs: RunHeadInputs) -> RunHead:
 
 # -- the Gated DeltaNet layers of a Qwen3.5 model ------------------------------------------------
 
-#: Not used in 1.0.1: the kernel is opt-in at every length. Kept as the evidence for a later
-#: default (rows up to this many tokens on the reference, longer rows on the kernel), which also
-#: waits on two identical real-27B updates with the kernel, a streamed-against-resident bit test
-#: with it, a padded-batch test of the real module against transformers and a line-by-line
-#: review of the kernels. Measured on
+#: 1.0.5: the kernel is the default on a CUDA GPU at every length, at the rule level where a
+#: model's blocks stream (poros.train.compute). Measured on Qwen3.8-27B, RTX 4090, the
+#: comparison's 1 x 4 rows (mean 316 tokens), path efficient, 30 updates: 7.06 s an update on the
+#: graphed reference, 6.01 s on the kernel; 4 x 1: 4.55 s; relative error about 1.4e-6 of the
+#: fp32 reference at 285 to 2,048 tokens; sequential and efficient bit for bit equal with it; a
+#: line-by-line review of the kernels found no defect. Kept, the
+#: evidence the opt-in rested on, the kernel then at the module level. Measured on
 #: Qwen3.8-27B, RTX 4090, 1 row x 8 micro-batches, deterministic, the kernel at module level
 #: (tree c38d84ff4), 2 to 4 updates each:
 #:   512 tokens, efficient path: reference 13.2 to 14.5 s per update, kernel 16.4 to 16.7 s
@@ -747,8 +761,9 @@ LINEAR_ATTENTION_FIELD = "linear_attention"
 # What a run records (ran_compute's linear_attention_reason).
 LINEAR_ATTENTION_SET = "{mode}: selected by POROS_LINEAR_ATTENTION"
 LINEAR_ATTENTION_SET_FIELD = "{mode}: selected by the linear_attention setting"
-LINEAR_ATTENTION_UNSET = ("reference: linear_attention and POROS_LINEAR_ATTENTION are unset "
-                          "(kernel is opt-in)")
+#: The kernel where nothing asks for a mode, on a CUDA GPU (linear_attention_choice)
+LINEAR_ATTENTION_DEFAULT = ("kernel: the default on a CUDA GPU (fp32, within about 1e-6 of the "
+                            "reference; linear_attention=reference keeps the reference)")
 LINEAR_ATTENTION_NO_CUDA = "reference: the kernel requires a CUDA GPU"
 LINEAR_ATTENTION_WINDOWED_NO_CUDA = "reference: the windowed path requires a CUDA GPU"
 LINEAR_ATTENTION_MOE_ONLY = ("reference: linear_attention and POROS_LINEAR_ATTENTION do not "
@@ -784,8 +799,8 @@ LINEAR_ATTENTION_PATH_RESUME_REFUSED = ("Resume stopped because this kernel chec
                                         "sequential versus efficient or fast.")
 LINEAR_ATTENTION_PATH_RESUME_REMEDY = ("Pass path={ran} (or --path {ran} with a config file) to "
                                        "resume on the recorded path. Or start a new run from "
-                                       "this adapter on the standard implementation with --from "
-                                       "and both linear_attention and POROS_LINEAR_ATTENTION "
+                                       "this adapter on the standard implementation with --from, "
+                                       "linear_attention=reference and POROS_LINEAR_ATTENTION "
                                        "unset.")
 # poros train's resume of a kernel checkpoint with path unset: the path its run trained on
 # (ran_path), taken before the pre-run check (path_reason), and what the check's memory refusal
@@ -794,15 +809,18 @@ LINEAR_ATTENTION_PATH_ADOPTED = ("kept path {path} from the checkpoint because t
                                  "different results on sequential vs efficient or fast")
 LINEAR_ATTENTION_PATH_ADOPTED_FIX = ("Free GPU memory and resume again (this resume keeps "
                                      "{path}, the path the kernel run trained on), or start a "
-                                     "new run from this adapter with --from and "
-                                     "linear_attention and POROS_LINEAR_ATTENTION unset")
+                                     "new run from this adapter with --from, "
+                                     "linear_attention=reference and POROS_LINEAR_ATTENTION "
+                                     "unset")
 # The pre-run check's notes (the plan's warnings) on a dense Qwen3.5 model on a CUDA GPU: the
 # kernel suggested at rows this long with the switch unset, and said to be slower at rows this
 # short where it is set. Notes only: they decide nothing. (The figures: the measurements above
 # LINEAR_ATTENTION_REFERENCE_MAX.)
 LINEAR_ATTENTION_HINT_MIN = 2048
-LINEAR_ATTENTION_HINT_LONG = ("rows this long ran faster in less GPU memory with "
-                              "linear_attention=kernel where measured (off by default)")
+LINEAR_ATTENTION_HINT_LONG = ("rows this long ran faster in less GPU memory with the kernel, "
+                              "the default where measured (linear_attention=reference is set)")
+#: no longer said: at the rule level the kernel measured faster at every length (kept for the
+#: filters that read LINEAR_ATTENTION_HINTS)
 LINEAR_ATTENTION_HINT_SHORT = ("linear_attention=kernel measured slower than the standard "
                                "implementation on rows this short")
 LINEAR_ATTENTION_HINTS = (LINEAR_ATTENTION_HINT_LONG, LINEAR_ATTENTION_HINT_SHORT)
@@ -883,10 +901,8 @@ def linear_attention_hint(cfg: Any, *, model_type: Optional[str], cuda: bool) ->
         return None
     asked = linear_attention_asked(cfg)
     length = getattr(cfg, "max_seq_length", 0) or 0
-    if asked is None and length >= LINEAR_ATTENTION_HINT_MIN:
+    if asked == "reference" and length >= LINEAR_ATTENTION_HINT_MIN:
         return LINEAR_ATTENTION_HINT_LONG
-    if asked == "kernel" and length <= LINEAR_ATTENTION_REFERENCE_MAX:
-        return LINEAR_ATTENTION_HINT_SHORT
     return None
 
 
@@ -912,7 +928,7 @@ def linear_attention_choice(cfg: Any, *, model_type: Optional[str], cuda: bool,
     (``linear_attention_forced``'s value, one of ``LINEAR_ATTENTION_MODES``) as set (the trainer
     probes the card for the kernel and keeps the reference where there is no CUDA GPU or the
     probe refuses), the kernel and the windowed path alike the reference without a CUDA GPU;
-    unset, the reference."""
+    unset, the kernel on a CUDA GPU, else the reference."""
     if model_type in LINEAR_ATTENTION_MOE:
         return LinearAttentionChoice("reference", LINEAR_ATTENTION_MOE_ONLY)
     if model_type not in LINEAR_ATTENTION_DENSE:
@@ -928,4 +944,6 @@ def linear_attention_choice(cfg: Any, *, model_type: Optional[str], cuda: bool,
         by_field = getattr(cfg, LINEAR_ATTENTION_FIELD, None) == forced
         said = LINEAR_ATTENTION_SET_FIELD if by_field else LINEAR_ATTENTION_SET
         return LinearAttentionChoice(forced, said.format(mode=forced), True)
-    return LinearAttentionChoice("reference", LINEAR_ATTENTION_UNSET)
+    if cuda:
+        return LinearAttentionChoice("kernel", LINEAR_ATTENTION_DEFAULT)
+    return LinearAttentionChoice("reference", LINEAR_ATTENTION_NO_CUDA)

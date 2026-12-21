@@ -59,9 +59,13 @@ def export_merged(
                        if (m := _FUSED_EXPERT.match(n))})
     expected = {f"model.layers.{layer}.mlp.adapter.{factor}" for layer in layers
                 for factors in _EXPERT_FACTORS.values() for factor in factors}
+    # the decoder layers' other adapted linears (poros.moe.adapters), each a lora_A and lora_B
+    linears = {k.removesuffix(".lora_A") for k in adapter.keys() - expected
+               if k.endswith(".lora_A")}
+    expected |= {f"{m}.{f}" for m in linears for f in ("lora_A", "lora_B")}
     if not expected <= adapter.keys() or adapter.keys() - expected:
         raise ValueError(
-            f"Adapter does not match {model_name_or_path}'s expert LoRA: missing "
+            f"Adapter does not match {model_name_or_path}'s LoRA: missing "
             f"{sorted(expected - adapter.keys())[:3]}, unexpected "
             f"{sorted(adapter.keys() - expected)[:3]}.")
     # an earlier export in the folder: its own shards (what its index lists), so none of them
@@ -72,8 +76,11 @@ def export_merged(
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         old = set()
     with staged_output(output_dir) as out:
-        _write(src, by_shard, adapter, out, scaling=scaling, dtype=dtype,
-               expert_codec=expert_codec, merge_weight=merge_weight)
+        merged = _write(src, by_shard, adapter, out, scaling=scaling, dtype=dtype,
+                        expert_codec=expert_codec, merge_weight=merge_weight, linears=linears)
+        if merged != linears:  # an adapted linear the checkpoint does not hold: nothing lands
+            raise ValueError(f"Adapter does not match {model_name_or_path}: no weight in its "
+                             f"checkpoint for {sorted(linears - merged)[:3]}.")
     new = set(json.loads(old_index.read_text(encoding="utf-8"))["weight_map"].values())
     for shard in sorted(old - new):
         stale = Path(output_dir, shard)
@@ -95,7 +102,20 @@ def _scale_of(name: str, where: Dict[str, str]) -> Optional[str]:
 
 
 def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: torch.dtype,
-           expert_codec: Optional[str], merge_weight) -> None:
+           expert_codec: Optional[str], merge_weight, linears: frozenset = frozenset()) -> set:
+    """Write the merged checkpoint to ``out``; returns the adapted ``linears`` it merged."""
+    merged: set = set()
+
+    def _linear(name: str, weight: torch.Tensor) -> torch.Tensor:
+        # an adapted non-expert linear: the weight the run saw (decoded, in ``dtype``) plus its
+        # delta, rounded once to the dtype it is written in
+        module = codec.strip_wrapper_prefix(name).removesuffix(".weight")
+        if module not in linears:
+            return weight
+        merged.add(module)
+        return merge_weight(weight.to(dtype), adapter[f"{module}.lora_A"],
+                            adapter[f"{module}.lora_B"], scaling=scaling, dtype=weight.dtype)
+
     # Copy tokenizer/config (drop FP8 quantization_config if merging to BF16)
     cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
     cfg.pop("quantization_config", None)
@@ -158,7 +178,10 @@ def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: to
             or _FUSED_EXPERT.match(n)
             for n in names
         )
-        if not has_expert and not (set(names) & (fp8_names | scales)):  # nothing to merge or decode
+        adapted = any(codec.strip_wrapper_prefix(n).removesuffix(".weight") in linears
+                      for n in names)
+        # nothing to merge or decode
+        if not has_expert and not adapted and not (set(names) & (fp8_names | scales)):
             dst_sh = out / sh
             if not dst_sh.exists():
                 real = os.path.realpath(src / sh)  # a Hub cache file is a relative symlink
@@ -220,12 +243,12 @@ def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: to
                     with safe_open(src / where[scale_name], framework="pt", device="cpu") as g:
                         scale = g.get_tensor(scale_name)
                     w = f.get_tensor(name)
-                    out_sh_tensors[name] = (
+                    out_sh_tensors[name] = _linear(name, (
                         codec.decode_fp8_block128(w, scale, dtype=dtype)
                         if scale_name.endswith("_scale_inv")
-                        else (w.float() * scale.float().reshape(())).to(dtype))
+                        else (w.float() * scale.float().reshape(())).to(dtype)))
                     continue
-                out_sh_tensors[name] = f.get_tensor(name).clone()
+                out_sh_tensors[name] = _linear(name, f.get_tensor(name).clone())
 
         if out_sh_tensors:
             save_file(out_sh_tensors, str(out / sh))
@@ -242,3 +265,4 @@ def _write(src: Path, by_shard, adapter, out: Path, *, scaling: float, dtype: to
         json.dumps({"metadata": {}, "weight_map": new_wm}, indent=2),
         encoding="utf-8",
     )
+    return merged

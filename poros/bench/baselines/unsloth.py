@@ -27,16 +27,6 @@ def _build_script(spec: BenchmarkSpec, model_id: str, precision: str) -> str:
     preamble = build_common_preamble(spec)
     target_modules_repr = repr(spec.lora.target_modules)
 
-    # Map precision to Unsloth's load_in parameter
-    if precision == "nf4":
-        load_in = "load_in_4bit=True"
-    elif precision == "bf16":
-        load_in = "load_in_4bit=False"
-    elif precision == "fp16":
-        load_in = "load_in_4bit=False"
-    else:
-        load_in = "load_in_4bit=True"
-
     # Off unless the spec opts in: a bench YAML is user-supplied input.
     trust_remote_code = bool(spec.trust_remote_code)
 
@@ -61,17 +51,31 @@ def _build_script(spec: BenchmarkSpec, model_id: str, precision: str) -> str:
             torch.cuda.reset_peak_memory_stats()
             torch.cuda.empty_cache()
 
+            requested_dtype = {{"bf16": torch.bfloat16, "fp16": torch.float16}}.get(PRECISION)
             model, tokenizer = FastLanguageModel.from_pretrained(
                 model_name=MODEL_ID,
                 max_seq_length=SEQ_LEN,
-                dtype=None,  # auto-detect
+                dtype=requested_dtype,
                 trust_remote_code=TRUST_REMOTE_CODE,
                 # The same checkpoint as every other arm, quantized on load,
                 # not Unsloth's pre-quantized mirror (its dynamic 4-bit keeps
                 # some layers in 16-bit).
                 use_exact_model_name=True,
-                {load_in},
+                load_in_4bit=PRECISION == "nf4",
             )
+            # Capture the stored base tensors before adapters introduce a second dtype.
+            # Some architectures deliberately retain e.g. float32 normalization layers.
+            base_elements_by_dtype = {{}}
+            for parameter in model.parameters():
+                dtype_name = str(parameter.dtype)
+                base_elements_by_dtype[dtype_name] = (
+                    base_elements_by_dtype.get(dtype_name, 0) + parameter.numel()
+                )
+            if requested_dtype is not None and str(requested_dtype) not in base_elements_by_dtype:
+                raise ValueError(
+                    f"Unsloth loaded no base parameters in requested {{requested_dtype}}: "
+                    f"{{base_elements_by_dtype}}"
+                )
 
             target = TARGET_MODULES
             if target is None:
@@ -173,7 +177,7 @@ def _build_script(spec: BenchmarkSpec, model_id: str, precision: str) -> str:
                 "steps": STEPS,
                 "seq_len": SEQ_LEN,
                 "arch": arch,
-                **_measurements(losses),
+                **_measurements(losses, base_elements_by_dtype=base_elements_by_dtype),
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }}
             print(json.dumps(result))

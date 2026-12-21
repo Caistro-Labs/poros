@@ -4351,6 +4351,146 @@
   }
  },
  {
+  "id": "qwen4-35b-a3b-fp8-rtx4090-nf4-2048-1x4",
+  "key": {
+   "model": "Qwen/Qwen4-35B-A3B-FP8",
+   "quantization": "nf4",
+   "seq_len": 2048,
+   "block_size": null,
+   "batch": 1,
+   "grad_accum": 4,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": null,
+   "selfcheck": false,
+   "entry": "moe",
+   "gpu": "RTX 4090",
+   "path": "efficient",
+   "offload": false,
+   "moe_compute": "fused",
+   "expert_cache": null,
+   "targets": "default"
+  },
+  "host": {
+   "os": "Linux",
+   "harness": "poros agents train",
+   "dataset": "120 agent-trace rows, every one cut at 2,048 tokens or shorter",
+   "note": "--seq-len 2048 path=efficient, 1 row x 4 micro-batches, lora_dropout 0; NF4 experts held in RAM (the default)"
+  },
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 17.157,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/eff2048x4/receipt.json#/peak_vram_allocated_gb"
+   },
+   "peak_vram_reserved": {
+    "value": 22.84,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/eff2048x4/receipt.json#/peak_vram_reserved_gb"
+   },
+   "s_per_step": {
+    "value": 5.447,
+    "unit": "s",
+    "receipt": "docs/validation/int/4090/qwen4/plan/eff2048x4/summary.json#/s_per_step",
+    "method": "the median of updates 2..N (the run's events.jsonl)"
+   }
+  }
+ },
+ {
+  "id": "qwen4-35b-a3b-fp8-rtx4090-nf4-1024-1x4-host-state",
+  "key": {
+   "model": "Qwen/Qwen4-35B-A3B-FP8",
+   "quantization": "nf4",
+   "seq_len": 1024,
+   "block_size": null,
+   "batch": 1,
+   "grad_accum": 4,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": null,
+   "selfcheck": false,
+   "entry": "moe",
+   "gpu": "RTX 4090",
+   "path": "efficient",
+   "offload": false,
+   "moe_compute": "fused",
+   "expert_cache": null,
+   "targets": "default",
+   "state": "host"
+  },
+  "host": {
+   "os": "Linux",
+   "harness": "poros agents train",
+   "dataset": "120 agent-trace rows, every one cut at 1,024 tokens or shorter",
+   "note": "--seq-len 1024, 1 x 4, lora_dropout 0, defaults; the allocator capped at 12 GiB (set_per_process_memory_fraction)"
+  },
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 8.877,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host1x4c12/receipt.json#/peak_vram_allocated_gb"
+   },
+   "peak_vram_reserved": {
+    "value": 11.982,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host1x4c12/receipt.json#/peak_vram_reserved_gb"
+   },
+   "s_per_step": {
+    "value": 4.608,
+    "unit": "s",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host1x4c12/summary.json#/s_per_step",
+    "method": "the median of updates 2..N (the run's events.jsonl)"
+   }
+  }
+ },
+ {
+  "id": "qwen4-35b-a3b-fp8-rtx4090-nf4-1024-4x1-host-state",
+  "key": {
+   "model": "Qwen/Qwen4-35B-A3B-FP8",
+   "quantization": "nf4",
+   "seq_len": 1024,
+   "block_size": null,
+   "batch": 4,
+   "grad_accum": 1,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": null,
+   "selfcheck": false,
+   "entry": "moe",
+   "gpu": "RTX 4090",
+   "path": "efficient",
+   "offload": false,
+   "moe_compute": "fused",
+   "expert_cache": null,
+   "targets": "default",
+   "state": "host"
+  },
+  "host": {
+   "os": "Linux",
+   "harness": "poros agents train",
+   "dataset": "120 agent-trace rows, every one cut at 1,024 tokens or shorter",
+   "note": "--seq-len 1024, 4 x 1, lora_dropout 0, defaults; the allocator capped at 12 GiB (set_per_process_memory_fraction)"
+  },
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 10.683,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host4x1c12/receipt.json#/peak_vram_allocated_gb"
+   },
+   "peak_vram_reserved": {
+    "value": 12.006,
+    "unit": "GiB",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host4x1c12/receipt.json#/peak_vram_reserved_gb"
+   },
+   "s_per_step": {
+    "value": 2.925,
+    "unit": "s",
+    "receipt": "docs/validation/int/4090/qwen4/plan/host4x1c12/summary.json#/s_per_step",
+    "method": "the median of updates 2..N (the run's events.jsonl)"
+   }
+  }
+ },
+ {
   "id": "qwen4-35b-a3b-fp8-rtx4090-nf4-512",
   "key": {
    "model": "Qwen/Qwen4-35B-A3B-FP8",

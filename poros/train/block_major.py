@@ -88,7 +88,7 @@ def _blocks(trainer: "PorosTrainer") -> Optional[Any]:
     """The BlockManager block-major walks: the dense engine's, or the one a ``poros.moe`` model
     streams its dense blocks with; None where no block streams here."""
     if trainer.block_manager is not None:
-        if trainer._sss_source is not None:  # an SSD-store dense model: its own loop
+        if trainer._sss_source is not None and trainer._metal:  # a Mac's SSD store: its own loop
             return None
         return trainer.block_manager
     return trainer._moe_block_manager()
@@ -118,11 +118,23 @@ def rng_for(trainer: "PorosTrainer", micro_batches: int) -> Optional[UpdateRng]:
     if trainer.keyed_rng is not None:
         return trainer.keyed_rng
     try:
-        draws = [block_draws(bm.get_block_modules(b)) for b in range(bm.num_blocks)]
+        draws = _block_draws(trainer, bm)
     except UnknownDraw as exc:
         _give_up(trainer, exc)
         return None
     return SequentialRng(trainer.device, draws, trainer._rng_memo)
+
+
+def _block_draws(trainer: "PorosTrainer", bm: Any) -> List[Any]:
+    """``block_draws`` of every block, walked once a run (the blocks' modules and dropouts stay
+    as they are between updates; 27B: a walk of ~10,000 modules, ~40 ms of host time an update
+    with the GPU idle)."""
+    key = (id(bm), bm.num_blocks, bool(getattr(trainer.model, "training", True)))
+    memo = getattr(trainer, "_block_draws_memo", None)
+    if memo is None or memo[0] != key:
+        draws = [block_draws(bm.get_block_modules(b)) for b in range(bm.num_blocks)]
+        memo = trainer._block_draws_memo = (key, draws)
+    return memo[1]
 
 
 def _give_up(trainer: "PorosTrainer", exc: UnknownDraw) -> None:
@@ -142,9 +154,12 @@ def update(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         from poros.train import visit_major
 
         return visit_major.update(trainer, batches, rng, head_fns)
+    trainer.compute.dense_fits([_shape(b) for b in batches])  # a dense model's kept blocks
     try:
         with _moe_scope(trainer, batches) as is_moe, _hf_checkpointing_off(trainer.model):
             losses = _drive(trainer, batches, rng, head_fns, is_moe)
+            if not is_moe:  # a dense model's: what stays on the GPU (poros.train.compute)
+                trainer.compute.dense_update([_shape(b) for b in batches])
     except UnknownDraw as exc:
         rng.rewind()
         _land_head_upload(trainer)
@@ -158,6 +173,37 @@ def update(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     rng.finish()
     trainer._ran_loop(block_major=True)
     return losses
+
+
+def _accumulate(params: List[torch.Tensor], grads: Any) -> None:
+    """Each gradient into its parameter's ``.grad``: the first one taken as it is, later ones
+    added in place, the adds of matching dtype and device in one ``_foreach_add_`` (the same
+    elementwise add as ``add_``: one launch for a block's adapters instead of one each)."""
+    into: List[torch.Tensor] = []
+    adds: List[torch.Tensor] = []
+    for param, grad in zip(params, grads):
+        if grad is None:
+            continue
+        grad = grad.detach()
+        if param.grad is None:
+            param.grad = grad
+        elif param.grad.dtype == grad.dtype and param.grad.device == grad.device:
+            into.append(param.grad)
+            adds.append(grad)
+        else:
+            param.grad.add_(grad)
+    if into:
+        torch._foreach_add_(into, adds)
+
+
+def _keeping() -> Any:
+    """A block's rematerialization, whose backward follows at once: its linear-attention kernel
+    calls keep their last window's forward for that backward (poros.core.linear_attention
+    .keeping_forward; the same values, less work). Nothing where that module is not loaded."""
+    import sys
+
+    la = sys.modules.get("poros.core.linear_attention")
+    return la.keeping_forward() if la is not None else contextlib.nullcontext()
 
 
 def _land_head_upload(trainer: "PorosTrainer") -> None:
@@ -181,7 +227,11 @@ def _hf_checkpointing_off(model: Any) -> Iterator[None]:
     activations of its layers for one micro-batch (block_size 1: one layer's). Kept on, the
     efficient path ran 26-30% slower at 7B and 32B
     (docs/validation/block-major-dropout/). Restored afterwards."""
-    flipped = [m for m in model.modules() if getattr(m, "gradient_checkpointing", False) is True]
+    mods = model.__dict__.get("_poros_gc_modules")  # the modules that have the flag, found once
+    if mods is None:
+        mods = model._poros_gc_modules = [m for m in model.modules()
+                                          if hasattr(m, "gradient_checkpointing")]
+    flipped = [m for m in mods if getattr(m, "gradient_checkpointing", False) is True]
     for m in flipped:
         m.gradient_checkpointing = False
     try:
@@ -201,6 +251,8 @@ def _moe_scope(trainer: "PorosTrainer", batches: List[Batch]) -> Iterator[bool]:
     micro-batch order. The head is the model's own HF loss, what its sequential loop runs."""
     if trainer.block_manager is not None:
         yield False
+        if trainer._sss_source is not None:  # a dense model's SSD store: one schedule an update
+            trainer._sss_after_pass()
         return
     from poros.moe.modules import ManagedMoeBlock
     from poros.moe.store import EXPERT_DQ_CACHE
@@ -233,8 +285,11 @@ def _moe_scope(trainer: "PorosTrainer", batches: List[Batch]) -> Iterator[bool]:
     for m in managed:
         m.remat_slots = len(batches)
     EXPERT_DQ_CACHE.enabled = True
+    from poros.moe.qwen4 import layer_graphs
+
     try:
-        yield True
+        with layer_graphs.scope(trainer, bm, shapes):
+            yield True
     finally:
         EXPERT_DQ_CACHE.enabled = False
         EXPERT_DQ_CACHE.clear()
@@ -256,6 +311,91 @@ def _moe_scope(trainer: "PorosTrainer", batches: List[Batch]) -> Iterator[bool]:
         # experts are copied host->device again on every pass (py-spy: ~25% of a Qwen3-30B-A3B
         # update). Decides when bytes move, never which.
         trainer.compute.cache_after_update(model, shapes)
+
+
+def _overlaps_backward(trainer: "PorosTrainer", G: int, is_moe: bool) -> bool:
+    """Whether the backward runs a block's rematerialization while the block after it runs its
+    ``autograd.grad`` (``_backward_overlapped``): one micro-batch of a MoE model on CUDA, with no
+    dropout (nothing random in either), ``POROS_BACKWARD_OVERLAP`` not 0."""
+    import os
+
+    from poros.moe.qwen4 import layer_graphs
+
+    # a Qwen4 layer's backward through its graphs is a short host walk: nothing to hide
+    return (G == 1 and is_moe and trainer.device.type == "cuda" and not layer_graphs.active()
+            and not float(getattr(trainer.config, "lora_dropout", 0.0) or 0.0)
+            and not getattr(trainer.model, "poros_visits", False)
+            and os.environ.get("POROS_BACKWARD_OVERLAP", "1").strip() != "0")
+
+
+def _backward_overlapped(trainer, bm, num_blocks, boundary, attn, pos, grad_hidden, rng, _load,
+                         _dec, _pace, offl, pending, host_b, cache_scope) -> None:
+    """The backward of one micro-batch, a block's ``autograd.grad`` on a worker thread while the
+    host rematerializes the block before it: the same ops on the same inputs (a block's
+    rematerialization reads only its saved input and weights, never the block after it's
+    gradient), queued from two threads on the same stream, so each kernel reads what it read
+    before and writes the same bits; the gradients are taken, accumulated and the block released
+    in block order, as before. A block's backward is the host's longest work, a Python-heavy
+    walk of its graph, and the rematerialization the next longest: one hides most of the other.
+    When work is queued changes, never what or in which order it reads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = getattr(trainer, "_backward_pool", None)
+    if pool is None:
+        pool = trainer._backward_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="poros-backward")
+    dev = trainer.device
+
+    def grad(out, inputs, grad_out):
+        if dev.type == "cuda":
+            torch.cuda.set_device(dev)
+        return torch.autograd.grad(out, inputs, grad_outputs=grad_out, retain_graph=False,
+                                   create_graph=False, allow_unused=True)
+
+    prev = None  # (future, block id, its trainable params)
+
+    def finish(item) -> None:
+        future, block_id, params = item
+        try:
+            grads = future.result()
+            grad_hidden[0] = grads[0]
+            _accumulate(params, grads[1:])
+            del grads
+            boundary[0].pop()  # this block's input is consumed
+            moe_batch(trainer).layer_done(bm.get_block_modules(block_id), -1)
+        finally:
+            moe_batch(trainer).end_backward(bm.get_block_modules(block_id))
+            bm.release_block(block_id)
+        _pace()
+
+    try:
+        for block_id in reversed(range(num_blocks)):
+            params = _collect_block_trainable_params(trainer, block_id)
+            _load(block_id, block_id - 1 if block_id > 0 else None)
+            if offl is not None:
+                if block_id in pending[0]:
+                    boundary[0][block_id] = offl.ready(pending[0].pop(block_id))
+                if block_id - 1 in host_b[0]:  # one block ahead, on its own stream
+                    pending[0][block_id - 1] = offl.fetch(host_b[0].pop(block_id - 1))
+            with cache_scope():
+                moe_batch(trainer).backward(bm.get_block_modules(block_id), grad_hidden)
+                trainer._record_remat_event("bm_backward", block_id)
+                rng.set(0, block_id)  # the masks its forward drew
+                with torch.enable_grad(), trainer._remat_scope(block_id):
+                    remat_input = boundary[0][block_id].detach().requires_grad_(True)
+                    remat_output = trainer._forward_block_layers(
+                        block_id, remat_input, attn[0], pos[0], checkpoint=False,
+                        dec=_dec(0, remat_input),
+                    )
+            if prev is not None:  # the block after this one: its gradient is this one's input
+                item, prev = prev, None
+                finish(item)
+            prev = (pool.submit(grad, remat_output, [remat_input, *params], grad_hidden[0]),
+                    block_id, params)
+            del remat_output, remat_input
+    finally:
+        if prev is not None:
+            finish(prev)
 
 
 def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
@@ -368,6 +508,8 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
                 if visit is not None:
                     with torch.no_grad():
                         visit.finish()
+                if is_moe:  # the next block's experts start crossing while this one computes
+                    moe_batch(trainer).layer_done(bm.get_block_modules(block_id), +1)
         finally:
             # keep the last block: the backward starts with it (unless the head is offloaded:
             # then it makes room for the head's weight)
@@ -420,13 +562,22 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     # left none of this update's)
     trainer._adapter_grads_began = True
     pending: List[Dict[int, torch.Tensor]] = [dict() for _ in range(G)]
+    if _overlaps_backward(trainer, G, is_moe):
+        _backward_overlapped(trainer, bm, num_blocks, boundary, attn, pos, grad_hidden, rng,
+                             _load, _dec, _pace, offl, pending, host_b, cache_scope)
+        num_blocks = 0  # every block's backward ran there
     for block_id in reversed(range(num_blocks)):
         trainable_params = _collect_block_trainable_params(trainer, block_id)
         _load(block_id, block_id - 1 if block_id > 0 else None)
         if offl is not None:
+            # every micro-batch's input made ready before the next block's fetches are queued:
+            # ready() waits for all the copy stream holds, so interleaved, micro-batch g's wait
+            # took in the next block's fetches of 0..g-1 too, behind that block's weights on the
+            # copy engine (2k rows: ~16 ms with the GPU idle, every streamed block)
             for g in range(G):
                 if block_id in pending[g]:
                     boundary[g][block_id] = offl.ready(pending[g].pop(block_id))
+            for g in range(G):
                 if block_id - 1 in host_b[g]:  # one block ahead, on its own stream
                     pending[g][block_id - 1] = offl.fetch(host_b[g].pop(block_id - 1))
         try:
@@ -436,7 +587,7 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
                 for g in range(G):
                     trainer._record_remat_event("bm_backward", block_id)
                     rng.set(g, block_id)  # the masks its forward drew
-                    with torch.enable_grad(), trainer._remat_scope(block_id):
+                    with torch.enable_grad(), trainer._remat_scope(block_id), _keeping():
                         remat_input = boundary[g][block_id].detach().requires_grad_(True)
                         remat_output = trainer._forward_block_layers(
                             block_id, remat_input, attn[g], pos[g], checkpoint=False,
@@ -451,15 +602,11 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
                         allow_unused=True,
                     )
                     grad_hidden[g] = grads[0]
-                    for param, grad in zip(trainable_params, grads[1:]):
-                        if grad is None:
-                            continue
-                        if param.grad is None:
-                            param.grad = grad.detach()
-                        else:
-                            param.grad.add_(grad.detach())
+                    _accumulate(trainable_params, grads[1:])
                     del remat_output, remat_input, grads
                     boundary[g].pop()  # this block's input is consumed
+                if is_moe:
+                    moe_batch(trainer).layer_done(bm.get_block_modules(block_id), -1)
         finally:
             if is_moe:
                 moe_batch(trainer).end_backward(bm.get_block_modules(block_id))

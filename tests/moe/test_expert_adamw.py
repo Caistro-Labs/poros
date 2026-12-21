@@ -288,7 +288,7 @@ def _a_cuda_hosts_planner(monkeypatch):
 
 
 def test_a_moe_run_updates_its_expert_adapters_with_expert_adamw(checkpoint, tmp_path):
-    trainer = _trainer(checkpoint, tmp_path)
+    trainer = _trainer(checkpoint, tmp_path, lora_target_modules="experts")  # bf16 alone
     assert isinstance(trainer.optimizer, ExpertAdamW)
     assert all(p.dtype == torch.bfloat16 for p in trainer.trainable_parameters)
     trainer.train(_loader())
@@ -306,7 +306,7 @@ def test_a_resume_in_the_middle_is_the_uninterrupted_run_remainder_and_all(check
     """With dropout on (the default), saved at update 2 of 4: weights, remainder, both moments
     and the step equal, bit for bit."""
     knobs = dict(max_steps=4, gradient_accumulation_steps=2, learning_rate=1e-3,
-                 warmup_steps=0)
+                 warmup_steps=0, lora_target_modules="experts")  # bf16 alone
     full = _trainer(checkpoint, tmp_path, save_steps=2, **knobs)
     full.train(_loader(n=3))
     said = json.loads((tmp_path / "checkpoint-2" / RULE_FILE).read_text())
@@ -501,7 +501,7 @@ def test_the_disk_estimate_of_a_moe_checkpoint_is_its_real_state(checkpoint, tmp
     tiny model's trained adapters plus exp_avg, exp_avg_sq and remainder, in bytes."""
     from poros.preflight.disk import checkpoint_parts
 
-    trainer = _trainer(checkpoint, tmp_path, max_steps=1)
+    trainer = _trainer(checkpoint, tmp_path, max_steps=1, lora_target_modules="experts")
     trainer.train(_loader())
     weights = sum(p.numel() * p.element_size() for p in trainer.trainable_parameters)
     state = sum(v.numel() * v.element_size() for s in trainer.optimizer.state.values()
@@ -509,8 +509,8 @@ def test_the_disk_estimate_of_a_moe_checkpoint_is_its_real_state(checkpoint, tmp
     config = json.loads((checkpoint / "config.json").read_text())
     one, adapter = checkpoint_parts(trainer.config, config)
     assert state == 3 * weights  # two moments and the remainder, each the weights' size
-    # the estimate is the experts' exact bytes plus its fp32 allowance for other LoRA (the
-    # MoE path trains none: it errs high, as the warning means to), 12 bytes a weight of it
+    # the estimate is the experts' exact bytes plus the fp32 LoRA of the other linears the run
+    # adapts (none here: lora_target_modules experts), 12 bytes a weight of it
     assert adapter >= weights and one >= weights + state
     assert one - (weights + state) == 3 * (adapter - weights)
 

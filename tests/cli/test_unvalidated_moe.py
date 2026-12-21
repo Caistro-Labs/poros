@@ -123,7 +123,7 @@ def test_the_plan_and_the_fit_size_it_as_the_moe_run_it_is(home, capsys, monkeyp
     monkeypatch.setattr(poros.core.env, "host_ram_free", lambda: 20.0)
     code, obj = say(["train", str(model), "--data", "notes.jsonl", "--steps", "3"], home, capsys)
     assert code == 2 and obj["questions"][0]["id"] == "wont_fit", obj
-    assert "store: ssd keeps the experts" in obj["questions"][0]["prompt"]
+    assert "store: ssd keeps the frozen weights" in obj["questions"][0]["prompt"]
 
 
 def test_prove_still_refuses_it(home, capsys):

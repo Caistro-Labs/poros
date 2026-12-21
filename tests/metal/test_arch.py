@@ -116,7 +116,8 @@ def test_off_a_mac_it_says_layout_and_no_plan(home, capsys):
     assert code == 0 and out["schema"] == "poros.arch.v1" and out["status"] == "validated"
     assert (out["layers"]["path"], out["layers"]["count"]) == ("model.layers", 48)
     assert out["experts"] == {"per_layer": 256, "per_token": 8} and out["head"]["tied"] is False
-    assert out["memory"]["adapter_at_rank_16_gib"] == pytest.approx(3.375, abs=0.01)
+    # the experts' 3.375 GiB and, since 1.0.5, a CUDA run's default layer adapters (fp32)
+    assert out["memory"]["adapter_at_rank_16_gib"] == pytest.approx(3.532, abs=0.01)
     assert out["disk"]["pack_gib"] == pytest.approx(67.2, abs=0.1)
     assert out["disk"]["by_range"] is False
     assert "fits_here" not in out and out["cannot_place"] == []

@@ -413,7 +413,8 @@ def test_a_visit_s_backward_decodes_its_experts_once(monkeypatch, streamed):
     forward = count["n"]
     loss.backward()
     assert forward > 0 and count["n"] - forward == forward
-    assert not EXPERT_DQ_CACHE.enabled and not EXPERT_DQ_CACHE._store
+    assert (not EXPERT_DQ_CACHE.enabled and not EXPERT_DQ_CACHE._store
+            and not EXPERT_DQ_CACHE._whole)
 
 
 @pytest.mark.parametrize("reuse", [True, False])
@@ -430,7 +431,8 @@ def test_the_shared_decode_is_gone_before_the_attention_s_backward(reuse):
     def watch(module, args, out):
         first = out[0] if isinstance(out, tuple) else out
         if torch.is_grad_enabled() and first.requires_grad:
-            first.register_hook(lambda grad: held.append(len(EXPERT_DQ_CACHE._store)))
+            first.register_hook(lambda grad: held.append(
+                len(EXPERT_DQ_CACHE._store) + len(EXPERT_DQ_CACHE._whole)))
 
     for layer in m.model.layers:
         layer.self_attn.register_forward_hook(watch)

@@ -85,19 +85,24 @@ def moved_store_note(recorded: Any, default: Any) -> str:
 
 
 def _a_store_of(path: str, model: str) -> bool:
-    """A committed ``.sss`` of ``model``'s experts at ``path`` (a directory, or the file):
-    its index and header read, its meta names the model. Read only; nothing is created."""
+    """A committed ``.sss`` of ``model``'s experts, or of a dense model's layers, at ``path`` (a
+    directory, or the file): its index and header read, its meta names the model. Read only;
+    nothing is created."""
     try:
         from poros.moe.load import sss_file_path
         from poros.sss import SssFile, SssFormatError
+        from poros.sss.dense import dense_file_path
     except ImportError:  # no torch: no store is read here
         return False
-    try:
-        with SssFile.open(sss_file_path(path, model)) as f:
-            return (f.meta.get("kind") == "poros.moe.expert_slabs"
-                    and f.meta.get("model_id") == model)
-    except (SssFormatError, OSError):
-        return False
+    for file, kind in ((sss_file_path(path, model), "poros.moe.expert_slabs"),
+                       (dense_file_path(path, model), "poros.dense.layers")):
+        try:
+            with SssFile.open(file) as f:
+                if f.meta.get("kind") == kind and f.meta.get("model_id") == model:
+                    return True
+        except (SssFormatError, OSError):
+            continue
+    return False
 
 
 def recorded_store(fields: dict, given: Collection[str] = (),

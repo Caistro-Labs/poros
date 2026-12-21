@@ -102,6 +102,12 @@ class BlockManager:
         # Maps block_id -> full parameter name -> CPU tensor.
         self._cpu_weight_store: Dict[int, Dict[str, torch.Tensor]] = {}
 
+        # store: ssd (poros.sss.dense): the frozen layers' bytes on an SSD, read a layer's slab
+        # at a time; None: every block's host copy is in _cpu_weight_store.
+        self.ssd_store: Optional[Any] = None
+        # store: ssd: blocks whose disk reads a read-ahead load started, by the stream it named
+        self._read_ahead: Dict[int, Any] = {}
+
         # Transfer metrics: total host-to-device bytes / copy calls issued by
         # block loads.
         self.h2d_bytes_total: int = 0
@@ -118,6 +124,16 @@ class BlockManager:
             self.num_blocks,
             block_size,
         )
+
+    def attach_store(self, store: Any) -> None:
+        """Read the frozen tensors ``store`` holds (``poros.sss.dense.DenseStore``) from it, a
+        layer's slab at a time, instead of from host copies. Every tensor it holds must be one
+        this manager streams."""
+        managed = {id(p) for b in self.blocks for p in self.get_block_parameters(b.block_id)}
+        stray = store.bound() - managed
+        if stray:
+            raise RuntimeError(f"{len(stray)} tensors of the SSD store are not in a streamed block")
+        self.ssd_store = store
 
     @property
     def pin_memory_enabled(self) -> bool:
@@ -350,6 +366,8 @@ class BlockManager:
         block_id: int,
         device: torch.device = torch.device("cuda:0"),
         stream: Optional[torch.cuda.Stream] = None,
+        *,
+        dtype: Optional[torch.dtype] = None,
     ) -> None:
         """Load a frozen block to ``device`` for forward-only or frozen-gradient use.
 
@@ -362,8 +380,32 @@ class BlockManager:
         once prefetch and compute actually overlap.
 
         INV-2: This is the cross-stream safety invariant. Do not remove the
-        record_stream call.
+        record_stream call. An optional ``dtype`` casts the floating-point device copies; the
+        frozen host weights keep their dtype and storage.
+
+        With the SSD store (``attach_store``), a load on ``stream`` (read-ahead) only starts the
+        block's disk reads and returns: the caller queues the current block's compute instead
+        of waiting on the disk. The load that asks for the block (no ``stream``) then copies it
+        on that stream, and the current stream waits for the copy. The same bytes, later.
         """
+        if self.ssd_store is not None and stream is not None:
+            keys = self._unread_slabs(block_id, device)
+            if keys:
+                self.ssd_store.prefetch(keys)
+                self._read_ahead[block_id] = stream
+                return
+        ahead = self._read_ahead.pop(block_id, None) if stream is None else None
+        if ahead is not None and device.type == "cuda" and torch.cuda.is_available():
+            self._copy_block(block_id, device, ahead, dtype)  # asked for: copied on its stream
+            torch.cuda.current_stream(device).wait_stream(ahead)
+            return
+        self._copy_block(block_id, device, stream, dtype)
+
+    def _copy_block(self, block_id: int, device: torch.device,
+                    stream: Optional[torch.cuda.Stream],
+                    dtype: Optional[torch.dtype] = None) -> None:
+        """``load_block_for_inference``'s copy: every frozen tensor of the block not on
+        ``device`` yet, on ``stream`` where it is a CUDA stream (INV-2)."""
         block_store = self._cpu_weight_store.get(block_id, {})
         use_non_blocking = self._pin_memory_enabled and device.type == "cuda"
         use_stream_ctx = (
@@ -376,14 +418,37 @@ class BlockManager:
             torch.cuda.default_stream(device) if use_stream_ctx else None
         )
 
+        store = self.ssd_store
+        slabs: Dict[Any, torch.Tensor] = {}  # store: ssd: this block's layer slabs, read once
         with ctx:
-            for full_name, param in self.get_block_named_parameters(block_id):
+            named = list(self.get_block_named_parameters(block_id))
+            spanned = (self._copy_spans(named, block_store, device, use_non_blocking,
+                                        default_stream)
+                       if store is None and dtype is None and use_non_blocking else set())
+            for full_name, param in named:
                 already_loaded = (
                     param.data.numel() > 0 and param.data.device == device
+                    and (dtype is None or not param.is_floating_point() or param.dtype == dtype)
                 )
-                if not already_loaded and full_name in block_store:
+                view = store.view(param) if store is not None and not already_loaded else None
+                if view is not None:
+                    slab = slabs.get(view.key)
+                    if slab is None:
+                        slab = slabs[view.key] = store.read(view.key, device)
+                        if device.type == "cuda":
+                            self.h2d_bytes_total += slab.numel()
+                            self.h2d_copy_count += 1
+                        if default_stream is not None:
+                            slab.record_stream(default_stream)  # INV-2: the slab its views share
+                    param.data = view.of(slab)
+                    if dtype is not None and param.is_floating_point():
+                        param.data = param.data.to(dtype)
+                elif not already_loaded and full_name in block_store and id(param) not in spanned:
                     src = block_store[full_name]
-                    new_tensor = src.to(device, non_blocking=use_non_blocking)
+                    new_tensor = src.to(
+                        device, dtype=dtype if src.is_floating_point() else None,
+                        non_blocking=use_non_blocking,
+                    )
                     if device.type == "cuda":
                         self.h2d_bytes_total += (
                             src.numel() * src.element_size()
@@ -400,11 +465,71 @@ class BlockManager:
 
         self.blocks[block_id].is_frozen = True
 
+    def _copy_spans(self, named, block_store, device, non_blocking, default_stream) -> set:
+        """Copy a block's page-locked host tensors that lie back to back in one host storage
+        (``PinnedArena`` carves a block's tensors one after another, ``ALIGN`` apart) with one copy
+        per run into one device buffer, each parameter a view of its bytes: a block's dozen
+        weights cross in one or two copies instead of a dozen, each with its own allocation and
+        stream record. The same bytes land; only how many copies carry them changes. Returns the
+        ids of the parameters loaded here (the rest go one by one)."""
+        items = []
+        for full_name, param in named:
+            src = block_store.get(full_name)
+            if (src is None or (param.data.numel() > 0 and param.data.device == device)
+                    or src.numel() == 0 or not src.is_contiguous() or not src.is_pinned()):
+                continue
+            items.append((src.data_ptr(), src, param))
+        items.sort(key=lambda it: it[0])
+        runs: List[List[Any]] = []
+        end = storage = None
+        for ptr, src, param in items:
+            here = src.untyped_storage().data_ptr()
+            if (runs and here == storage and 0 <= ptr - end < PinnedArena.ALIGN
+                    and (ptr - runs[-1][0][0]) % src.element_size() == 0):
+                runs[-1].append((ptr, src, param))
+            else:
+                runs.append([(ptr, src, param)])
+            end, storage = ptr + src.numel() * src.element_size(), here
+        done: set = set()
+        for run in runs:
+            if len(run) < 2:
+                continue
+            start, first = run[0][0], run[0][1]
+            last_ptr, last = run[-1][0], run[-1][1]
+            total = last_ptr + last.numel() * last.element_size() - start
+            storage = first.untyped_storage()
+            host = torch.empty(0, dtype=torch.uint8).set_(
+                storage, start - storage.data_ptr(), (total,))
+            buf = torch.empty(total, dtype=torch.uint8, device=device)
+            buf.copy_(host, non_blocking=non_blocking)
+            if default_stream is not None:
+                buf.record_stream(default_stream)  # INV-2: the buffer every view shares
+            for ptr, src, param in run:
+                n = src.numel() * src.element_size()
+                param.data = buf[ptr - start:ptr - start + n].view(src.dtype).view(src.shape)
+                done.add(id(param))
+                if device.type == "cuda":
+                    self.h2d_bytes_total += n
+            if device.type == "cuda":
+                self.h2d_copy_count += 1
+        return done
+
+    def _unread_slabs(self, block_id: int, device: torch.device) -> List[Any]:
+        """The SSD store's slabs of ``block_id`` not on ``device`` yet, in layer order."""
+        keys: List[Any] = []
+        for _, param in self.get_block_named_parameters(block_id):
+            if param.data.numel() > 0 and param.data.device == device:
+                continue
+            view = self.ssd_store.view(param)
+            if view is not None and view.key not in keys:
+                keys.append(view.key)
+        return keys
+
     # ------------------------------------------------------------------
     # Release
     # ------------------------------------------------------------------
 
-    def keep_resident(self, block_ids: List[int], device: torch.device) -> None:
+    def keep_resident(self, block_ids: List[int], device: torch.device) -> int:
         """Keep ``block_ids`` on ``device`` for good, with no host copy.
 
         The device tensors are the block's only store: later loads find them
@@ -412,21 +537,53 @@ class BlockManager:
         H2D traffic and where the bytes live change, never a value. A block a
         loader left on the device stays as it is; one still in host RAM moves
         up, and its host copy is dropped (memory carved from a shared slab
-        returns only once the slab's other tensors go too).
+        returns only once the slab's other tensors go too). A block whose copy
+        runs out of device memory stays streamed, as it was, and so do the ones
+        after it. Returns the blocks kept.
         """
         resident = getattr(self, "resident_block_ids", set())
+        kept = 0
         for block_id in block_ids:
-            store = self._cpu_weight_store.pop(int(block_id), {})
-            for full_name, param in self.get_block_named_parameters(block_id):
-                src = param.data if param.data.numel() > 0 else store.get(full_name)
-                if src is not None and src.device != device:
-                    param.data = src.to(device)
+            if self.ssd_store is not None:  # read from the SSD store once, kept from then on
+                self.load_block_for_inference(block_id, device)
+            store = self._cpu_weight_store.get(int(block_id), {})
+            moves = []
+            try:  # every copy made before any is taken: a block moves whole or not at all
+                for full_name, param in self.get_block_named_parameters(block_id):
+                    src = param.data if param.data.numel() > 0 else store.get(full_name)
+                    if src is not None and (src is not param.data or src.device != device):
+                        moves.append((param, src.to(device)))
+            except torch.OutOfMemoryError:
+                del moves
+                break
+            for param, copy in moves:
+                param.data = copy
+            for _, param in self.get_block_named_parameters(block_id):
                 param.requires_grad = False
+            self._cpu_weight_store.pop(int(block_id), None)
             self.blocks[block_id].is_frozen = True
             resident.add(int(block_id))
+            kept += 1
         self.resident_block_ids = resident
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+        return kept
+
+    def stream_again(self, block_ids: List[int]) -> int:
+        """Blocks ``keep_resident`` kept are streamed again: each gets its host copy back and
+        leaves the device, so later loads copy it up as before (the same values; only where the
+        bytes live changes). Returns the device bytes freed."""
+        resident = getattr(self, "resident_block_ids", set())
+        freed = 0
+        for block_id in map(int, block_ids):
+            if block_id not in resident:
+                continue
+            freed += sum(p.data.numel() * p.data.element_size()
+                         for _, p in self.get_block_named_parameters(block_id)
+                         if p.data.device.type != "cpu")
+            resident.discard(block_id)
+            self._offload_block(block_id, copy_back=True)
+        return freed
 
     def release_block(self, block_id: int) -> None:
         """Release a frozen block from device memory without copying back."""

@@ -116,7 +116,7 @@ class Recipe:
         rest = []
         for k, v in self.settings.items():
             v = str(v).lower() if isinstance(v, bool) else _num(v) if isinstance(v, float) \
-                else str(v)
+                else ",".join(v) if isinstance(v, list) else str(v)
             # on a Mac --store names a folder for the weights: the store goes as store=
             if k in FLAGS and not (k == "store" and sys.platform == "darwin"):
                 out += [FLAGS[k], v]
@@ -183,6 +183,12 @@ _TABLES_OUT = {"offload_embeddings_and_head": True}
 # A MoE model streams per expert: it has no block, and its path refuses one it is told
 # (poros.preflight.start.moe_settings_refusal), so a MoE recipe says none.
 _CUDA_MOE = {k: v for k, v in _CUDA.items() if k != "block_size"}
+# Its certified runs trained the experts alone (before 1.0.5's default adapted the other layers
+# too): the recipes say so until they are certified again with the new default.
+_CUDA_MOE["lora_target_modules"] = "experts"
+# Their certified runs held one layer of experts on the GPU: an unset path grows the expert cache
+# into what the card leaves (expert_cache_grows_unset), which their memory figures never measured.
+_ONE_LAYER = {"path": "efficient"}
 _MAC = {**_FIT, "block_size": 1, "gradient_accumulation_steps": 1, "learning_rate": 2e-5}
 _SFT, _MOE = {"learning_rate": 2e-4, "num_epochs": 1}, "Qwen/Qwen3-30B-A3B-Instruct-2507"
 BY = "Caistro Labs"
@@ -241,7 +247,8 @@ DEFINED = [
            "Qwen/Qwen2.5-72B-Instruct", "chats", "sft",
            {"max_seq_length": 512, **_CUDA, **_SFT, "path": "fast", **_TABLES_OUT}, use="big"),
     Recipe("moe-30b", "MoE, experts in RAM", BY, "a 30B mixture of experts, its experts in RAM",
-           _MOE, "chats", "sft", {"max_seq_length": 512, **_CUDA_MOE, **_SFT}, use="big"),
+           _MOE, "chats", "sft", {"max_seq_length": 512, **_CUDA_MOE, **_SFT, **_ONE_LAYER},
+           use="big"),
     # The GPU expert cache is pinned: unset, path fast grows it to the card, so no run's memory
     # would speak for another's. 10.5 GiB is at or just below the 10.943 GiB the fast path sized
     # it to in the RTX 4090's formal runs of this setup at 5d75e31a (SSD store, fast + 4G host
@@ -256,7 +263,7 @@ DEFINED = [
            "the 30B mixture of experts from an SSD, at rank 8 and short rows",
            _MOE, "chats", "sft",
            {"max_seq_length": 256, **_CUDA_MOE, "lora_rank": 8, "lora_alpha": 16, **_SFT,
-            "store": "ssd"}, use="big"),
+            "store": "ssd", **_ONE_LAYER}, use="big"),
     Recipe("mac-72b", "72B on a Mac", BY, "the 72B on a Mac, a layer at a time",
            "Qwen/Qwen2.5-72B-Instruct", "chats", "sft",
            {"max_seq_length": 128, **_MAC, "num_epochs": 1},

@@ -24,6 +24,7 @@ the receipts are the engine's.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import time
@@ -65,17 +66,59 @@ UPDATE_BROKEN_FIX = "Repeat all forward_backward() calls for this update, then c
 
 
 def token_logprobs(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
-    """``[B, T]`` log p(target_token), computed in float32 one row at a time
-    so the ``[B, T, vocab]`` float copy never exists at once. 0 on padding."""
+    """``[B, T]`` log p(target_token), computed in float32 a chunk of positions at a time
+    (``_TokenLogprobs``), so no ``[T, vocab]`` float buffer exists at once. 0 on padding."""
     t = batch.tensors(logits.device)
-    target, mask = t["target"], t["mask"]
-    rows = [
-        -torch.nn.functional.cross_entropy(
-            logits[i].float(), target[i], reduction="none"
-        )
-        for i in range(logits.shape[0])
-    ]
-    return torch.stack(rows) * mask
+    return _TokenLogprobs.apply(logits, t["target"]) * t["mask"]
+
+
+#: Bytes of one chunk's float32 log-softmax in ``_TokenLogprobs`` (256 positions at a 256K vocab).
+LOGPROB_CHUNK_BYTES = 256 * 2**20
+
+
+def _logprob_chunks(logits: torch.Tensor) -> Iterator[Tuple[int, slice]]:
+    """``(row, positions)`` chunks of ``logits``: ``LOGPROB_CHUNK_BYTES`` of float32 at most, and
+    a quarter of a row at most, so a chunk's few float32 buffers never outweigh one row's."""
+    rows, length, vocab = logits.shape
+    step = max(1, min(LOGPROB_CHUNK_BYTES // (4 * vocab), -(-length // 4)))
+    for i in range(rows):
+        for a in range(0, length, step):
+            yield i, slice(a, a + step)
+
+
+def _chunk_logprobs(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return -torch.nn.functional.cross_entropy(logits.float(), target, reduction="none")
+
+
+class _TokenLogprobs(torch.autograd.Function):
+    """``-cross_entropy(logits[i].float(), target[i])`` of each row, a chunk of positions at a
+    time: each position's log-softmax is its own, so a chunk's are the whole row's bits. It
+    keeps the logits as they came, not their float32 log-softmax, and its backward takes each
+    chunk's gradient through the same ops again, cast to the logits' dtype as the float copy's
+    backward casts it. A row of T positions held 3 float32 [T, vocab] buffers at once (2,048
+    positions at a 248K vocab: 5.7 GiB); now the logits' gradient, in their dtype, and a
+    chunk's float32 ones."""
+
+    @staticmethod
+    def forward(ctx, logits, target):
+        out = torch.empty(logits.shape[:2], dtype=torch.float32, device=logits.device)
+        for i, c in _logprob_chunks(logits):
+            out[i, c] = _chunk_logprobs(logits[i, c], target[i, c])
+        ctx.save_for_backward(logits, target)
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        logits, target = ctx.saved_tensors
+        rows = logits.shape[0]
+        # several rows: each row's gradient was added to the others' zeros (a -0.0 became 0.0)
+        grad = torch.zeros_like(logits) if rows > 1 else torch.empty_like(logits)
+        for i, c in _logprob_chunks(logits):
+            with torch.enable_grad():
+                x = logits[i, c].detach().requires_grad_()
+                (gx,) = torch.autograd.grad(_chunk_logprobs(x, target[i, c]), x, g[i, c])
+            grad[i, c] = gx if rows == 1 else grad[i, c] + gx
+        return grad, None
 
 
 def chunked_head(engine: Any) -> bool:
@@ -97,15 +140,22 @@ def _cap(engine: Any) -> Optional[float]:
 
 
 def _head_inputs(engine: Any, rows: torch.Tensor, *,
-                 normed: bool) -> Tuple[torch.Tensor, torch.Tensor, bool]:
+                 normed: bool) -> Tuple[torch.Tensor, torch.Tensor, Any]:
     """The chunked head's inputs for ``rows`` and whether its GEMM is the dense one: a MoE
     model's own (its dtype); a dense chunked loss's (the fused head's, ``dense_head_inputs``);
-    else the full logits' own fp32 head (``plain_head_inputs``)."""
+    else the full logits' own fp32 head (``plain_head_inputs``), on fp16 tensor cores where
+    ``DeviceHead.head16`` takes its table ("f16")."""
     if _moe(engine):
         return (*engine.head.moe_head_inputs(rows, normed=normed), False)
     if engine.head.softcap_loss is not None:
         return (*engine.head.dense_head_inputs(rows), True)
-    return (*engine.head.plain_head_inputs(rows, normed=normed), True)
+    hidden, weight = engine.head.plain_head_inputs(rows, normed=normed)
+    pick = getattr(engine.head, "head16", None)  # fp16 tensor cores (head16), decided once
+    if callable(pick) and _cap(engine) is None and pick(weight):
+        from poros.core.fused.head import F16
+
+        return hidden, weight, F16
+    return hidden, weight, True
 
 
 def _moe(engine: Any) -> bool:
@@ -249,7 +299,7 @@ class Run:
         # them: the update in progress cannot be applied (optim_step drops it)
         self._broken = False
         self._backward_began = False
-        self._trained = 0.0  # positions the losses scored since the last optim_step
+        self._trained = 0.0  # positions run since the last optim_step, as history.tokens counts
         self._step_started: Optional[float] = None
         self._counters_reset = False
         self._said_saved: Optional[str] = None  # the checkpoint whose place was last printed
@@ -312,6 +362,9 @@ class Run:
                 config.lora_alpha = 2 * rank
         else:
             start = start_from(config, adopt=())
+            if config.lora_target_modules is None and start.said.get(
+                    "lora_target_modules") in ("experts", ["experts"]):  # its experts alone
+                config.lora_target_modules = "experts"
         from poros.core.compute import linear_attention_forced
         from poros.preflight.disk import require_output_dir
 
@@ -364,6 +417,11 @@ class Run:
         for name in _NOT_THE_FOLDERS:
             saved.pop(name, None)
         saved.update(settings)
+        if saved.get("lora_target_modules") is None:  # a MoE run from before 1.0.5: experts
+            from poros.moe.legacy import recorded_targets
+
+            if recorded_targets(None, ckpt) is not None:
+                saved["lora_target_modules"] = "experts"
         from poros.stores import recorded_store
 
         # its store_path is read where a store of this model is, and never written
@@ -405,6 +463,15 @@ class Run:
 
             engine._dataset_record = trained_on(self.config.dataset)
 
+    def rows_at_most(self, length: int) -> None:
+        """No row this run trains on is longer than ``length`` tokens (its loop read every row):
+        the expert cache sizes for updates of rows up to that long, not up to max_seq_length
+        (poros.train.compute ``data_length``). A longer update than said drops the cache for the
+        run, as one beyond its full shape does."""
+        # a Mac pads every pass to max_seq_length (``_slices``)
+        if length > 0 and self._engine.device.type != "mps":
+            self._engine.compute.data_length = int(length)
+
     @classmethod
     def from_trainer(cls, trainer: PorosTrainer, tokenizer: Any = None) -> "Run":
         """Drive an engine that is already set up (tests, notebooks)."""
@@ -435,6 +502,16 @@ class Run:
         return self._engine._compute_metrics()
 
     # ── The four verbs ─────────────────────────────────────────────────
+
+    def _warm(self, batch: Batch) -> None:
+        """A later step's batch, hinted now: a model that gathers per-token rows from a table on
+        disk (Qwen4's PLE n-grams) starts reading their pages while this step trains, so that
+        step does not wait on the disk. Nothing else is done with it; no value changes."""
+        find = getattr(self._engine, "_get_decoder_backbone", None)  # the module with the layers
+        backbone = find() if find is not None and self._engine.model is not None else None
+        warm = getattr(backbone, "poros_warm_ple", None)
+        if warm is not None:
+            warm([d.tokens for d in batch.datums])
 
     def forward_backward(
         self, batch: Batch, loss: LossArg = "cross_entropy", **loss_args: Any
@@ -495,7 +572,7 @@ class Run:
             # leaves this call's gradients with no result, as one in its passes does
             result = _join(parts, batch)
             engine.history.tokens += batch.tokens
-            self._trained += batch.trained
+            self._trained += batch.tokens
             self._pending.append(result)
         except torch.cuda.OutOfMemoryError as exc:
             engine.release_visit_outputs()
@@ -505,7 +582,7 @@ class Run:
             from poros.train.compute import out_of_memory
 
             raise out_of_memory(engine, block_size=engine.config.block_size,
-                                seq_len=batch.length) from exc
+                                seq_len=engine.config.max_seq_length) from exc
         except BaseException as exc:
             # the update is not discarded here (the caller may go on): the witness lets go of
             # what it kept, and keeps this update's flags and counts, so a flag from an earlier
@@ -546,7 +623,8 @@ class Run:
             if not looped_fused(self._engine):
                 raise
             raise out_of_memory(self._engine, block_size=self._engine.config.block_size,
-                                seq_len=batch.length) from exc
+                                seq_len=getattr(self._engine.config, "max_seq_length",
+                                                None)) from exc
 
     @torch.no_grad()
     def _scored_pass(self, batch: Batch, fn: Callable[..., Any], loss_args: Dict[str, Any],
@@ -643,9 +721,9 @@ class Run:
 
         loss = sum(o.loss for o in self._pending) / len(self._pending)
         metrics = _mean_metrics(self._pending)
-        # what this step trained on, for a loss that does not count it (dpo, ppo): the step
-        # event's `tokens` is a step's, never the run's count so far
-        metrics.setdefault("tokens", self._trained)
+        # the step event's `tokens`: the positions this step ran, as the receipt's tokens_per_sec
+        # counts them (a step's, never the run's count so far)
+        metrics["tokens"] = self._trained
         self._pending, self._trained = [], 0.0
         step_time = time.perf_counter() - (self._step_started or time.perf_counter())
         self._step_started = None
@@ -787,8 +865,19 @@ class Run:
         def look(logits: Any, lp: Any, sub: Batch) -> None:
             tops.extend(read(logits, lp, sub, ends.at, ends.token))
 
-        with _kept_rng(self.device):
-            for b in data.ordered():
+        engine = self._engine
+        with _kept_rng(self.device), contextlib.ExitStack() as scoring:
+            batches = data.ordered()
+            if getattr(engine, "block_manager", None) is not None and engine._scores_block_major():
+                # store: ssd: each block read once a group of batches, not once a batch
+                batches = list(batches)
+                if batches:
+                    _first_pass(engine, self._slices(batches[0]))  # as the first pass takes it
+                feeds = (sub.tensors(engine.device) for b in batches for sub, _ in self._slices(b))
+                scoring.enter_context(engine._block_major_scoring(
+                    {"input_ids": t["input_ids"], "attention_mask": t["attention_mask"]}
+                    for t in feeds))
+            for b in batches:
                 # as large as one slice of a training step: out of memory is said as training's
                 size = max(1, self._engine.config.per_device_batch_size)
                 with scoring_out_of_memory(self._engine, min(len(b), size), b.length):
@@ -850,7 +939,8 @@ class Run:
                 if not looped_fused(self._engine):
                     raise
                 raise out_of_memory(self._engine, block_size=self._engine.config.block_size,
-                                    seq_len=b.length) from exc
+                                    seq_len=getattr(self._engine.config, "max_seq_length",
+                                                    None)) from exc
             half = len(b) // 2
             ids = torch.tensor(b.ids[:half])
             ref[ids, 0], ref[ids, 1] = seq[:half], seq[half:]

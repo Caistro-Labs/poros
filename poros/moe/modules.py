@@ -30,6 +30,7 @@ The quantized slabs it computes from are ``poros.moe.store``'s (``MoeExpertStore
 
 from __future__ import annotations
 
+import functools
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ from poros.moe.contracts import (
     RouteObserver,
 )
 from poros.moe.pinned import try_pin
+from poros.moe.residency import BOUNDARY_ENV
 from poros.moe.store import EXPERT_DQ_CACHE, MoeExpertStore
 from poros.sss.source import RamSource
 
@@ -149,7 +151,7 @@ def _prefetch_hint(block: ManagedMoeBlock, keys: list[ExpertKey]) -> None:
 
 
 def prefetch_neighbor(block: ManagedMoeBlock, step: int,
-                      following: Sequence[int] | None = None) -> None:
+                      following: Sequence[int] | None = None, *, done: bool = False) -> None:
     """Start the next MoE layers' experts (``layer_idx + step``, ``+ 2 * step``, ...: +1 in a
     forward pass, -1 in a backward one; ``following``: the layers in the order the run computes
     them next, where that is not those, as in a looped decoder's visits) toward the device while
@@ -162,7 +164,14 @@ def prefetch_neighbor(block: ManagedMoeBlock, step: int,
     From a streaming source (the SSD store) only what it can hand over without a disk read is
     started -- slabs in its host cache, or whose read has landed (``ready``) -- so this never
     waits on the disk; a layer it cannot hand over whole ends it. ``POROS_MOE_PREFETCH``: how
-    many layers ahead at most (default: all; 0 turns it off)."""
+    many layers ahead at most (default: all; 0 turns it off).
+
+    ``done``: this layer's last use in the pass is queued (``poros.train.block_major`` says so
+    once every micro-batch's work on the block is), so its slices may make room for the next
+    layer's like any other's, least recently used first. A cache of one layer (``path:
+    efficient``) then copies the next layer while this one computes, where it waited for the
+    copy at the next layer's call before: the slab's memory is not reused until the kernels
+    queued on it have run (``record_stream``)."""
     depth_env = os.environ.get("POROS_MOE_PREFETCH", "")
     try:
         depth = int(depth_env) if depth_env else block.store.layout.num_layers
@@ -179,7 +188,18 @@ def prefetch_neighbor(block: ManagedMoeBlock, step: int,
             return
     resident = getattr(block.residency, "layer_resident", None)
     held = getattr(block.residency, "_resident", {})
-    keep = [block.layer_idx]
+    keep = [] if done else [block.layer_idx]
+    extra = 0
+    if (following is None and done and step < 0 and block.layer_idx == 0 and ready is None
+            and os.environ.get(BOUNDARY_ENV, "1").strip() != "0"):
+        # the backward's last layer: the next forward's first layers start crossing now, in room
+        # the run's measured peak already held (boundary_room), while the optimizer steps
+        room = getattr(block.residency, "boundary_room", None)
+        extra = room() if room is not None else 0
+        if extra <= 0:
+            return
+        following = list(range(block.store.layout.num_layers))
+        prefetch = functools.partial(block.residency.prefetch_over, extra=extra)
     if following is None:
         following = [block.layer_idx + d * step for d in range(1, depth + 1)]
     for nxt in list(following)[:depth]:
@@ -379,7 +399,8 @@ class ManagedMoeBlock(nn.Module):
     dequantizes via ``store``; ``adapter`` is an optional resident
     ``ExpertLoraAdapter``. Shared experts move over unchanged — qwen2_moe's
     ``shared_expert`` with its sigmoid ``shared_expert_gate``, deepseek_v2's
-    ``shared_experts`` — dense, frozen, unadapted, added to the routed
+    ``shared_experts`` — dense, their linears LoRA-wrapped by default
+    (``poros.moe.adapters.attach_layer_adapters``), added to the routed
     output as HF does. ``on_route`` observes
     each committed ``RouteDecision``; default None, zero overhead.
 

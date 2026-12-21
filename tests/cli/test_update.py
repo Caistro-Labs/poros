@@ -119,7 +119,12 @@ def test_no_notice_when_this_is_the_latest(home, monkeypatch, capsys):
     ("/h/.local/share/pipx/venvs/poros-train", ["pipx", "upgrade", "poros-train"]),
     ("/h/project/.venv", [sys.executable, "-P", "-m", "pip", "install", "-U", "poros-train"])])
 def test_the_upgrade_follows_how_poros_was_installed(monkeypatch, prefix, command):
+    import importlib.util
+
     monkeypatch.setattr(update.sys, "prefix", prefix)
+    found = importlib.util.find_spec  # a venv with pip (one without: test_audit_105_ux)
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a: object() if name == "pip" else found(name, *a))
     assert update.upgrade_command() == command
 
 
@@ -138,7 +143,8 @@ def test_check_reports_and_changes_nothing(home, monkeypatch):
     monkeypatch.setattr(update, "_upgrade", lambda argv: pytest.fail("ran the upgrade"))
     code, out = _json("--check")
     assert code == 0 and out == {"schema": "poros.update.v1", "from": __version__, "to": "99.0",
-                                 "command": " ".join(update.upgrade_command()), "ok": None}
+                                 "command": " ".join(update.upgrade_command()), "ok": None,
+                                 "note": None}
 
 
 def test_already_the_latest_says_so_and_exits_0(home, monkeypatch):

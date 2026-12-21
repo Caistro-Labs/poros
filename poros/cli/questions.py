@@ -73,6 +73,12 @@ def commands_for(q: Question, sentence: Sentence) -> Question:
             tokens = sentence.canonical(set_flags={choice.value: None})
         elif q.flag == "subject":
             tokens = sentence.canonical(subject=[choice.value])
+        elif not q.flag and "=" in choice.value:  # a setting, in place of the one said
+            key = choice.value.split("=", 1)[0] + "="
+            tokens = [t for t in sentence.canonical() if not t.startswith(key)] + [choice.value]
+        elif not q.flag:  # a flag and its value: `--block-size 2`
+            name, _, value = choice.value.partition(" ")
+            tokens = sentence.canonical(set_flags={name: value or None})
         else:
             tokens = sentence.canonical(set_flags={q.flag: choice.value})
         if contract.json_mode() and "--json" not in tokens:

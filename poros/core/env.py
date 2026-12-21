@@ -80,13 +80,26 @@ class _NoCpuKernelAdvice(logging.Filter):
         return not str(record.msg).startswith("Failed to load CPU gemm_4bit_forward")
 
 
+class _NoEnumConstantNotice(logging.Filter):
+    """torch's pytree warns, as torchao imports, that registering its Enum classes as constants
+    is deprecated ("<enum 'KernelPreference'> is an Enum subclass and is now natively
+    supported by torch.compile"): a note to torchao's authors, said once per class on every
+    command that loads a model. Every other record of that logger passes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "is an Enum subclass and is now natively supported" not in record.getMessage()
+
+
 def quiet_libraries() -> None:
-    """The two library notices nothing a Poros user does can act on, kept off the screen for
-    the CLI and the Python API alike: bitsandbytes' CPU-kernel advice and the Hub's
-    unauthenticated-requests notice. Each by its own words on its own logger; once."""
-    log = logging.getLogger("bitsandbytes.backends.cpu.ops")
-    if not any(isinstance(f, _NoCpuKernelAdvice) for f in log.filters):
-        log.addFilter(_NoCpuKernelAdvice())
+    """The library notices nothing a Poros user does can act on, kept off the screen for the CLI
+    and the Python API alike: bitsandbytes' CPU-kernel advice, torch's pytree note on torchao's
+    Enum constants and the Hub's unauthenticated-requests notice. Each by its own words on its
+    own logger (a filter: torch's own log setup resets levels and handlers, not filters); once."""
+    for name, kind in (("bitsandbytes.backends.cpu.ops", _NoCpuKernelAdvice),
+                       ("torch.utils._pytree", _NoEnumConstantNotice)):
+        log = logging.getLogger(name)
+        if not any(isinstance(f, kind) for f in log.filters):
+            log.addFilter(kind())
     quiet_hub_notice()
 
 

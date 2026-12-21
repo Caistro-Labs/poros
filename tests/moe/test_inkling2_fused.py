@@ -1212,3 +1212,32 @@ def test_a_looped_decoder_takes_no_fused_extras(want):
         return
     rc.install_moe()  # nothing installed: a SimpleNamespace model would fail any install
     assert config.ran_compute["fused_compute"] is False
+
+
+def test_in_gemm_decode_only_under_the_fused_compute_and_the_kernel_decoder(monkeypatch, caplog):
+    """The experts decode inside the GEMMs only where the fused compute runs them and the
+    released decoder is the kernel (not ``POROS_RELEASED_DECODER=torch``, nor its fall back); a
+    probe that raises says so once, not also that the bits differ."""
+    import logging
+
+    path = {"path": "kernel"}
+    blk = SimpleNamespace(adapter=SimpleNamespace(rank=16, dropout=None), act_fn=None,
+                          expert_compute="fused", store=SimpleNamespace(decoder=lambda d: path))
+    dev = torch.device("cuda", 0)
+    monkeypatch.setattr(F, "_IN_GEMM", {})
+    monkeypatch.setattr(F, "_in_gemm_probe", lambda *a: True)
+    assert F._in_gemm_on(blk, dev, "nvfp4")
+    path["path"] = "torch"
+    assert not F._in_gemm_on(blk, dev, "nvfp4")
+    path["path"], blk.expert_compute = "kernel", "reference"
+    assert not F._in_gemm_on(blk, dev, "nvfp4")
+
+    def raises(*a):
+        raise RuntimeError("no kernel")
+
+    blk.expert_compute = "fused"
+    monkeypatch.setattr(F, "_in_gemm_probe", raises)
+    with caplog.at_level(logging.WARNING, logger=F.logger.name):
+        assert not F._in_gemm_on(blk, dev, "mxfp8")
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 1 and "raised RuntimeError" in said[0]

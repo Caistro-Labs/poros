@@ -34,7 +34,7 @@ poros train Qwen/Qwen2.5-7B-Instruct --data chats.jsonl   # train any model in a
 
 ## Mixture-of-experts models
 
-A supported MoE model runs through the same `poros train` command with no extra flags. Poros makes the experts 4-bit and keeps the other layers in bf16; LoRA trains the routed experts. The experts wait in host RAM by default. On machines with little host RAM, pass `--store ssd` to keep them in an SSD store instead:
+A supported MoE model runs through the same `poros train` command with no extra flags. Poros makes the experts 4-bit and keeps the other layers in bf16; LoRA trains the routed experts, the attention, the shared expert and the other layers' linears (`lora_target_modules=experts` trains the experts alone). The experts wait in host RAM by default. On machines with little host RAM, pass `--store ssd` to keep them in an SSD store instead:
 
 ```bash
 poros train Qwen/Qwen3-30B-A3B-Instruct-2507 --data chats.jsonl --store ssd   # keep experts in the SSD store

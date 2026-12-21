@@ -171,7 +171,7 @@ def test_the_expert_cache_is_sized_as_the_sequential_loop_s(monkeypatch, path, n
         monkeypatch.setattr(tune, "growth_room", lambda device, budget=None, longer=0: 1 << 40)
         monkeypatch.setattr(tune, "keep_visit_blocks", lambda *a, **k: 0)
         monkeypatch.setattr(tune, "grow_expert_cache",
-                            lambda model, device, cap, *, budget=None, longer=0:
+                            lambda model, device, cap, *, budget=None, longer=0, **_:
                             grown.append((cap, longer)))
         config = PorosConfig(model_name_or_path="x", dataset="synthetic", path=asked,
                              max_seq_length=16, per_device_batch_size=2,

@@ -167,10 +167,14 @@ def _from_hub(model: str, revision: Optional[str] = None) -> _Seen:
     return _Seen(read_config(path), counts, download)
 
 
-def _weights(counts: Optional[dict]) -> Weights:
+def _weights(counts: Optional[dict], raw: Optional[dict] = None) -> Weights:
     if not counts:
         return Weights(why="its weights' format could not be read")
+    from poros.metal import reads_release
+
     most = max(counts, key=counts.get).upper()
+    if reads_release(raw, most):  # a family's own release (Qwen4 FP8, Inkling): its codec reads it
+        return Weights(format=most, usable=True)
     if most in _EIGHT_BIT or most.startswith("F8"):
         word = most if most in _EIGHT_BIT else "unknown"
         return Weights(format=word, usable=False, why=f"this release ships {word}, and Poros needs "
@@ -241,7 +245,8 @@ def see(action: ArchAction, seen: _Seen, ctx: Context, fits: bool = True) -> Arc
                       context=["a catalog name, a Hub id, a folder or a .json file"])
     model_type, status = _named(registry_type(raw))
     out = ArchOutput(model=action.model, model_type=model_type, status=status,
-                     weights=_weights(seen.counts), disk={"download_gib": seen.download_gib},
+                     weights=_weights(seen.counts, seen.raw),
+                     disk={"download_gib": seen.download_gib},
                      next=[action.model_copy(update={"do": "try"}).command()])
     from poros.preflight.arch import no_flag_trains
 
@@ -266,7 +271,14 @@ def see(action: ArchAction, seen: _Seen, ctx: Context, fits: bool = True) -> Arc
         out.experts = {"per_layer": found.experts_per_layer,
                        "per_token": found.experts_per_token}
     out.head = {"tied": found.tied, "gib": _gib(found.head_bytes)}
-    out.memory = {"adapter_at_rank_16_gib": _gib(found.adapter_bytes_16),
+    from poros.plan.estimate import layer_lora_per_rank
+
+    # beside the experts, fp32 at rank 16: a looped decoder's attention (either machine), else a
+    # CUDA run's layer linears (a Mac's MoE trains its experts alone)
+    beside = found.attention_adapter_bytes_16 or (
+        0 if ctx.unified or not found.moe else 16 * 4 * (layer_lora_per_rank(raw) or 0))
+    adapters = found.adapter_bytes_16 + beside
+    out.memory = {"adapter_at_rank_16_gib": _gib(adapters),
                   "one_layer_gib": _gib(found.one_layer_bytes),
                   "embed_head_gib": _gib(found.embed_bytes + found.head_bytes)}
     out.disk.update(pack_gib=_gib(found.pack_bytes), by_range=False,

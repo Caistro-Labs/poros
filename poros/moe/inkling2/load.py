@@ -86,8 +86,6 @@ def fill(
     experts module's MoE-layer ordinal. ``released``: each layer's format when ``arena`` keeps
     the released bytes (a ``ReleasedSlabArena``), else None (the arena takes decoded weights).
     Returns the checkpoint names left unread."""
-    from safetensors import safe_open
-
     names = [n for ns in shards.values() for n in ns]
     targets = codec.checkpoint_targets(names)
     source_of = {s: t for t, sources in targets.items() for s in sources}
@@ -96,7 +94,8 @@ def fill(
     pending: Dict[str, Dict[str, torch.Tensor]] = {}
     left = [n for n in names if n not in source_of]
     for shard, shard_names in sorted(shards.items()):
-        with safe_open(os.path.join(checkpoint_dir, shard), framework="pt", device="cpu") as f:
+        f = _Shard(os.path.join(checkpoint_dir, shard))
+        try:
             for name in sorted(shard_names):
                 target = source_of.get(name)
                 if target is None:
@@ -105,7 +104,7 @@ def fill(
                 if expert and arena is None:
                     continue  # reused from the store: never read
                 parts = pending.setdefault(target, {})
-                parts[name] = f.get_tensor(name).clone()
+                parts[name] = f.get_tensor(name)
                 if len(parts) < len(targets[target]):
                     continue
                 del pending[target]
@@ -123,9 +122,40 @@ def fill(
                 )[target]
                 module, attr = locate(model, target)
                 assign(module, attr, tensor, _dtype_for(target, dtype))
+        finally:
+            f.close()
     if pending:
         raise RuntimeError(f"checkpoint lacks parts of {sorted(pending)[:5]}")
     return left
+
+
+#: bytes read through one mapping of a shard before ``_Shard`` drops it and maps the file afresh
+REMAP_BYTES = 1 << 30
+
+
+class _Shard:
+    """A shard's tensors, each a private copy, read through a mapping of the file that is dropped
+    and made afresh every ``REMAP_BYTES`` read. safetensors maps the whole file, and every page a
+    read touched stays in this process's resident set until that mapping goes: Inkling 2 Mini's
+    one 19.5 GB file held 17 GiB of file pages beside the 16 GiB expert arena at the load's end,
+    the run's host peak. The same bytes are read either way."""
+
+    def __init__(self, path: str) -> None:
+        self._path, self._f, self._read = path, None, 0
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        from safetensors import safe_open
+
+        if self._f is None:
+            self._f = safe_open(self._path, framework="pt", device="cpu")
+        tensor = self._f.get_tensor(name).clone()  # no view of the mapping outlives it
+        self._read += tensor.numel() * tensor.element_size()
+        if self._read >= REMAP_BYTES:
+            self.close()
+        return tensor
+
+    def close(self) -> None:
+        self._f, self._read = None, 0
 
 
 def _write_experts(

@@ -181,3 +181,29 @@ def test_run_create_passes_the_checks_on(monkeypatch, flag):
     with pytest.raises(RuntimeError, match="loaded"):
         R.Run.create("Qwen/Qwen2.5-0.5B", **{flag: False})
     assert seen[flag] is False
+
+
+def test_the_plan_reads_a_per_process_memory_cap_as_the_card_it_may_hold(monkeypatch):
+    """Under torch.cuda.set_per_process_memory_fraction the plan reads the memory this process's
+    allocator may hold, not the driver's free memory: a check that read the card passed runs the
+    cap then stopped at their first step."""
+    import sys
+    import types
+
+    from poros.cli.schemas import PlanGpu
+    from poros.core import card
+
+    gib = 2**30
+    cuda = types.SimpleNamespace(
+        is_initialized=lambda: True,
+        get_device_properties=lambda i: types.SimpleNamespace(uuid="GPU-abc"),
+        mem_get_info=lambda i: (23 * gib, 24 * gib),
+        memory_reserved=lambda i: 0, memory_allocated=lambda i: gib,
+        get_per_process_memory_fraction=lambda i: 0.5)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    gpu = PlanGpu(name="RTX 4090", total_gib=24.0, free_gib=23.0, source="nvidia-smi",
+                  uuid="GPU-abc")
+    capped = card._with_own_cache(gpu)
+    assert (capped.total_gib, capped.free_gib) == (12.0, 11.0)
+    cuda.get_per_process_memory_fraction = lambda i: 1.0
+    assert card._with_own_cache(gpu).free_gib == 23.0

@@ -20,16 +20,20 @@ directly.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import mmap
 import os
 import struct
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PleStore",
@@ -193,6 +197,17 @@ class PleStore:
         """Release any open file descriptors or memory maps."""
 
 
+#: rows a gather reads first to tell whether its rows are in the page cache, and the average time
+#: a row may take for them to count as there (a hit takes about a microsecond, a disk read about
+#: a hundred). The hint costs about one page read's worth of host time per five rows, so it pays
+#: where more than about a fifth of the rows miss.
+_PROBE_ROWS = 256
+_COLD_ROW_S = 20e-6
+#: the longest rows a gather gives the hint for: at four rows of 2,048 tokens it ran 0.23 s an
+#: update slower than none (11.65 against 11.41 s on the RTX 4090 box, though it cut the held-out
+#: pass's gathers from 76 s to 8 s); at rows of up to 640 it saved 0.5 to 0.9 s an update
+_READ_AHEAD_MAX_LENGTH = 1024
+
 #: numpy element type of each safetensors dtype tag a PLE table is stored in (else F32)
 _NP_DTYPES = {"BF16": np.uint16, "F8_E4M3": np.uint8}
 
@@ -226,6 +241,19 @@ def _read_st_header(path: Path) -> Tuple[int, Dict[str, dict]]:
     return 8 + header_len, header
 
 
+_WARM_POOL = None
+
+
+def _warm_pool():
+    """One worker thread for every store's ``warm`` (made on first use)."""
+    global _WARM_POOL
+    if _WARM_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _WARM_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="poros-ple-warm")
+    return _WARM_POOL
+
+
 class SafetensorsMmapPleStore(PleStore):
     """Zero-VRAM, zero-copy ``mmap`` gather directly from Qwen4's 128 safetensors PLE shards.
 
@@ -251,6 +279,14 @@ class SafetensorsMmapPleStore(PleStore):
         self._offsets: List[int] = []
         self._dtype_tag: Optional[str] = None
         self._head_dim: int = 0
+        # per shard: its file's map, the byte offset of its row 0 there, its row's bytes
+        self._shard_maps: List[Tuple[mmap.mmap, int, int, int]] = []
+        self._advise = hasattr(mmap, "MADV_WILLNEED") and hasattr(mmap.mmap, "madvise")
+        # the same hint through the file (the kernel's madvise WILLNEED on a file map is this
+        # fadvise), a call that lets go of the GIL while it runs: a read-ahead on the warm
+        # thread then no longer holds up the main thread's first block (Qwen4-35B-A3B, 4 x 1,024
+        # tokens, RTX 4090 box: 92 to 182 ms against 10 to 11 without the warm)
+        self._fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED")
         headers: Dict[str, Tuple[int, Dict[str, dict]]] = {}
 
         total_rows = 0
@@ -283,6 +319,8 @@ class SafetensorsMmapPleStore(PleStore):
             ).reshape(rows, dim)
             self._offsets.append(total_rows)
             self._views.append(arr)
+            self._shard_maps.append((mm, data_start + off0, dim * np.dtype(np_dt).itemsize,
+                                     self._files[filename][0].fileno()))
             total_rows += rows
 
         self._offsets_np = np.asarray(self._offsets, dtype=np.int64)
@@ -312,17 +350,101 @@ class SafetensorsMmapPleStore(PleStore):
         out_np = np.empty((n, self._head_dim), dtype=np_dt)
         # Group by touched shards (typically 16-64 shards out of 128) for fast contiguous copies
         unique_shards = np.unique(shard_idx)
+        if shape[1] <= _READ_AHEAD_MAX_LENGTH:
+            self._read_ahead(unique_shards, shard_idx, local_idx)
         for s in unique_shards:
             mask = shard_idx == s
             out_np[mask] = self._views[int(s)][local_idx[mask]]
 
         out = _rows(out_np, self._dtype_tag, self._scale, dtype, shape, self._head_dim)
+        pending, self._next_warm = getattr(self, "_next_warm", None), None
+        if pending is not None:  # a later step's rows (warm), read ahead from now on
+            _warm_pool().submit(self._warm, pending)
         if device.type == "cuda":
             return out.pin_memory().to(device=device, non_blocking=True)
         return out.to(device=device)
 
+    def warm(self, make_ids) -> None:
+        """Start bringing the pages a later ``lookup`` will read into the page cache, on a worker
+        thread, and return at once: ``make_ids()`` gives that lookup's ``[..]`` row ids (it runs
+        on the worker too). The step that trains a batch calls this for the next one, so the next
+        step's gather reads memory instead of waiting on the disk (the GPU idle meanwhile: about
+        0.14 s of a 2.5 s update, Qwen4-35B-A3B at 4 x 1,024 tokens on the RTX 4090 box). The same
+        hint ``lookup`` gives its own rows where they are cold (``_read_ahead``), given a step
+        early; nothing is read into Python, kept or returned, and no value changes. It starts
+        once the next ``lookup`` (this step's own) has gathered: run beside that gather, its
+        Python loop held the GIL the gather needs (a warm lookup 0.15 to 0.22 s instead of 0.02)."""
+        self._next_warm = make_ids
+
+    def _warm(self, make_ids) -> None:
+        try:
+            flat = make_ids().detach().to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
+            if flat.size == 0 or not self._views:
+                return
+            if self._uniform_rows is not None:
+                shard_idx = flat // self._uniform_rows
+                local_idx = flat - shard_idx * self._uniform_rows
+            else:
+                shard_idx = np.searchsorted(self._offsets_np, flat, side="right") - 1
+                local_idx = flat - self._offsets_np[shard_idx]
+            self._read_ahead(np.unique(shard_idx), shard_idx, local_idx)
+        except Exception as exc:  # noqa: BLE001 -- a hint: the lookup reads the rows regardless
+            logger.debug("PLE warm-ahead skipped: %s", exc)
+
+    def _read_ahead(self, shards: np.ndarray, shard_idx: np.ndarray,
+                    local_idx: np.ndarray) -> None:
+        """Ask the kernel for every page the gather will touch before touching any. A token's 16
+        rows sit in random places across the 20 GB table, so a gather mostly misses the page
+        cache, and touching the rows one by one waits for one page read at a time (~0.5 s for a
+        285-token row on an RTX 4090 box's NVMe, the GPU idle meanwhile). ``MADV_WILLNEED`` on
+        every page first puts all the reads in flight at once (~0.05 s). The rows read are the
+        same either way: a hint only, dropped where the platform has no madvise or refuses it.
+
+        Where the rows are already in the page cache (rows read again, a host with room for the
+        table) the hint is a cost alone: one call per page, about 15 ms for a 285-token row. So a
+        sample of the rows is read first, and the hint is given only where those reads waited on
+        the disk (more than about a fifth of them: four 2,048-token rows a few of whose pages
+        missed ran 0.3 s an update slower with the hint)."""
+        if not self._advise or not self._cold(shard_idx, local_idx):
+            return
+        page = mmap.PAGESIZE
+        try:
+            for s in shards:
+                mm, base, row_bytes, fd = self._shard_maps[int(s)]
+                first = base + local_idx[shard_idx == s] * row_bytes
+                pages = np.unique(np.concatenate((first // page, (first + row_bytes - 1) // page)))
+                # one call per run of adjacent pages
+                breaks = np.flatnonzero(np.diff(pages) != 1) + 1
+                starts = (pages[np.concatenate(([0], breaks))] * page).tolist()
+                counts = (np.diff(np.concatenate(([0], breaks, [len(pages)]))) * page).tolist()
+                if self._fadvise:
+                    advise, will = os.posix_fadvise, os.POSIX_FADV_WILLNEED
+                    for start, count in zip(starts, counts):
+                        advise(fd, start, count, will)
+                else:
+                    for start, count in zip(starts, counts):
+                        mm.madvise(mmap.MADV_WILLNEED, start, count)
+        except (OSError, ValueError):
+            self._advise = False
+
+    def _cold(self, shard_idx: np.ndarray, local_idx: np.ndarray) -> bool:
+        """Whether reading ``_PROBE_ROWS`` of the rows, spread over the gather, takes longer than
+        page-cache hits take (``_COLD_ROW_S`` a row on average); it stops reading as soon as the
+        time is spent, so rows on the disk cost only a few reads to tell."""
+        picks = np.linspace(0, len(shard_idx) - 1, num=min(_PROBE_ROWS, len(shard_idx)),
+                            dtype=np.int64)
+        views = self._views
+        clock = time.perf_counter
+        deadline = clock() + len(picks) * _COLD_ROW_S
+        for i in picks.tolist():
+            views[int(shard_idx[i])][int(local_idx[i]), 0]
+            if clock() > deadline:
+                return True
+        return False
+
     def close(self) -> None:
         self._views.clear()
+        self._shard_maps.clear()
         for fh, mm in self._files.values():
             try:
                 mm.close()

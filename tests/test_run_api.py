@@ -181,6 +181,40 @@ def test_cross_entropy_matches_the_engine_loss(ml, tmp_path):
     assert math.isclose(ours, float(legacy), rel_tol=1e-5)
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("rows", [1, 2])
+def test_token_logprobs_a_chunk_at_a_time_are_the_whole_rows_bits(ml, monkeypatch, dtype, rows):
+    """Chunks of positions give the row-at-a-time cross-entropy's values and logits' gradient
+    bit for bit (-0.0 included), padding too, keeping the logits and no float32 log-softmax."""
+    torch = ml
+    from poros.train import run as prun
+
+    length, vocab = 37, 1000
+    monkeypatch.setattr(prun, "LOGPROB_CHUNK_BYTES", 4 * vocab * 5)  # 5 positions a chunk
+    torch.manual_seed(0)
+    logits = torch.randn(rows, length, vocab).to(getattr(torch, dtype)) * 3
+    target = torch.randint(0, vocab, (rows, length))
+    target[0, :3] = -100
+    mask = (target >= 0).float()
+    batch = SimpleNamespace(tensors=lambda device: {"target": target, "mask": mask})
+    weight = torch.linspace(-1, 1, length)
+
+    def row_at_a_time(x):  # token_logprobs before its chunks
+        return torch.stack([-torch.nn.functional.cross_entropy(x[i].float(), target[i],
+                                                               reduction="none")
+                            for i in range(rows)]) * mask
+
+    got = []
+    for fn in (row_at_a_time, lambda x: prun.token_logprobs(x, batch)):
+        leaf = logits.clone().requires_grad_()
+        lp = fn(leaf * 1)
+        (lp * weight).sum().backward()
+        got.append((lp.detach(), leaf.grad))
+    bits = torch.int16 if dtype == "bfloat16" else torch.int32
+    assert torch.equal(got[0][0], got[1][0])
+    assert torch.equal(got[0][1].view(bits), got[1][1].view(bits))
+
+
 def test_sft_learns_writes_events_and_a_checkpoint(ml, tmp_path):
     from poros.recipes import sft
 
@@ -277,10 +311,12 @@ def test_dpo_starts_at_log2_and_learns(ml, tmp_path):
     assert (run.dir / "reference" / f"{data.fingerprint}.pt").exists()
 
 
-def test_a_steps_tokens_are_what_it_trained_on_for_every_loss(ml, tmp_path):
+def test_a_steps_tokens_are_the_positions_it_ran_as_the_receipt_counts_them(ml, tmp_path):
     """A DPO step event carried the run's token count so far (its loss counts none), and a watch,
-    which adds a recipe's steps up, read 3,687 then 5,332 tok/s. A step's `tokens` are the
-    positions its losses scored: a pair's two answers, a chat's answers, every call of the step."""
+    which adds a recipe's steps up, read 3,687 then 5,332 tok/s; then a step's `tokens` were the
+    answers alone, and a Mac run's watch read 79.9 tok/s where its receipt said 153. A step's
+    `tokens` are the positions it ran, prompts and answers, every call of the step: what the
+    receipt's tokens_per_sec counts (history.tokens over the steps' seconds)."""
     from poros.cli.ui.screens import TrainState
     from poros.cli.verbs import runs_live
     from poros.recipes import dpo
@@ -291,11 +327,11 @@ def test_a_steps_tokens_are_what_it_trained_on_for_every_loss(ml, tmp_path):
     data = pdata.pairs(rows, Tok(), batch_size=2)
     dpo.main(run, data, steps=6, beta=0.5)
     steps = [e["data"] for e in _events(run) if e["event_type"] == "step"]
-    trained = [data.batch(i).trained for i in range(6)]
+    trained = [data.batch(i).tokens for i in range(6)]
     assert [s["tokens"] for s in steps] == trained
+    assert sum(trained) == run._engine.history.tokens  # the receipt's count
     first = data.batch(0)
-    answers = sum(w for d in first.datums for w in d.weights)  # chosen's and rejected's
-    assert first.trained == answers < first.tokens  # no prompt, no padding
+    assert first.trained < first.tokens  # the answers alone would be fewer
     with open(run.dir / "events.jsonl") as f:  # as a watch reads the run: a recipe's, by steps
         said = f.read()
     (run.dir / "events.jsonl").write_text(json.dumps(
@@ -312,8 +348,8 @@ def test_a_steps_tokens_are_what_it_trained_on_for_every_loss(ml, tmp_path):
             sft.forward_backward(chats.batch(half))
         sft.optim_step()
     said = [e["data"]["tokens"] for e in _events(sft) if e["event_type"] == "step"]
-    assert said == [chats.batch(0).trained + chats.batch(1).trained,
-                    chats.batch(2).trained + chats.batch(3).trained]
+    assert said == [chats.batch(0).tokens + chats.batch(1).tokens,
+                    chats.batch(2).tokens + chats.batch(3).tokens]
 
 
 def test_a_custom_loss_drives_the_step_and_its_metrics(ml, tmp_path):

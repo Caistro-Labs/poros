@@ -1,0 +1,4 @@
+{"id":"0059-000429","split":"val","targets":["CHEEZ-IT"],"criterion":"The front-face CHEEZ-IT wordmark is visibly legible above the overlapping power drill."}
+{"id":"0059-000559","split":"val","targets":["CHEEZ-IT"],"criterion":"The front-face wordmark is visibly legible above the overlapping power drill."}
+{"id":"0070-000518","split":"test","targets":["CHEEZ-IT"],"criterion":"The front-face wordmark is sideways and legible above the foreground mug."}
+{"id":"0070-000873","split":"test","targets":["CHEEZ-IT"],"criterion":"The front-face wordmark is sideways and legible above the foreground mug."}

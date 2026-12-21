@@ -223,3 +223,33 @@ def test_run_create_takes_the_adapters_alpha_where_none_is_named(tmp_path, first
     with pytest.raises(RuntimeError):  # no adapter: twice the rank, as before
         run_api.Run.create("dummy", rank=12, output_dir=str(tmp_path / "r"), tokenizer=Tok())
     assert seen["config"].lora_alpha == 24
+
+
+@pytest.mark.parametrize("recorded", [None, ["experts"]])
+def test_run_create_with_a_config_starts_from_an_experts_only_moe_adapter(tmp_path, monkeypatch,
+                                                                          recorded):
+    """A MoE adapter of its experts alone, saved before 1.0.5 (lora_target_modules null) or with
+    them as a list (["experts"]), named by a config whose targets are unset: the run is built
+    with lora_target_modules experts."""
+    from poros.core.config import PorosConfig
+    from poros.train import run as run_api
+
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "poros_config.json").write_text(json.dumps(
+        {"model_name_or_path": "dummy", "lora_rank": 8, "lora_alpha": 16,
+         "lora_target_modules": recorded}))
+    torch.save({"model.layers.0.mlp.adapter.lora_A_gate_up": torch.zeros(2, 2)},
+               old / "adapter_weights.pt")
+    seen = {}
+
+    def loaded(model, **how):
+        seen["targets"] = how["config"].lora_target_modules
+        raise RuntimeError("stop before the load")
+
+    monkeypatch.setattr(run_api.PorosTrainer, "from_pretrained", staticmethod(loaded))
+    cfg = PorosConfig(model_name_or_path="dummy", lora_rank=8, init_adapter=str(old),
+                      output_dir=str(tmp_path / "new"))
+    with pytest.raises(RuntimeError, match="stop before the load"):
+        run_api.Run.create("dummy", config=cfg)
+    assert seen["targets"] == "experts"

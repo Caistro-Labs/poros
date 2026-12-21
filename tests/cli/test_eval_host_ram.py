@@ -12,7 +12,7 @@ from poros.core.config import PorosConfig
 from poros.core.errors import PorosHostRamError
 
 MOE = "Qwen/Qwen3-30B-A3B-Instruct-2507"
-REMEDY = "close other programs, then run poros eval again."
+REMEDY = "(close other programs), then run `poros eval "
 
 
 def _cfg(model: str = MOE, store: str = "ssd") -> PorosConfig:
@@ -77,7 +77,7 @@ def test_a_run_whose_measurement_does_not_fit_now_is_refused_with_evals_remedy(t
     said = []
     with pytest.raises(PorosHostRamError) as found:
         ep.engine(_cfg(), _run(tmp_path), said.append)
-    assert found.value.info.remediation.endswith(REMEDY) and not said
+    assert REMEDY in found.value.info.remediation and not said
     assert all(kw.get("check_host_ram", True) for kw in calls)
 
 
@@ -98,7 +98,7 @@ def test_without_the_runs_own_figure_the_refusal_is_todays(tmp_path, builds, fol
     said = []
     with pytest.raises(PorosHostRamError) as found:
         ep.engine(_cfg(), _run(tmp_path, **folder), said.append)
-    assert found.value.info.remediation.endswith(REMEDY) and not said and len(calls) == 1
+    assert REMEDY in found.value.info.remediation and not said and len(calls) == 1
 
 
 def test_an_unreadable_receipt_changes_nothing(tmp_path, builds):

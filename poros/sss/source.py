@@ -92,7 +92,10 @@ class RamSource:
             sink = RamSink([(entry.key, entry.nbytes) for entry in entries], pin=pin)
             for entry in entries:
                 f.read_into(entry.key, sink.row(entry.key), verify=verify)
-        return cls(sink.rows())
+        sink._lock()  # page-locked once written (RamSink: registered in place on CUDA)
+        source = cls(sink.rows())
+        source._registered = sink._registered
+        return source
 
     def keys(self) -> Sequence[SlabKey]:
         return self._keys

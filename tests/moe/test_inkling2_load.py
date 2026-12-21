@@ -170,3 +170,26 @@ def test_the_ssd_cache_sizes_a_store_by_each_layer(checkpoint, monkeypatch):
     n = nf4.layout
     assert store_nbytes(nf4) == n.num_layers * n.experts_per_layer * nf4.slice_nbytes((0, 0))
     assert layer_nbytes(nf4) == n.experts_per_layer * nf4.slice_nbytes((0, 0))
+
+
+def test_a_shard_mapped_afresh_loads_the_same_and_leaves_no_mapping(checkpoint, monkeypatch):
+    """The load maps a shard afresh every REMAP_BYTES read (its file pages leave the resident
+    set): read through many mappings, every slab and tensor is the same, and none outlives it."""
+    import os
+
+    from poros.moe.inkling2 import load as ink_load
+
+    path, _ = checkpoint
+    whole = load_moe_streamed(str(path), torch.bfloat16)
+    monkeypatch.setattr(ink_load, "REMAP_BYTES", 1)  # a new mapping for every tensor
+    remapped = load_moe_streamed(str(path), torch.bfloat16)
+    a, b = whole._poros_moe_store, remapped._poros_moe_store
+    for key in a._source.keys():
+        assert torch.equal(a._source.slab(key), b._source.slab(key)), key
+    got = dict(remapped.named_parameters())
+    for name, param in whole.named_parameters():
+        if not param.is_meta:
+            assert torch.equal(param, got[name]), name
+    if os.path.exists("/proc/self/maps"):
+        with open("/proc/self/maps") as maps:
+            assert not any(str(path) in line for line in maps)

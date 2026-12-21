@@ -11,6 +11,7 @@ theirs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -212,7 +213,9 @@ def _checked(store: Path, model_id: str) -> Path:
     usage = shutil.disk_usage(existing)
     volume = Volume(existing, usage.total, usage.free)
     if not volume.qualifies(need):
-        raise _no_room(need, model_id, f"{store} has {usage.free / 1e9:.0f} GB free")
+        short = math.ceil((need * 1e9 + KEEP_FREE * usage.total - usage.free) / 1e9)
+        raise _no_room(need, model_id, f"{store} has {usage.free / 1e9:.0f} GB free of "
+                                       f"{usage.total / 1e9:.0f} GB; free {short} GB more")
     return store
 
 

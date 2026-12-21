@@ -221,13 +221,15 @@ def bench_results(
     body, styles = [], []
     best = min((a.vram_peak_mb for a in artifacts if a.status == "ok"), default=None)
     for a in artifacts:
+        wall = getattr(a, "wall_seconds", None)
         body.append(
             [
                 a.method,
                 a.display_name,
                 a.precision,
-                f"{a.vram_peak_mb / 1024:,.1f} GB",
-                f"{a.s_per_step:.2f} s" if a.s_per_step else "–",
+                f"{a.vram_peak_mb / 1024:,.1f} GB" if a.vram_peak_mb > 0 else "–",
+                f"{a.s_per_step:.2f} s" if a.status == "ok" and a.s_per_step else "–",
+                f"{wall:.2f} s" if wall is not None else "–",
                 fmt_parity(a),
                 a.status,
             ]
@@ -239,14 +241,15 @@ def bench_results(
                 "dm",
                 "a" if a.vram_peak_mb == best else "tx",
                 "tx",
+                "tx",
                 "tx" if a.bitwise_exact else "dm",
                 "tx" if a.status == "ok" else "e",
             ]
         )
     out += table(
-        ["method", "model", "prec", "peak vram", "s/step", "parity", "status"],
+        ["method", "model", "prec", "peak vram", "s/step", "wall", "parity", "status"],
         body,
-        right={3, 4},
+        right={3, 4, 5},
         styles=styles,
         w=w,
     )
@@ -261,6 +264,8 @@ def bench_compare(
     rows: Sequence[Sequence[str]],
     styles: Sequence[Sequence[Any]],
     w: int,
+    *,
+    wall_time: bool = False,
 ) -> List[Line]:
     ww = _w(w)
     out = header("poros bench compare", w=w)
@@ -268,8 +273,9 @@ def bench_compare(
     out += c.rail_path("A", label_a, ww, lw=4)
     out += c.rail_path("B", label_b, ww, lw=4)
     out.append(c.rail())
+    timing = "wall" if wall_time else "s/step"
     out += table(
-        ["cell", "vram A", "vram B", "Δ vram", "s/step A", "s/step B", "Δ s/step"],
+        ["cell", "vram A", "vram B", "Δ vram", f"{timing} A", f"{timing} B", f"Δ {timing}"],
         rows,
         right={1, 2, 3, 4, 5, 6},
         styles=styles,

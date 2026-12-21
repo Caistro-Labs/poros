@@ -9,7 +9,7 @@ the base waits and which settings to pick for your machine.
 Poros trains LoRA adapters, small matrices added to a model whose own weights stay frozen and
 quantized to 4 bits (NF4). In each step:
 
-1. Poros copies a block of layers to the GPU, 4 by default (`block_size`).
+1. Poros copies a block of layers to the GPU (`block_size`: defaults to 4, or 1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models up to 2,048 tokens on an NVIDIA GPU).
 2. It runs the block and lets it go, while the next block is already being copied in.
 3. In the backward pass, it copies each block in again, recomputes it, and computes the adapters'
    gradients.
@@ -22,7 +22,7 @@ keep some blocks on the GPU for the whole run ([Plenty of both](#plenty-of-both)
 
 | Machine | Model | Where the frozen base waits |
 |---|---|---|
-| NVIDIA GPU | dense | host RAM |
+| NVIDIA GPU | dense | host RAM (default) or a file on an SSD (`--store ssd`) |
 | NVIDIA GPU | mixture of experts | the experts in host RAM (default) or in a file on an SSD (`--store ssd`); the other layers in host RAM |
 | Mac | any | one pool of memory shared by CPU and GPU; the frozen layers held in memory or read from the drive |
 
@@ -45,8 +45,25 @@ reads the same bytes it would from RAM.
 `poros train <model> --store ssd` with no folder uses `~/.poros/sss`. A config file (also with
 `--store`), `Run.create` and `PorosTrainer.from_pretrained` need `store_path` with `store: ssd`.
 Reopening or continuing a run reads its recorded `store_path`, or builds in `~/.poros/sss` if no
-store is there. A dense model on an NVIDIA GPU streams from host RAM alone:
-`--store ssd` on it is refused (`E_USAGE`, or `E_CONFIG` from a config file or Python).
+store is there.
+
+### A dense model on the SSD
+
+On an NVIDIA GPU, `--store ssd` works for a dense model too. Its 4-bit layers go in a `.sss` file
+on the SSD, and each block is read from the file when training needs it. The reads run ahead of
+the GPU, so it waits as little as the disk allows. Host RAM holds a read buffer of 4 GiB by
+default (`sss_ram`) instead of the layers. This lets a model larger than host RAM train, such as
+a 72B model on a 64 GB machine:
+
+```bash
+poros train qwen2.5-72b-instruct --data chats.jsonl --store ssd
+```
+
+The first run writes the file while it loads the model. It takes 0.52 GB per billion weights in
+the layers. Later runs of the same model reuse it. Training reads the same
+bytes it would from RAM, so the result is the same, bit for bit. A step takes longer when the
+disk is slower than the GPU. `poros agents train ... --check` gives the host RAM and the disk the
+store needs. A plugin store is for MoE experts only: on a dense model it is refused.
 
 ### On a Mac
 
@@ -105,9 +122,9 @@ poros train qwen2.5-32b-instruct --data chats.jsonl --block-size 1 --seq-len 512
 
 ### Little host RAM
 
-For a MoE model, put the experts on the SSD with `--store ssd`. A dense model's base waits in host
-RAM and needs room there; `path=fast` keeps the block inputs on the GPU instead, if it has the
-VRAM.
+Put the frozen weights on the SSD with `--store ssd`: a MoE model's experts, or a dense model's
+layers. When host RAM is too small for a run, the check names `--store ssd` where it passes it.
+`path=fast` keeps the block inputs on the GPU instead of host RAM, if it has the VRAM.
 
 ### Plenty of both
 

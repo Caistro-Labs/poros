@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, NoReturn, Optional
 # over a screen; Poros reports a missing torch itself, as a check with a fix
 os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
 # the hub's own tqdm bars draw full-width over the screen; Poros shows its
-# downloads as an activity line instead
-os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+# downloads as an activity line instead. `poros media` has none: its bar shows
+if sys.argv[1:2] != ["media"] or not (sys.stderr and sys.stderr.isatty()):
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import typer  # noqa: E402
 

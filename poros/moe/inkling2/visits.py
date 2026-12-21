@@ -39,7 +39,8 @@ from torch import nn
 from poros.core.visits import run_visit
 from poros.moe.inkling2.modeling import VisitContext
 
-__all__ = ["VisitKey", "VisitRunner", "install_visits", "install_visit_streaming"]
+__all__ = ["VisitKey", "VisitRunner", "embedding_to_host", "install_visits",
+           "install_visit_streaming"]
 
 
 @dataclass(eq=False)
@@ -362,5 +363,20 @@ def install_visit_streaming(
     manager.offload_all_to_cpu()
     _move_resident_to_compute_device(model, manager, _resident_compute_device(model))
     _move_trainable_params_to_model_device(model)
+    embedding_to_host(text_model)
     model._poros_block_manager = manager
     return install_visits(model, manager)
+
+
+def embedding_to_host(text_model: nn.Module) -> int:
+    """Keep a CUDA decoder's frozen embedding table (0.86 GiB, Inkling 2 Mini's) in host RAM:
+    each forward gathers its rows there and copies only them up (``NormedEmbedding.forward``),
+    the same values, so the expert cache grows into the table's bytes. Returns the device bytes
+    freed (0: not on CUDA, trainable, or already there)."""
+    embed = getattr(text_model, "embed_tokens", None)
+    weight = getattr(embed, "weight", None)
+    if weight is None or weight.device.type != "cuda" or weight.requires_grad:
+        return 0
+    freed = weight.numel() * weight.element_size()
+    weight.data = weight.data.to("cpu")
+    return freed

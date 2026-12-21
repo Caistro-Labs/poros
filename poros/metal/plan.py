@@ -150,6 +150,8 @@ def unified_plan(
         entry = made.entry.entry
     req = Request.of(cfg, entry or "dense", cuda=False)
     req.selfcheck, req.load_strategy = False, f"metal_{cfg.store}"
+    if not any(c["key"]["model"] == req.model for c in cells.MAC_CELLS):  # an instruct: its base's
+        req.model = cells._catalog_twin(cfg.model_name_or_path) or req.model  # same shapes
 
     def figure(name: str, unit: str) -> Figure:
         here = [c for c in cells.MAC_CELLS if name in c["fields"]

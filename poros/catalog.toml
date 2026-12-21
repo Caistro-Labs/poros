@@ -599,6 +599,7 @@ loss = "chunked"
 head = "full"
 pair = false
 looped_attention = "fused"  # the mode the run's setup decides on an RTX 4090
+state = "device"  # the expert optimizer state on the GPU (a looped decoder decides its own)
 
 [[model.metal]]
 device_class = "apple-m4-10gpu-16gb"

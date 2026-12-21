@@ -13,7 +13,7 @@ import pytest
 from poros import runs
 from poros.cli import app, contract
 from poros.cli.context import Context
-from tests.conftest import needs_ml
+from tests.conftest import hub_holding_configs, needs_ml
 
 # The planner's free host RAM, pinned: the simulated runs here plan real model sizes (a 7B wants
 # ~15 GiB of host RAM), so a memory-capped shell or a small machine must not turn them into
@@ -162,6 +162,30 @@ def test_continue_resumes_from_the_newest_checkpoint(home, capsys, monkeypatch):
     monkeypatch.setattr(checkpoints, "list_checkpoints", lambda d: [(2, ckpt)])
     code, obj = say(["runs", "continue", rid], home, capsys)
     assert code == 0 and obj["runs"][0]["state"] == "succeeded"
+
+
+def test_more_on_a_stopped_run_is_refused_up_front_with_plain_continue(home, capsys,
+                                                                       monkeypatch):
+    """A stopped run short of its total has no checkpoint at its last step: `--more N` is
+    refused before anything is asked, and the fix is the plain continue, with its --data (never
+    a command that then fails). With no checkpoint at all, plain continue cannot work either."""
+    from poros.cli.verbs import runs as verb
+
+    rid = _fake_run("cancelled")
+    monkeypatch.setattr(verb, "_kept", lambda r: True)
+    for more in (["--more", "2"], ["--more", "2", "--yes"], ["--more"]):
+        code, obj = say(["runs", "continue", rid, *more], home, capsys)
+        assert obj["schema"] == "poros.error.v1" and obj["error"]["code"] == "E_USAGE", obj
+        assert obj["error"]["hint"] == f"poros runs continue {rid}"
+    code, obj = say(["runs", "continue", rid, "--more", "2", "--data", "m.jsonl"], home, capsys)
+    assert obj["error"]["hint"] == f"poros runs continue {rid} --data m.jsonl"
+    code, obj = say(["runs", "continue", rid, "--more", "2", "--data", "my notes.jsonl"], home,
+                    capsys)
+    assert obj["error"]["hint"] == f"poros runs continue {rid} --data 'my notes.jsonl'"
+    monkeypatch.setattr(verb, "_kept", lambda r: False)  # none kept: refused up front all the same
+    code, obj = say(["runs", "continue", rid, "--more", "2"], home, capsys)
+    assert obj["error"]["code"] == "E_USAGE"
+    assert obj["error"]["hint"] == f"poros runs continue {rid}"
 
 
 def test_continue_refuses_changed_settings(home, capsys):
@@ -489,3 +513,26 @@ def test_a_merge_that_would_download_its_base_asks_first(home, capsys, monkeypat
     assert code == 2 and obj["schema"] == "poros.needs_input.v1", obj
     q = obj["questions"][0]
     assert q["id"] == "download" and "--download" in json.dumps(q)
+
+
+@needs_ml
+def test_a_store_disk_without_room_is_refused_before_an_overwrite_clears_the_run(
+        home, capsys, monkeypatch):
+    """`--store ssd --overwrite` on a disk without room for the store: E_DISK before the run it
+    would replace is cleared (the check runs before began())."""
+    import shutil
+    from collections import namedtuple
+
+    hub_holding_configs(monkeypatch, home / "hub", "Qwen/Qwen2.5-0.5B-Instruct")
+    out = home / "out"
+    code, first = say(["train", "Qwen2.5-0.5B-Instruct", "--data", "synthetic", "--steps", "1",
+                       "--output", str(out)], home, capsys)
+    assert code == 0, first
+    held = sorted(p.name for p in out.iterdir())
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10**12, 10**12 - 2**20, 2**20))
+    code, refused = say(["train", "Qwen2.5-0.5B-Instruct", "--data", "synthetic", "--steps", "1",
+                         "--store", "ssd", f"store_path={home / 'sss'}", "--output",
+                         str(out), "--overwrite", "--yes"], home, capsys)
+    assert refused.get("error", {}).get("code") == "E_DISK", refused
+    assert sorted(p.name for p in out.iterdir()) == held

@@ -860,6 +860,15 @@ class NormedEmbedding(nn.Embedding):
         self.embed_norm = RMSNorm(embedding_dim, eps=eps)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.weight.device != input_ids.device:
+            # the table in host RAM (poros.moe.inkling2.visits.install_visit_streaming): the
+            # rows gathered there, as the device would gather them, and only they go up
+            rows = F.embedding(input_ids.to(self.weight.device), self.weight, self.padding_idx,
+                               self.max_norm, self.norm_type, self.scale_grad_by_freq,
+                               self.sparse)
+            if input_ids.device.type == "cuda":
+                rows = rows.pin_memory()
+            return self.embed_norm(rows.to(input_ids.device, non_blocking=True))
         return self.embed_norm(super().forward(input_ids))
 
 

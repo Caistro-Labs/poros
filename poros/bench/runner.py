@@ -19,6 +19,7 @@ Output: one JSONL row per (method, model, precision) cell.
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib.metadata
 import json
 import logging
@@ -230,13 +231,22 @@ def _run_cell(
         "Running cell: method=%s model=%s precision=%s",
         method, model_id, precision,
     )
-    t0 = time.time()
+    t0 = time.perf_counter()
     artifact = runner_fn(spec, model_id, precision)
+    artifact.wall_seconds = time.perf_counter() - t0
+    workload = {
+        "model_id": model_id,
+        "precision": precision,
+        "training": spec.training.model_dump(exclude={"n_passes"}),
+        "lora": spec.lora.model_dump(),
+    }
+    artifact.workload_sha256 = hashlib.sha256(
+        json.dumps(workload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     artifact.env = {**_environment(), "vram_cap_gb": spec.hardware.vram_cap_gb}
-    elapsed = time.time() - t0
     logger.info(
         "Cell completed: method=%s status=%s vram_peak=%.1fMB elapsed=%.1fs",
-        method, artifact.status, artifact.vram_peak_mb, elapsed,
+        method, artifact.status, artifact.vram_peak_mb, artifact.wall_seconds,
     )
     return artifact
 
@@ -258,18 +268,24 @@ def _run_cell_multipass(
     """
     n_passes = max(1, getattr(spec.training, "n_passes", 1))
     passes: List[RunArtifact] = []
+    wall_times: List[float] = []
     for i in range(n_passes):
         if n_passes > 1:
             logger.info("  pass %d/%d", i + 1, n_passes)
         art = _run_cell(method, model_id, display_name, precision, spec)
+        if art.wall_seconds is not None:
+            wall_times.append(art.wall_seconds)
         if art.status != "ok":
             # Surface the failure immediately; don't average a broken run.
             art.n_passes = i + 1
+            art.pass_wall_seconds = wall_times or None
             return art
         passes.append(art)
 
     base = passes[-1]
     base.n_passes = n_passes
+    base.pass_wall_seconds = wall_times or None
+    base.wall_seconds = statistics.median(wall_times) if len(wall_times) == n_passes else None
     # Stamp hardware + software provenance for official leaderboard keying.
     base.cuda_version = spec.hardware.cuda_version
     base.torch_version = spec.hardware.torch_version
@@ -498,6 +514,7 @@ def compare(
             entry["vram_delta_mb"] = None
             entry["speed_delta_s"] = None
 
+        entry["wall_delta_s"] = a2.wall_delta_from(a1) if a1 and a2 else None
         comparisons.append(entry)
 
     return {

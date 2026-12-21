@@ -10,17 +10,19 @@ resolved sizes) and why a default took the slower compute (``compute_reason``), 
 and ``path_reason`` sit beside ``path``.
 
 It also sizes a MoE model's device expert cache (``moe_expert_cache_gib``). Unset, ``path:
-efficient`` (the lowest-VRAM path) keeps one layer's experts; elsewhere block-major (on either
-store), the SSD store's sequential loop and a looped decoder's sequential loop (on either store)
-size it before update 2 to what fits this GPU
+efficient`` set by name (the lowest-VRAM path) keeps one layer's experts; elsewhere block-major
+(on either store, and on efficient where the path was left unset: ``grows_unset``), the SSD
+store's sequential loop and a looped decoder's sequential loop (on either store) size it before
+update 2 to what fits this GPU
 (``poros.sss.tune.grow_expert_cache``): the VRAM this process could hold at setup, minus the run's
 reserved peak through update 1 and its optimizer step (whose first step makes Adam's state;
 ``stepped``), minus what an update at the run's full shape would add where update 1 was smaller
 (``poros.plan.estimate.token_bytes``, an estimate that errs high), minus a margin of ``max(3 GiB,
-0.2 x budget)``; it grows again, never shrinking, after the first update at the full shape is
-measured. An update beyond the full shape (rows longer than any measured, from a caller's loader)
-drops it to one layer for the rest of the run. The cache decides when bytes move, never which, so no
-value depends on its size.
+0.2 x budget)`` (0.1 where the allocator maps expandable segments:
+poros.sss.tune.cache_headroom); it grows again, never shrinking, after the first update at the
+full shape is measured. An update beyond the full shape (rows longer than any measured, from a
+caller's loader) drops it to one layer for the rest of the run. The cache decides when bytes
+move, never which, so no value depends on its size.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from poros.core.compute import (
     LINEAR_ATTENTION_PATH_RESUME_REFUSED,
     LINEAR_ATTENTION_PATH_RESUME_REMEDY,
 )
+from poros.core.config import expert_cache_grows_unset as grows_unset
 from poros.core.config import moe_grouping, train_path, trains_block_major
 from poros.core.errors import PorosConfigError
 from poros.preflight.compute import _RANK_REMEDY
@@ -117,6 +120,11 @@ ATTENTION_FREE_KEPT = ("deterministic is false and nothing pins math, so torch c
 ATTENTION_SWITCHED = ("Attention will use the memory-efficient kernel instead of the math backend "
                       "({reason}), so this run will not be bitwise-equal to 1.0.0. Set "
                       "memory_efficient_attention: false to keep the math backend.")
+# ran_compute's attention_unmasked: where the fused compute takes a full attention's calls with
+# no mask (the "attention" key's kernel then runs only the masked ones)
+ATTENTION_UNMASKED_ATTN32 = ("causal calls with no mask run poros.core.fused.attn32 (fp32 "
+                             "accuracy on the tensor cores); calls with a mask run the attention "
+                             "kernel recorded above")
 
 # A resume's Gated DeltaNet mode, its checkpoint's; the line said when the kernel is installed
 # (other bits than the reference's), which happens only where linear_attention: kernel or
@@ -136,8 +144,8 @@ LINEAR_ATTENTION_WINDOWED_EVAL_REFERENCE = ("reference: this checkpoint trained 
 LINEAR_ATTENTION_UNRECORDED = "reference: checkpoint recorded no linear-attention mode"
 LINEAR_ATTENTION_SWITCHED = ("Linear-attention layers will use the GPU kernel instead of the "
                              "standard implementation ({reason}), so results will differ. Poros "
-                             "enables it when linear_attention=kernel or "
-                             "POROS_LINEAR_ATTENTION=kernel is set, or when resuming or "
+                             "uses it on a CUDA GPU unless linear_attention=reference or "
+                             "POROS_LINEAR_ATTENTION=reference is set, and when resuming or "
                              "evaluating a kernel checkpoint.")
 LINEAR_ATTENTION_RESUME_REFUSED = ("Resume stopped because this checkpoint trained with the "
                                    "linear-attention kernel, which cannot run here ({why}). "
@@ -228,12 +236,27 @@ class RunCompute:
         # the expert cache's sizing: the run's full update shape (count, rows, length), set by
         # update 1; whether the cache was sized, at the full shape, or dropped for good
         self._full: Optional[tuple[int, int, int]] = None
+        # the longest row the run's data holds, where its loop said (``Run.rows_at_most``): the
+        # full shape's length, if under max_seq_length (None: max_seq_length)
+        self.data_length: Optional[int] = None
         self._pending: Optional[List[tuple[int, int]]] = None  # the update to size on next
         self._stepped = False  # an optimizer step ran since _pending's update: its peak is in
         # optimizer steps so far, and how many had run when _pending's update began (0: update 1,
         # whose peak came before the first step made the optimizer's state)
         self._steps = self._pending_steps = 0
         self._sized = self._sized_full = self._dropped = False
+        # a dense model's streamed blocks kept on the GPU after update 1 (_keep_dense_blocks):
+        # how many (None: not sized yet), update 1's micro-batch shapes until its step, and a
+        # sequential update's passes so far
+        self._dense_kept: Optional[int] = None
+        self._dense_shapes: Optional[List[tuple[int, int]]] = None
+        self._dense_passes: List[tuple[int, int]] = []
+        # the longest row its data holds (data_longest; None: max_seq_length bounds it), and once
+        # blocks are kept: the full shape they were sized beside, their ids, the room left over
+        self._data_longest: Optional[int] = None
+        self._dense_full: List[tuple[int, int]] = []
+        self._dense_ids: List[int] = []
+        self._dense_spare = 0
         # a looped decoder's visit-major loop (poros.train.visit_major): decided (on a GPU, once
         # update 1 is measured), and the device bytes it holds beyond the sequential loop
         self._visit_major_decided = False
@@ -277,6 +300,10 @@ class RunCompute:
             out["expert_optimizer"] = self.ran["expert_optimizer"]
         if "released_decoder" in self.ran:
             out["released_decoder"] = self.ran["released_decoder"]
+        if "released_in_gemm" in self.ran:
+            out["released_in_gemm"] = self.ran["released_in_gemm"]
+        if "optimizer_state" in self.ran:
+            out["optimizer_state"] = self.ran["optimizer_state"]
         if "inkling_attention" in self.ran:
             out["inkling_attention"] = self.ran["inkling_attention"]
         if "linear_attention" in self.ran and not self.linear_attention_quiet:
@@ -285,6 +312,33 @@ class RunCompute:
         if self._t.config.compute_reason:
             out["compute_reason"] = self._t.config.compute_reason
         return out
+
+    def allocator_note(self) -> None:
+        """Where the environment configures torch's allocator without expandable segments
+        (PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF), its setting is kept, and said: in the
+        log and the run's records (compute_reason). Without them the allocator leaves the
+        segments of transients of different sizes cached apart (7 to 8 GiB of 25 on
+        Qwen4-35B-A3B at 4 rows a step on an RTX 4090), VRAM a grown expert cache cannot use."""
+        import os
+
+        t = self._t
+        if t.device.type != "cuda" or t.config.cuda_expandable_segments:
+            return
+        from poros.core.compute import allocator_env_expandable
+
+        if allocator_env_expandable() is not False:
+            return
+        name = next((n for n in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+                     if os.environ.get(n)), None)
+        if name is None:  # WSL2 reads unset as off: its own reason, not the environment's
+            return
+        why = (f"expandable allocator segments off: {name}={os.environ[name]} configures torch's "
+               "allocator, and is kept; add expandable_segments:True to it for less "
+               "fragmented VRAM")
+        logger.warning("%s", why)
+        if why not in self.reasons:
+            self.reasons.append(why)
+        self.note()
 
     def note(self, **ran: Any) -> None:
         """Record what computes the run into the config (ran_compute, compute_reason)."""
@@ -349,6 +403,15 @@ class RunCompute:
 
         counts = fused.install(t.model)
         ran = bool(counts["layers"] or counts["swiglu_mlps"] or counts["linears"])
+        if cuda and fused.attn32_installed(t.model):  # the record says what runs those calls
+            self.note(attention_unmasked="attn32",
+                      attention_unmasked_reason=ATTENTION_UNMASKED_ATTN32)
+        if ran and cuda:  # a dense Qwen3.5's layers replayed from CUDA graphs at short rows
+            from poros.core.fused import layer_graphs
+
+            graphed = layer_graphs.install(t.model)
+            if graphed:
+                self.note(layer_graphs=graphed)
         if not ran:
             why = "; ".join(fused.refusals(t.model)) or "no LoRA layer the fused compute takes"
             if want:
@@ -568,7 +631,8 @@ class RunCompute:
             vocab=int(weight.shape[0]) if isinstance(weight, torch.Tensor) else 0,
             total_bytes=(None if pinned is not None
                          else int(torch.cuda.get_device_properties(t.device).total_memory)),
-            rows=self.pass_rows(), pinned=pinned, pinned_reason=pinned_reason)
+            rows=self.pass_rows(), pinned=pinned, pinned_reason=pinned_reason,
+            graphed=_graphed_model(t.model))
 
     def _run_head_choice(self) -> Any:
         from poros.core.compute import run_head_decision
@@ -686,9 +750,10 @@ class RunCompute:
         or the kernel (or, asked for by name, the windowed path: bitwise where the row is a
         multiple of 64 tokens, else within about 1e-7) installed by poros.core.linear_attention
         at module level.
-        Opt-in: unset, the reference at every length. The kernel probes the card first and keeps
-        the reference where the probe refuses. Recorded as ran_compute's linear_attention and
-        linear_attention_reason; a model without Gated DeltaNet layers records nothing. A resume
+        Unset, the kernel on a CUDA GPU at every length (1.0.5), the reference without one. The
+        kernel probes the card first and keeps the reference where the probe refuses. Recorded
+        as ran_compute's linear_attention and linear_attention_reason; a model without Gated
+        DeltaNet layers records nothing. A resume
         or an eval then takes the run's recorded mode (``keep_checkpoint_linear_attention``)."""
         from poros.core.arch_registry import registry_type
         from poros.core.compute import (
@@ -732,6 +797,7 @@ class RunCompute:
             if choice.mode == "kernel":  # the switch back the setup would have said
                 logger.warning(LINEAR_ATTENTION_REVERTED.format(mode="reference", reason=reason))
             self.note(linear_attention="reference", linear_attention_reason=choice.reason)
+            self._reference_graphs()
             return
         self.apply_linear_attention(choice.mode, choice.reason)
 
@@ -757,6 +823,7 @@ class RunCompute:
                 self.ran.update(linear_attention=mode, linear_attention_reason=reason)
             else:
                 self.note(linear_attention=mode, linear_attention_reason=reason)
+            self._reference_graphs()
             return
         from poros.core import linear_attention
 
@@ -769,11 +836,16 @@ class RunCompute:
         model = _base(self._t.model)
         if mode == "reference":
             linear_attention.uninstall(model)
+            self._reference_graphs()
         else:
-            # an active dropout inside a layer (a LoRA's on its projections): the rule level, whose
-            # backward replays only the delta rule; the module level would draw new masks when
-            # it recomputes the layer in its backward
-            level = "rule" if _gdn_dropout(model) else "module"
+            # the rule level where its blocks stream (the kernel: a blockwise loop recomputes a
+            # block before its backward already, and the module level recomputed each layer again
+            # inside it: 1.98 against 1.55 s an update, 16 of Qwen3.8-27B's layers, RTX 4090), or
+            # for an active dropout inside a layer (the module level would draw new masks when
+            # it recomputes the layer in its backward)
+            blockwise = mode == "kernel" and getattr(self._t, "block_manager", None) is not None
+            level = ("rule" if blockwise or _gdn_dropout(model) or self.ran.get("fused_compute")
+                     else "module")  # fused: out_proj adds the residual (its grad)
             verdict = functools.partial(self._linear_attention_first_call, level)
             done = linear_attention.install(model, mode, level=level, device=self._t.device,
                                             on_verdict=verdict)
@@ -790,7 +862,61 @@ class RunCompute:
         self.note(linear_attention=mode, linear_attention_reason=reason)
         if mode == "kernel":  # whether the model's first call has made its verdict yet
             self.note(linear_attention_decided=False)
-            logger.warning(LINEAR_ATTENTION_SWITCHED.format(reason=reason))
+            from poros.core.compute import LINEAR_ATTENTION_DEFAULT
+
+            # the default says so in the debug log; a kernel asked for or kept, on the screen
+            (logger.info if reason == LINEAR_ATTENTION_DEFAULT else logger.warning)(
+                LINEAR_ATTENTION_SWITCHED.format(reason=reason))
+
+    def _reference_graphs(self) -> None:
+        """On CUDA, the reference rule replayed from CUDA graphs (the same kernels: the same
+        values, poros.core.rule_graphs)."""
+        if self._t.device.type == "cuda" and self._t.model is not None:
+            from poros.core import rule_graphs
+
+            if rule_graphs.install(_base(self._t.model)):
+                logger.info("linear attention: the reference rule replays CUDA graphs")
+
+    def install_precision(self) -> None:
+        """config.precision on a dense model's kernels (after install_dense and
+        install_linear_attention): "full" keeps both at fp32 accuracy; "fast" multiplies the
+        linear-attention kernel and attn32 in one 16-bit product each (where they run).
+        Recorded as ran_compute's precision, with what took it. A MoE model's expert optimizer
+        with 8-bit moments took fast at its build, and recorded it then."""
+        if getattr(getattr(self._t, "optimizer", None), "fp8", False):
+            return
+        want = getattr(self._t.config, "precision", "full") or "full"
+        took = []
+        if self._t.device.type == "cuda":
+            if self.ran.get("linear_attention") == "kernel":
+                from poros.core import linear_attention
+
+                linear_attention.set_precision(want)
+                took.append("linear attention")
+            if self.ran.get("attention_unmasked") == "attn32":
+                from poros.core.fused import attn32
+
+                attn32.set_precision(want)
+                took.append("full attention (attn32)")
+        if want == "fast" and took:
+            why = (f"{' and '.join(took)}: one 16-bit product a multiply, fp32 sums; "
+                   "deterministic")
+        elif want == "fast":
+            want, why = "full", "precision fast asked, but no kernel that takes it runs here"
+        else:
+            why = None
+            self.ran.pop("precision_reason", None)  # a fast run's, before a resume's full
+        self.note(precision=want, **({"precision_reason": why} if why else {}))
+
+    def keep_checkpoint_precision(self, saved: Optional[dict]) -> None:
+        """A resume, or an eval, of a checkpoint runs the precision its run recorded
+        (poros.preflight.resume.keep_precision), installed again on the mode it runs. No readable
+        config (``saved`` None): this run's own stands."""
+        if isinstance(saved, dict):
+            from poros.preflight.resume import keep_precision
+
+            keep_precision(self._t.config, (saved.get("ran_compute") or {}).get("precision"))
+            self.install_precision()
 
     def _linear_attention_kernel_refused(self) -> Optional[str]:
         """Why the kernel cannot run on this device (no CUDA GPU, or the card's probe refuses
@@ -932,11 +1058,16 @@ class RunCompute:
         0 elsewhere (the efficient path, the sequential loop). (A quarter of a 24 GB
         card held 6 of a 72B block's 7.0 GB at block size 4: the rest were dequantized again
         for every micro-batch, 2,000 dequantizations an update where 560 would do.)"""
+        if train_path(self._t.config) != "fast":
+            return 0
+        return self._block_dequant_mb()
+
+    def _block_dequant_mb(self) -> int:
+        """MiB of the largest block's dequantized 4-bit weights (bf16), at most half the
+        device's memory; 0 where there are none (no CUDA, no bitsandbytes, no blocks)."""
         t = self._t
         bm = t.block_manager
-        if bm is None or train_path(t.config) != "fast":
-            return 0
-        if t.device.type != "cuda" or not torch.cuda.is_available():
+        if bm is None or t.device.type != "cuda" or not torch.cuda.is_available():
             return 0
         try:
             import bitsandbytes as bnb
@@ -1020,6 +1151,7 @@ class RunCompute:
                     expert_grouping=moe_grouping(config),
                     # block-major: one MoE layer per block, so its experts decode once for all G
                     dense_block_size=1 if trains_block_major(config) else None,
+                    lora_target_modules=getattr(config, "lora_target_modules", None),
                 ),
             )
         except ValueError as exc:  # an explicit fused the model's experts cannot take
@@ -1063,6 +1195,26 @@ class RunCompute:
         if isinstance(store, ReleasedExpertStore):
             self.note(released_decoder=store.decoder(self._t.device))
             store.on_decoder_switch(self._released_decoder_switched)
+            self._record_in_gemm(model, store)
+
+    def _record_in_gemm(self, model: nn.Module, store: Any) -> None:
+        """Whether each released format's experts decode inside the fused GEMMs on this card
+        (poros.moe.inkling2.fused._in_gemm_on: its probe, run now at setup), as ran_compute's
+        released_in_gemm, ``{"nvfp4": bool, "mxfp8": bool}``."""
+        if self._t.device.type != "cuda":
+            return
+        from poros.moe.inkling2 import fused as ink_fused
+        from poros.moe.modules import ManagedMoeBlock
+
+        seen: Dict[str, bool] = {}
+        for module in model.modules():
+            if not isinstance(module, ManagedMoeBlock) or module.store is not store:
+                continue
+            fmt = store.formats[module.layer_idx]
+            if fmt not in seen and ink_fused._static_reason(module) is None:
+                seen[fmt] = ink_fused._in_gemm_on(module, self._t.device, fmt)
+        if seen:
+            self.note(released_in_gemm=seen)
 
     def take_default_attention(self, choice: Dict[str, Any], texts: list) -> None:
         """The run's attention as decided once for its construction
@@ -1292,11 +1444,13 @@ class RunCompute:
                   softcap_loss_reason=SOFTCAP_LOSS_LOOPED if looped else SOFTCAP_LOSS_SET)
 
     def moe_cache_cap_bytes(self) -> Optional[int]:
-        """moe_expert_cache_gib as bytes. Unset: 0 (one layer) on path efficient, the lowest-VRAM
-        path; None (no cap: what fits this GPU) elsewhere."""
+        """moe_expert_cache_gib as bytes. Unset: 0 (one layer) on path efficient set by name,
+        the lowest-VRAM path; None (no cap: what fits this GPU) elsewhere, a path left unset
+        among it (grows_unset)."""
         gib = getattr(self._t.config, "moe_expert_cache_gib", None)
         if gib is None:
-            return 0 if train_path(self._t.config) == "efficient" else None
+            return (0 if train_path(self._t.config) == "efficient"
+                    and not grows_unset(self._t.config) else None)
         return int(float(gib) * (1 << 30))
 
     # -- the MoE expert cache ---------------------------------------------------------------
@@ -1315,7 +1469,7 @@ class RunCompute:
         path = train_path(self._t.config)
         looped = getattr(getattr(self._t, "model", None), "poros_visits", False)
         reason = ("one layer: path efficient, the lowest-VRAM path"
-                  if path == "efficient" and not set_cap
+                  if path == "efficient" and not set_cap and not grows_unset(self._t.config)
                   else "one layer: the sequential loop does not grow it"
                   if path == "sequential" and self._t.config.store != "ssd" and not looped
                   else CACHE_WAITS_FOR_STATE if _bounded_loop(getattr(self._t, "model", None))
@@ -1340,16 +1494,233 @@ class RunCompute:
         shape."""
         cfg = self._t.config
         if self._full is None:
+            # an update past it would drop the cache for the run (cache_before_update)
+            length = min(cfg.max_seq_length, self.data_length or cfg.max_seq_length)
             self._full = (max(cfg.gradient_accumulation_steps, len(shapes)),
                           max([cfg.per_device_batch_size] + [r for r, _ in shapes]),
-                          max([cfg.max_seq_length] + [n for _, n in shapes]))
+                          max([length] + [n for _, n in shapes]))
         self._pending, self._stepped = list(shapes), False
         self._pending_steps = self._steps
+        if self._steps == 0:
+            self._state_before_first_step(model, shapes)
+
+    def _state_before_first_step(self, model: nn.Module, shapes: List[tuple[int, int]]) -> None:
+        """Update 1's passes ran, its optimizer step not yet (the step makes Adam's state): a MoE
+        model's ExpertAdamW keeps its bf16 moments and remainders in page-locked host RAM from
+        the start (``ExpertAdamW.state_to_host``: the same stored bits; each step copies a
+        parameter's up and back) only where they would not fit beside the run on the GPU: update
+        1's allocated peak, plus the state's bytes, plus what an update at the run's full shape
+        adds, plus the expert cache's headroom (``cache_headroom``), past the VRAM this process
+        may hold. Where they fit they stay on the GPU (faster: Qwen4-35B-A3B on a full RTX 4090
+        at four rows of 1,024 tokens, 1.85 s an update against 1.93 with them in host RAM). A
+        looped decoder decides at its cache's sizing (``_state_to_host``); precision fast keeps
+        8-bit moments on the GPU; ``POROS_OPTIMIZER_STATE=device`` keeps them there.
+        Recorded as ran_compute's optimizer_state."""
+        import os
+
+        opt = getattr(self._t, "optimizer", None)
+        dev = self._t.device
+        if (dev.type != "cuda" or not torch.cuda.is_available() or _bounded_loop(model)
+                or not hasattr(opt, "state_to_host") or getattr(opt, "host_state", False)
+                or getattr(opt, "fp8", False) or getattr(model, "_poros_moe_store", None) is None
+                or any(opt.state.values())):  # a resume's restored moments: kept where they are
+            return
+        if os.environ.get(OPTIMIZER_STATE_ENV, "").strip().lower() == "device":
+            return
+        hosted = [p for g in opt.param_groups for p in g["params"]  # what _hosts would move
+                  if p.dtype == torch.bfloat16 and p.device.type == "cuda"]
+        state = 3 * sum(p.numel() * p.element_size() for p in hosted)  # m, v, remainder
+        if not state:
+            return
+        from poros.sss.tune import cache_headroom, vram_budget
+
+        budget = min(int(self.vram_budget or vram_budget(dev) or 0), int(vram_budget(dev) or 0))
+        if budget <= 0:
+            return
+        count, rows, length = self._full or (len(shapes), 1, 0)
+        longer = 0.0
+        if any(r < rows or n < length for r, n in shapes) or len(shapes) < count:
+            from poros.plan.estimate import token_bytes
+
+            text = getattr(model.config, "get_text_config", lambda: model.config)().to_dict()
+            whole = token_bytes(text, path=train_path(self._t.config), entry="moe",
+                                block_size=None, shapes=[(rows, length)] * count)
+            this = token_bytes(text, path=train_path(self._t.config), entry="moe",
+                               block_size=None, shapes=list(shapes))
+            if whole is not None and this is not None:
+                longer = max(whole - this, 0.0)
+        peak = int(torch.cuda.max_memory_allocated(dev))
+        expandable = getattr(self._t.config, "cuda_expandable_segments", False) is True
+        margin = cache_headroom(budget, expandable)
+        need = peak + state + int(longer) + margin
+        if need <= budget:
+            return
+        opt.state_to_host()
+        g = 2**30
+        self.note(optimizer_state=(
+            f"host: {state / g:.2f} GiB of the expert adapters' moments and remainders in "
+            f"page-locked host RAM, copied up and back at each step: on the GPU they would take "
+            f"the run past the {budget / g:.2f} GiB this process may hold ({peak / g:.2f} GiB "
+            f"update 1's peak + {state / g:.2f} GiB + {longer / g:.2f} GiB for the run's longest "
+            f"update + {margin / g:.2f} GiB headroom)"))
+        logger.warning("Expert optimizer state in host RAM: %s", self.ran["optimizer_state"])
 
     def stepped(self) -> None:
         """The optimizer stepped: the update before it is measured through its step."""
         self._stepped = True
         self._steps += 1
+        if self._dense_shapes is not None:  # a dense update 1, measured through its step
+            shapes, self._dense_shapes = self._dense_shapes, None
+            self._keep_dense_blocks(shapes)
+
+    # -- a dense model's streamed blocks, kept on the GPU where they fit ---------------------
+
+    def data_longest(self, tokens: Optional[int]) -> None:
+        """The longest row (tokens) of every pass the run takes, where its data is known before
+        update 1 (a recipe run's training and held-out rows, as built): kept blocks are sized
+        beside an update at that length instead of max_seq_length (``_keep_dense_blocks``). A
+        pass found longer gives blocks back first (``dense_fits``)."""
+        self._data_longest = int(tokens) if tokens else None
+
+    def dense_fits(self, shapes: List[tuple[int, int]]) -> None:
+        """An update (or a sequential pass) of micro-batches ``shapes`` runs next. Where one is
+        longer or wider than the full shape the kept blocks were sized beside, or there are more
+        of them, enough kept blocks are streamed again first to free what it adds (the dequant
+        cache too, where they are not enough): the same values, only where the bytes live
+        changes. Nothing where no block is kept."""
+        if not self._dense_ids or not shapes or not self._dense_full:
+            return
+        (rows, length), count = self._dense_full[0], len(self._dense_full)
+        if (len(shapes) <= count and max(r for r, _ in shapes) <= rows
+                and max(n for _, n in shapes) <= length):
+            return
+        from poros.plan.estimate import token_bytes
+
+        t, cfg = self._t, self._t.config
+        full = [(max([rows] + [r for r, _ in shapes]), max([length] + [n for _, n in shapes]))] * (
+            max(count, len(shapes)))
+        text = getattr(t.model.config, "get_text_config", lambda: t.model.config)().to_dict()
+        args = dict(path=train_path(cfg), entry="dense", block_size=cfg.block_size)
+        now = token_bytes(text, shapes=full, **args)
+        was = token_bytes(text, shapes=self._dense_full, **args)
+        need = None if now is None or was is None else int(max(now - was, 0)) - self._dense_spare
+        bm, back = t.block_manager, []
+        while self._dense_ids and (need is None or need > 0):  # unknown: every one goes back
+            block = self._dense_ids.pop()
+            freed = bm.stream_again([block])
+            back.append(block)
+            if need is not None:
+                need -= freed
+        cache = getattr(t, "_nf4_dequant_cache", None)
+        if (need is None or need > 0) and cache is not None and cache.max_bytes > 0:
+            need = None if need is None else need - cache.max_bytes
+            cache.max_bytes = 0  # its blocks dequantize a micro-batch at a time from here
+        self._dense_full, self._dense_kept = full, len(self._dense_ids)
+        self._dense_spare = max(0, -need) if need is not None else 0
+        if t.device.type == "cuda":
+            torch.cuda.empty_cache()
+        why = (f"{len(back)} kept blocks streamed again before an update of {full[0][0]} x "
+               f"{full[0][1]} tokens, longer than the {rows} x {length} they were kept beside")
+        self.note(resident_blocks_kept=self._dense_kept, resident_blocks_reason=why)
+        logger.warning("dense blocks: %s", why)
+
+    def dense_pass(self, shape: tuple[int, int]) -> None:
+        """A sequential pass of a dense model's micro-batch ``shape`` (rows, padded length) began:
+        kept for ``dense_update`` at the end of its update's passes (``dense_fits`` first)."""
+        self.dense_fits([shape])
+        if self._dense_kept is None:
+            self._dense_passes.append(shape)
+
+    def dense_update(self, shapes: Optional[List[tuple[int, int]]] = None) -> None:
+        """A dense model's update of micro-batches ``shapes`` (``dense_pass``'s where None) ran,
+        its frozen blocks streamed: the first one sizes, once its optimizer step has run too
+        (``stepped``), the blocks that stay on the GPU from then on (``_keep_dense_blocks``)."""
+        shapes = list(shapes) if shapes is not None else self._dense_passes
+        self._dense_passes = []
+        if self._dense_kept is None and shapes:
+            self._dense_kept, self._dense_shapes = 0, shapes
+
+    def _dense_room(self, longer: int) -> int:
+        """Bytes the run leaves free for kept blocks (``_keep_dense_blocks``): the budget (the
+        lower of the one measured when training started and now) less the reserved peak so far,
+        ``longer``, the headroom a decided placement leaves (poros.plan.make: the larger of
+        HEADROOM_SHARE of the card and HEADROOM_MIN_GIB) and the layer graphs' budget."""
+        from poros.plan.make import HEADROOM_MIN_GIB, HEADROOM_SHARE
+        from poros.sss.tune import vram_budget
+
+        dev = self._t.device
+        budget = min(int(self.vram_budget or 0), int(vram_budget(dev) or 0))
+        total = torch.cuda.get_device_properties(dev).total_memory
+        headroom = max(HEADROOM_MIN_GIB * 2**30, HEADROOM_SHARE * total)
+        graphs = 0  # the layer graphs' budget (poros.core.fused.layer_graphs)
+        if self.ran.get("layer_graphs"):
+            from poros.core.fused import layer_graphs
+
+            graphs = layer_graphs.held_back(dev)
+        return int(budget - torch.cuda.max_memory_reserved(dev) - longer - headroom - graphs)
+
+    def _keep_dense_blocks(self, shapes: List[tuple[int, int]]) -> None:
+        """Keep as many of a dense model's streamed blocks on the GPU as the room update 1 left
+        holds: the budget (the lower of the one measured when training started and now) less
+        update 1's reserved peak, what an update at the run's full shape would add beside it
+        (config.json's bound, ``token_bytes``) and the headroom a decided placement leaves
+        (``poros.plan.make.headroom_gib``); spread evenly (``resident_block_ids``). A kept block
+        is the same tensors, never copied again: when bytes move changes, never which, so no
+        value does (``resident_blocks``). Recorded as ran_compute's resident_blocks_kept.
+        ``POROS_KEEP_BLOCKS=0`` streams them all."""
+        import os
+
+        t = self._t
+        bm = t.block_manager
+        if (bm is None or t.device.type != "cuda" or getattr(t, "_metal", False)
+                or getattr(bm, "ssd_store", None) is not None or self.vram_budget is None
+                or os.environ.get("POROS_KEEP_BLOCKS", "1").strip() == "0"):
+            return
+        kept = set(getattr(bm, "resident_block_ids", ()))
+        streamed = [b.block_id for b in bm.blocks if b.block_id not in kept]
+        sizes = [sum(x.numel() * x.element_size() for x in bm._cpu_weight_store.get(b, {}).values())
+                 for b in streamed]
+        if not streamed or not all(sizes):
+            return
+        from poros.core.residency import resident_block_ids
+        from poros.plan.estimate import token_bytes
+
+        cfg = t.config
+        # the longest pass the run takes: its data's longest row where known (data_longest),
+        # else max_seq_length; a longer pass later gives blocks back first (dense_fits)
+        length = min(cfg.max_seq_length, self._data_longest or cfg.max_seq_length)
+        full = [(max([cfg.per_device_batch_size] + [r for r, _ in shapes]),
+                 max([length] + [n for _, n in shapes]))] * max(
+                     cfg.gradient_accumulation_steps, len(shapes))
+        text = getattr(t.model.config, "get_text_config", lambda: t.model.config)().to_dict()
+        args = dict(path=train_path(cfg), entry="dense", block_size=cfg.block_size)
+        whole, this = token_bytes(text, shapes=full, **args), token_bytes(text, shapes=shapes,
+                                                                          **args)
+        if whole is None or this is None:
+            return
+        room = self._dense_room(int(max(whole - this, 0)))
+        cache = ""
+        if (train_path(cfg) == "efficient" and getattr(cfg, "nf4_dequant_cache_mb", 0) is None
+                and not getattr(t, "_auto_cache_mb", None)):
+            # first one block's dequantized weights for all its micro-batches (the fast path's
+            # cache): each 4-bit weight is dequantized twice an update instead of three times a
+            # micro-batch, where a kept block saves only its copies, which overlap the compute
+            mb = self._block_dequant_mb()
+            if 0 < mb << 20 <= room:
+                t._auto_cache_mb, room = mb, room - (mb << 20)
+                cache = f"; one block's dequantized weights kept for its micro-batches ({mb} MiB)"
+        n = min(len(streamed), max(0, room) // max(sizes))
+        ids = [streamed[i] for i in resident_block_ids(len(streamed), n)]
+        moved = bm.keep_resident(ids, t.device) if ids else 0
+        self._dense_kept, self._dense_ids, self._dense_full = moved, list(ids[:moved]), full
+        self._dense_spare = max(0, room) - n * max(sizes)
+        said = (f"; its data's longest row is {length:,} tokens"
+                if length < cfg.max_seq_length else "")
+        why = (f"{moved} of {len(streamed)} streamed blocks kept on the GPU after update 1: "
+               f"{max(0, room) / 2**30:.2f} GiB of room beside its peak, an update at the "
+               f"full shape ({(whole - this) / 2**30:.2f} GiB more{said}) and the headroom{cache}")
+        self.note(resident_blocks_kept=moved, resident_blocks_reason=why)
+        logger.info("dense blocks: %s", why)
 
     def state_restored(self) -> None:
         """A checkpoint's optimizer moments were loaded (a resume; the caller calls this only
@@ -1590,6 +1961,40 @@ class RunCompute:
         self.note(moe_visit_reuse=on, moe_visit_reuse_reason=why)
         return need if on else 0
 
+    def _state_to_host(self, model: nn.Module) -> int:
+        """A looped decoder on CUDA (Inkling 2 Mini) whose expert cache cannot hold every
+        expert: ExpertAdamW's bf16 moments and remainders move to page-locked host RAM
+        (``ExpertAdamW.state_to_host``: each step copies a parameter's up and back; the same
+        stored bits), so the cache grows into their bytes, which stream every update otherwise
+        many times over. Returns the device bytes freed (0: not such a run, already moved,
+        precision fast, or ``POROS_OPTIMIZER_STATE=device``). Recorded as ran_compute's
+        optimizer_state."""
+        import os
+
+        opt = getattr(self._t, "optimizer", None)
+        if (self._t.device.type != "cuda" or not _bounded_loop(model)
+                or not hasattr(opt, "state_to_host")):
+            return 0
+        if os.environ.get(OPTIMIZER_STATE_ENV, "").strip().lower() == "device":
+            self.note(optimizer_state=f"device: {OPTIMIZER_STATE_ENV}=device")
+            return 0
+        store = getattr(model, "_poros_moe_store", None)
+        residency = _residency(model)
+        if store is None or residency is None:
+            return 0
+        from poros.sss.tune import store_nbytes
+
+        if store_nbytes(store) <= int(getattr(residency, "_capacity", 0) or 0):
+            return 0
+        freed = int(opt.state_to_host())
+        if freed:
+            torch.cuda.empty_cache()
+            self.note(optimizer_state=(
+                f"host: {freed / 2**30:.2f} GiB of the expert adapters' moments and remainders "
+                "in page-locked host RAM, copied up and back at each step, so the expert cache "
+                "holds more"))
+        return freed
+
     def _size(self, model: nn.Module, shapes: List[tuple[int, int]]) -> None:
         """Size the expert cache to what fits (the module docstring) on the run's peak through an
         update of ``shapes``: after update 1, and again, larger only, after the first update at
@@ -1607,8 +2012,9 @@ class RunCompute:
             count, rows, length = self._full  # the largest of what it grows, a choice of loop
             full = len(shapes) >= count and all(r >= rows and n >= length for r, n in shapes)
             visit_major = self._visit_major(model, full, shapes)
+        auto = grows_unset(cfg)
         if getattr(cfg, "moe_expert_cache_gib", None) is None and \
-                train_path(cfg) == "efficient":
+                train_path(cfg) == "efficient" and not auto:
             return  # one layer: recorded at prepare
         count, rows, length = self._full
         full = len(shapes) >= count and all(r >= rows and n >= length for r, n in shapes)
@@ -1630,14 +2036,24 @@ class RunCompute:
                            "(config.json does not size a larger one)")
                 return
             longer = max(whole - this, 0.0)
+        from poros.moe.qwen4 import layer_graphs
+        from poros.plan.estimate import layer_activation_bytes
         from poros.sss.tune import grow_expert_cache, keep_visit_blocks
+
+        # a Qwen4 model's layer graphs: what they may grow to beyond update 1's, beside the room
+        # left a layer's activations to grow to the full shape (theirs where they run as graphs)
+        text = getattr(model.config, "get_text_config", lambda: model.config)().to_dict()
+        act_room = 0.0 if full else (layer_activation_bytes(text, "moe", [(rows, length)])
+                                     - layer_activation_bytes(text, "moe", shapes))
+        longer += layer_graphs.held_back(self._t.device, rows * length, act_room)
 
         # a looped decoder's expert-output reuse first (it saves a visit's expert compute in
         # every backward), then its attention blocks (copied in at every visit, and small beside
         # the experts); the expert cache then leaves their bytes free
         # what the visit-major loop holds is left free, as a longer update's bytes are
         longer += visit_major
-        reuse = self._visit_reuse(model, int(longer))
+        # path left unset: the expert cache alone grows (efficient's other choices stand)
+        reuse = 0 if auto else self._visit_reuse(model, int(longer))
         self._grown_reuse += reuse
         # moe_expert_cache_gib bounds all the run grows after update 1: the reuse and the kept
         # attention blocks come out of it, beside what the cache already holds; at a second
@@ -1645,18 +2061,28 @@ class RunCompute:
         # beyond the measured peak: ``longer``)
         cap = self.moe_cache_cap_bytes()
         floor = int(getattr(_residency(model), "_capacity", 0) or 0)
-        kept = keep_visit_blocks(
-            model, self._t.device, budget=self.vram_budget, longer=int(longer) + reuse,
+        # a looped decoder whose experts the cache cannot all hold: the optimizer's state to
+        # host RAM first, its bytes taken off the measured peak (not where the cap leaves the
+        # cache no room to grow)
+        freed = (0 if cap is not None and cap - self._grown_reuse - self._grown_kept <= floor
+                 else self._state_to_host(model))
+        credit = {"credit": freed} if freed else {}
+        kept = 0 if auto else keep_visit_blocks(
+            model, self._t.device, budget=self.vram_budget, longer=int(longer) + reuse, **credit,
             max_bytes=None if cap is None
             else max(cap - floor - self._grown_reuse - self._grown_kept, 0))
         self._grown_kept += kept
         if kept:
             logger.info("Looped decoder: %.2f GiB of attention weights kept on the device",
                         kept / 2**30)
+        # expandable segments' margin (poros.sss.tune.cache_headroom), a looped decoder's too:
+        # the layer buffers its bounded copies leave on the copy stream are in the measured peak
+        margin = ({"expandable": True}
+                  if getattr(self._t.config, "cuda_expandable_segments", False) is True else {})
         fit = grow_expert_cache(
             model, self._t.device,
             None if cap is None else max(cap - self._grown_reuse - self._grown_kept, 0),
-            budget=self.vram_budget, longer=int(longer) + reuse + kept)
+            budget=self.vram_budget, longer=int(longer) + reuse + kept, **credit, **margin)
         self._sized, self._sized_full = True, full
         if fit is not None:
             self.record_cache(moe_expert_cache_bytes=fit.capacity, reason=fit.reason())
@@ -1665,6 +2091,11 @@ class RunCompute:
                            fit.capacity / 2**30,
                            "an update at the full shape" if full
                            else "update 2" if _bounded_loop(model) else "update 1", fit.reason())
+
+
+#: ``POROS_OPTIMIZER_STATE=device`` keeps a looped decoder's optimizer state on the GPU (for
+#: measurements): otherwise ``_state_to_host`` decides
+OPTIMIZER_STATE_ENV = "POROS_OPTIMIZER_STATE"
 
 
 def _visit_runner(model: Optional[nn.Module]) -> Any:
@@ -1738,11 +2169,27 @@ def softcap_loss_cap(model: nn.Module) -> Optional[float]:
 
 
 def out_of_memory(trainer: Any, *, block_size: Optional[int], seq_len: Optional[int]) -> Any:
-    """The out-of-memory error a training pass raises (``PorosOOMError``): its usual fix, and
-    for a looped decoder's run on the fused expert kernels also ``LOOPED_FUSED_OOM``."""
-    from poros.core.errors import PorosOOMError
+    """The out-of-memory error a training pass raises (``PorosOOMError``): its usual fix (on
+    a MoE run, path=sequential and a shorter length: it takes no block_size; with adapters
+    beside its experts, also lora_target_modules=experts, unless a resume or init_adapter fixed
+    the adapter's shape), and for a looped decoder's run on the fused expert kernels also
+    ``LOOPED_FUSED_OOM``."""
+    from poros.core.config import train_path
+    from poros.core.errors import OOM_MOE_LAYER_ADAPTERS, PorosOOMError
+    from poros.moe.adapters import LayerLoraLinear
 
-    return with_reference_remedy(PorosOOMError(block_size=block_size, seq_len=seq_len), trainer)
+    # a MoE run takes no block_size: its hint names path=sequential and the length instead
+    model = getattr(trainer, "model", None)
+    moe = getattr(model, "_poros_moe_store", None) is not None
+    err = PorosOOMError(block_size=None if moe else block_size, seq_len=seq_len,
+                        moe_path=train_path(trainer.config) if moe else None,
+                        resumed=bool(getattr(trainer, "_resumed", False)))
+    # a resume, or a run from an adapter, keeps its adapter's shape: no other targets
+    if (moe and not getattr(trainer, "_resumed", False)
+            and not getattr(trainer.config, "init_adapter", None)
+            and any(isinstance(m, LayerLoraLinear) for m in getattr(model, "modules", list)())):
+        err.info.remediation = f"{err.info.remediation} {OOM_MOE_LAYER_ADAPTERS}"
+    return with_reference_remedy(err, trainer)
 
 
 def with_reference_remedy(err: Any, trainer: Any) -> Any:
@@ -1850,3 +2297,14 @@ def _attention_mode(model: nn.Module) -> str:
             return text.poros_attention
     return "fused" if modeling.fused_attention() else "eager"
 
+
+def _graphed_model(model: Any) -> bool:
+    """Whether the loaded model is a dense Qwen3.5 (poros.preflight.fit.graphed_model of its
+    config, as the plan reads config.json)."""
+    from poros.preflight.fit import graphed_model
+
+    config = getattr(model, "config", None)
+    try:
+        return graphed_model(config.to_dict() if config is not None else None)
+    except Exception:  # noqa: BLE001 -- a config without to_dict: not one
+        return False

@@ -697,3 +697,70 @@ def test_which_published_lengths_can_take_the_chunked_head_unset():
             assert pair == ("chunked" if switches else "full"), (gib, vocab)
     assert compute.head_choice(_cfg(max_seq_length=512), vocab=262_144,
                                total_bytes=CARD_8, rows=2).kernel == "chunked"
+
+
+def test_the_updates_uploaded_head_is_widened_once_and_kept(tmp_path, monkeypatch):
+    """A compact head's bf16 upload asked for in fp32 (the full logits, the chunked run head's
+    fp32 GEMM) is widened on its device once, to the host table's own cast, and every later call
+    of the update takes that copy: no pageable copy of the table a call."""
+    torch = pytest.importorskip("torch")
+    from poros.core.tables import cast_to
+    from poros.train.head import DeviceHead
+
+    host = torch.randn(48, 16).to(torch.bfloat16)
+    head = DeviceHead(types.SimpleNamespace())
+    head.weight_device = host.clone()
+    first = head.update_weight(torch.device("cpu"), torch.float32)
+    assert first.dtype == torch.float32 and torch.equal(first, cast_to(host, first.device,
+                                                                        torch.float32))
+    assert head.weight_device is first
+    assert head.update_weight(torch.device("cpu"), torch.float32) is first
+    head.weight_device = None
+    assert head.update_weight(torch.device("cpu"), torch.float32) is None
+
+
+def test_the_chunked_head_multiplies_only_the_rows_with_a_target(monkeypatch):
+    """HeadTokenLogprobs computes the logits of the positions with a target alone (the others
+    are 0 and take no gradient), and without a gradient forms no row gradients."""
+    torch = pytest.importorskip("torch")
+    from poros.core.fused import head
+
+    rows = []
+    real = head.HeadTokenLogprobs._logits
+
+    def seen(hc, W, dense):
+        rows.append(hc.shape[0])
+        return real(hc, W, dense)
+
+    monkeypatch.setattr(head.HeadTokenLogprobs, "_logits", staticmethod(seen))
+    g = torch.Generator().manual_seed(3)
+    h = torch.randn(2, 9, 16, generator=g, requires_grad=True)
+    W = torch.randn(40, 16, generator=g)
+    target = torch.randint(0, 40, (2, 9), generator=g)
+    target[0, 4:] = -100
+    target[1, :2] = -100
+    lp = head.head_token_logprobs(h, W, target, None, True)
+    assert rows == [int((target != -100).sum())]
+    assert bool((lp[target == -100] == 0).all())
+    lp.sum().backward()
+    assert bool((h.grad[target == -100] == 0).all())
+    with torch.no_grad():
+        head.head_token_logprobs(h, W, target, None, True)
+
+
+def test_a_dense_qwen35_takes_the_chunked_head_at_every_length():
+    """1.0.5: a dense Qwen3.5 model's run head is chunked unset, at any rows and length; set, a
+    resume's record, or a head that is not plain decide as before."""
+    def inputs(**kw):
+        base = dict(dense_cuda=True, loss_chunked=False, linear_no_bias=True, frozen=True,
+                    table_fp32=True, vocab=Q27_VOCAB, total_bytes=CARD_24, rows=1, graphed=True)
+        return compute.RunHeadInputs(**{**base, **kw})
+
+    for length in (256, 1024, 2048):
+        got = compute.run_head_decision(_cfg(max_seq_length=length), inputs())
+        assert got.kernel == "chunked" and got.reason == compute.HEAD_GRAPHED
+    assert compute.run_head_decision(_cfg(chunked_head=False), inputs()).kernel == "full"
+    assert compute.run_head_decision(_cfg(), inputs(linear_no_bias=False)).kernel == "full"
+    assert compute.run_head_decision(_cfg(), inputs(pinned="full")).kernel == "full"
+    assert compute.run_head_decision(_cfg(max_seq_length=512), inputs(graphed=False)).kernel \
+        == "full"

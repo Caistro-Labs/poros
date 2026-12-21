@@ -311,6 +311,7 @@
      "lora_dropout": 0.0,
      "per_device_batch_size": 1,
      "gradient_accumulation_steps": 8,
+     "path": "efficient",
      "store": "ram"
     },
     "loop": "sft",
@@ -386,6 +387,7 @@
      "lora_dropout": 0.0,
      "per_device_batch_size": 1,
      "gradient_accumulation_steps": 8,
+     "path": "efficient",
      "store": "ssd"
     },
     "loop": "sft",

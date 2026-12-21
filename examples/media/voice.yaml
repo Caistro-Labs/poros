@@ -1,0 +1,15 @@
+media: voice
+data: speech/train.jsonl
+validation_data: speech/validation.jsonl
+output: runs/voice
+# Uncomment to reuse prepared F5 mels across runs with overlapping recordings.
+# voice_feature_cache: .cache/voice-mels
+device: cuda
+execution: streamed
+train_dtype: bf16
+kernel: reference
+rank: 16
+learning_rate: 0.000035
+gradient_accumulation: 4
+steps: 500
+seed: 82

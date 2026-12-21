@@ -3,7 +3,7 @@
 Fine-tune models bigger than your GPU.
 
 Poros keeps the frozen 4-bit base in
-your computer's RAM, or a MoE model's experts on an SSD, and copies it to the GPU a few layers at a
+your computer's RAM, or on an SSD, and copies it to the GPU a few layers at a
 time. The GPU holds the adapters you're training and the layers in use. Poros runs on NVIDIA GPUs
 under Linux and on Apple silicon Macs, from the command line or step by step in Python.
 
@@ -27,6 +27,8 @@ What it trains on hardware people own:
 - [Quickstart](quickstart.md): one run, from your data to a model you can serve
 
 ## Guides
+
+- Train a captioned image or audio adapter and render a sample. [Media](media.md)
 
 - [Training](training.md): objectives, data, what fits, checkpoints and resume
 - [Streaming and memory](streaming.md): where the base waits, and which path to pick

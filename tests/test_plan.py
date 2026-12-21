@@ -70,7 +70,9 @@ DENSE_RECEIPTS = {"lora_dropout": 0.0, "nf4_load_strategy": "gpu",
 # The MoE receipts' loop: sequential (a MoE run on CUDA takes block-major accumulation by default:
 # tests/core/test_block_major_default.py), and their expert compute: reference (a MoE run on CUDA
 # takes the fused compute by default: poros.core.config.moe_compute).
-SEQUENTIAL = {"path": "sequential", "moe_expert_compute": "reference"}
+# And their targets: the experts alone (with no config.json the plan cannot size more).
+SEQUENTIAL = {"path": "sequential", "moe_expert_compute": "reference",
+              "lora_target_modules": "experts"}
 RTX3090 = PlanGpu(name="NVIDIA GeForce RTX 3090", total_gib=24.0, free_gib=23.5, source="torch")
 
 
@@ -362,6 +364,46 @@ def _moe_plan(host_free_gib, **kw):
                      gpu=RTX3090, model_config=QWEN3_30B, host_free_gib=host_free_gib)
 
 
+def test_adapters_beside_the_experts_keep_the_measured_refusal_and_label_its_figures():
+    """The default MoE adapters on a card with less free than the experts alone measured: still
+    refused; the experts-alone step time and host RAM are estimates for this run."""
+    card = PlanGpu(name="NVIDIA GeForce RTX 3090", total_gib=24.0, free_gib=8.0, source="torch")
+    kw = dict(path="sequential", moe_expert_compute="reference", lora_rank=16, lora_dropout=0.05,
+              per_device_batch_size=1, gradient_accumulation_steps=1)
+    alone, both = (make_plan(_cfg(lora_target_modules=t, **kw), model_type="qwen3_moe",
+                             support="validated", entry="moe", gpu=card,
+                             model_config=QWEN3_30B) for t in ("experts", None))
+    assert alone.fits is False and alone.s_per_step.source == "measured"
+    assert both.fits is False and "experts alone peaked" in both.fit_basis
+    assert both.s_per_step.value == alone.s_per_step.value
+    assert both.s_per_step.source == both.peak_host_ram.source == "estimated"
+
+
+def test_a_looped_decoders_host_figure_holds_its_expert_optimizer_state():
+    """Inkling 2 Mini at precision full moves its expert adapters' m, v and remainder (bf16, 6
+    bytes a weight) to page-locked host RAM: the host figure holds them, except where the state
+    stays on the GPU (precision fast, or no cache growth: moe_expert_cache_gib 0)."""
+    text = {"model_type": "inkling2_loop_text", "hidden_size": 2304, "num_hidden_layers": 24,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 1152, "n_routed_experts": 128, "num_experts_per_tok": 8,
+            "vocab_size": 201024, "loop_config": {"core_start": 6, "core_end": 18,
+                                                  "num_passes": 3}}
+    from poros.plan.estimate import expert_state_bytes
+
+    state = 6 * 16 * 24 * 128 * (2 * 2304 + 3 * 1152)  # A and B of gate_up and down, rank 16
+    assert expert_state_bytes(text, 16) == state  # 2.21 GiB
+
+    def host(**kw):
+        cfg = _cfg("org/looped-unmeasured", lora_rank=16, **kw)
+        return make_plan(cfg, model_type="inkling2_loop_text", support="validated",
+                         entry="moe", gpu=RTX3090, model_config=text,
+                         host_free_gib=64.0).peak_host_ram.value
+
+    kept = host(moe_expert_cache_gib=0)
+    assert host(precision="fast") == kept
+    assert host() == pytest.approx(kept + state / 2**30, abs=0.11)
+
+
 @needs_checkout
 def test_the_moe_host_ram_estimate_reproduces_the_30b_a3b_load():
     from poros.plan.estimate import moe_host_ram
@@ -593,7 +635,8 @@ def test_a_decided_path_short_of_host_ram_gives_way_to_one_that_fits():
 RTX4090 = PlanGpu(name="NVIDIA GeForce RTX 4090", total_gib=24.0, free_gib=23.5, source="spec")
 # What the 4090 fused receipts ran (docs/validation/moe/4090/receipts/q30k_def_*): every MoE default
 # but the head-to-head's batch, accumulation and dropout.
-FUSED_4090 = {"per_device_batch_size": 8, "gradient_accumulation_steps": 1, "lora_dropout": 0.0}
+FUSED_4090 = {"per_device_batch_size": 8, "gradient_accumulation_steps": 1, "lora_dropout": 0.0,
+              "lora_target_modules": "experts"}
 
 
 @pytest.mark.parametrize("path,alloc", [("efficient", 7.488), ("fast", 17.574)])
@@ -668,3 +711,101 @@ def test_no_cell_carries_a_method_on_a_figure_another_card_takes():
     bad = [(c["id"], n) for c in plan_cells.CELLS for n in make._OTHER_GPU
            if "method" in c["fields"].get(n, {})]
     assert not bad, bad
+
+
+def test_a_moe_receipt_that_trained_the_layer_adapters_is_not_counted_twice():
+    """A MoE receipt keyed ``targets: default`` ran the adapters beside the experts that a run with
+    lora_target_modules unset trains: its measured peak stands, where an experts-alone receipt's
+    gets the adapters' estimate added (Qwen4 at 2,048 tokens, 1 x 4: the certified config's run)."""
+    from poros.plan import cells
+    from poros.plan.make import _with_its_adapters
+
+    cell = next(c for c in cells.CELLS if c["id"] == "qwen4-35b-a3b-fp8-rtx4090-nf4-2048-1x4")
+    assert cell["key"]["targets"] == "default"
+    own = Figure(source="measured", **cell["fields"]["peak_vram_reserved"])
+    cfg = PorosConfig(model_name_or_path="Qwen/Qwen4-35B-A3B-FP8", dataset="d.jsonl")
+    assert _with_its_adapters(own, cfg)
+    assert not _with_its_adapters(own, cfg.model_copy(update={"lora_target_modules": "experts"}))
+    alone = next(c for c in cells.CELLS if c["id"] == "qwen4-35b-a3b-fp8-rtx4090-nf4-2048")
+    theirs = Figure(source="measured", **alone["fields"]["peak_vram_reserved"])
+    assert not _with_its_adapters(theirs, cfg)
+    plan = make_plan(cfg.model_copy(update={
+        "max_seq_length": 2048, "per_device_batch_size": 1, "gradient_accumulation_steps": 4,
+        "lora_dropout": 0.0, "quantization": "nf4", "path": "efficient"}),
+        model_type="qwen4_moe", support="validated", entry="moe",
+        gpu=PlanGpu(name="RTX 4090", total_gib=24.0, free_gib=23.5, source="nvidia-smi"))
+    if plan.peak_vram_reserved.source == "measured":  # the fused compute planned (a CUDA box)
+        assert plan.peak_vram_reserved.value == own.value
+
+
+def test_the_plan_keeps_a_moe_runs_expert_optimizer_state_in_host_ram_by_the_runs_rule():
+    """A MoE run's expert adapters' optimizer state (Qwen4-35B-A3B at rank 16: 5.16 GiB) is planned
+    in host RAM where the plan's allocated peak with it on the GPU and the cache headroom are past
+    the free memory, as the run decides it; then a figure measured with it on the GPU comes off by
+    its bytes and the host RAM figure gains them, as estimates; a receipt keyed state: host stands
+    as measured. A grown cache's run, a looped decoder, the sequential loop and precision fast keep
+    it where they did."""
+    from types import SimpleNamespace as NS
+
+    from poros.plan.make import _state_moved, _state_to_host_plan, expert_state_gib
+
+    text = {"num_hidden_layers": 40, "num_experts": 256, "hidden_size": 2048,
+            "moe_intermediate_size": 512, "model_type": "qwen4_moe_text"}
+    mc = {"model_type": "qwen4_moe", "text_config": text}
+    cfg = PorosConfig(model_name_or_path="Qwen/Qwen4-35B-A3B-FP8", dataset="d.jsonl",
+                      lora_rank=16, path="efficient")
+    assert round(expert_state_gib(cfg, mc), 2) == 5.16
+
+    def gpu(free):
+        return PlanGpu(name="RTX 4090", total_gib=free, free_gib=free, source="nvidia-smi")
+
+    p = NS(peak_vram_allocated=NS(value=17.2), path="efficient")
+    assert not _state_to_host_plan(cfg, p, "moe", gpu(23.5), mc)  # 17.2 + 3 within 23.5
+    assert _state_to_host_plan(cfg, p, "moe", gpu(16.0), mc)
+    for other in ({"path": "sequential"}, {"precision": "fast"},
+                  {"path": "fast", "moe_expert_cache_gib": None}):
+        q = NS(peak_vram_allocated=p.peak_vram_allocated, path=other.get("path", "efficient"))
+        assert not _state_to_host_plan(cfg.model_copy(update=other), q, "moe", gpu(16.0), mc)
+    assert not _state_to_host_plan(cfg, p, "dense", gpu(16.0), mc)
+    unsized = NS(peak_vram_allocated=NS(value=None), path="efficient")
+    assert not _state_to_host_plan(cfg, unsized, "moe", gpu(16.0), mc)
+    est = Figure(value=17.2, unit="GiB", source="estimated", method="a bound", receipt="r#/x")
+    off = _state_moved(est, -5.16)
+    assert off.value == 12.04 and off.source == "estimated" and "host RAM" in off.method
+    measured = Figure(value=8.877, unit="GiB", source="measured", receipt="r#/x")
+    assert _state_moved(measured, -5.16) == measured  # a host-state receipt: as measured
+    assert _state_moved(measured, 5.16).value == 14.037
+
+
+def test_expert_optimizer_state_the_plan_keeps_in_host_ram_counts_in_its_host_ram_figures():
+    """Where the plan keeps a MoE run's expert optimizer state in host RAM, its host RAM figure
+    (store ram and store ssd alike) holds those bytes, and the warning that host RAM is tight
+    reads that figure: a machine with room for the run but not for its state is warned."""
+    from poros.plan.make import HOST_HEADROOM_GIB, _make_plan, expert_state_gib
+
+    text = {"num_hidden_layers": 40, "num_experts": 256, "hidden_size": 2048,
+            "moe_intermediate_size": 512, "model_type": "qwen4_moe_text", "vocab_size": 248320,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+            "num_experts_per_tok": 8}
+    mc = {"model_type": "qwen4_moe", "text_config": text}
+    gpu = PlanGpu(name="RTX 4090", total_gib=24.0, free_gib=12.0, source="nvidia-smi")
+
+    def plans(free, **kw):
+        cfg = PorosConfig(model_name_or_path="Qwen/Qwen4-35B-A3B-FP8", dataset="d.jsonl",
+                          lora_rank=16, path="efficient", max_seq_length=1024, **kw)
+        args = dict(model_type="qwen4_moe", support="validated", entry="moe", gpu=gpu,
+                    model_config=mc, host_free_gib=free)
+        return make_plan(cfg, **args), _make_plan(cfg, **args)  # (the state on the GPU)
+
+    gib = expert_state_gib(PorosConfig(model_name_or_path="m", dataset="d", lora_rank=16), mc)
+    hosted, on_gpu = plans(None)
+    assert "kept in host RAM" in hosted.peak_host_ram.method
+    assert hosted.peak_host_ram.value == pytest.approx(on_gpu.peak_host_ram.value + gib, abs=0.01)
+    ssd, ssd_gpu = plans(None, store="ssd", store_path="/nonexistent/ssd")
+    assert ssd.peak_host_ram.value == pytest.approx(ssd_gpu.peak_host_ram.value + gib, abs=0.01)
+    free = round(hosted.peak_host_ram.value + HOST_HEADROOM_GIB / 2, 2)  # under 1 GiB to spare
+    assert free - on_gpu.peak_host_ram.value > HOST_HEADROOM_GIB  # but for the state, room
+    hosted, on_gpu = plans(free)
+    tight = [w for w in hosted.warnings if " may run short of host RAM: " in w]
+    assert hosted.host_fits is True and len(tight) == 1 and "estimated peak" in tight[0]
+    assert not any(" may run short of host RAM: " in w for w in on_gpu.warnings)

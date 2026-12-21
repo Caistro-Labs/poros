@@ -136,6 +136,51 @@ def check_transformers() -> None:
             tested,
         )
 
+#: ``lora_target_modules`` for the experts alone: what every release before 1.0.5 trained.
+EXPERTS_ONLY = "experts"
+
+#: The linears a MoE run adapts beside its experts when ``lora_target_modules`` is unset, by
+#: their own names inside a decoder layer: attention (DeepSeek-V2's low-rank projections too),
+#: linear attention (Gated DeltaNet), Qwen4's hyper-connection mixes, and the shared expert's
+#: and dense MLP layers' projections. Routers, the shared expert's scalar gate, Qwen4's QSA
+#: indexer (its scores only pick tokens, so no gradient reaches it) and its per-layer
+#: embeddings are not adapted, nor are the embedding table and the LM head.
+LAYER_TARGETS = (
+    "q_proj", "k_proj", "v_proj", "o_proj",
+    "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj",
+    "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj",
+    "input_mix_weight_down", "input_mix_weight_up", "block_inject_weight",
+    "gate_proj", "up_proj", "down_proj",
+)
+
+
+def layer_targets(spec: "str | list[str] | tuple[str, ...] | None") -> tuple[str, ...]:
+    """The names ``lora_target_modules`` picks among a MoE model's non-expert linears: unset,
+    ``LAYER_TARGETS``; ``"experts"``, none; a name or a list, those names (an ``"experts"``
+    entry among them adds nothing: the experts are always adapted)."""
+    if spec is None:
+        return LAYER_TARGETS
+    names = [spec] if isinstance(spec, str) else list(spec)
+    return tuple(n for n in names if n != EXPERTS_ONLY)
+
+
+def targets_of(model: str, revision: Optional[str] = None) -> tuple[str, ...]:
+    """The ``LAYER_TARGETS`` this model has, from an empty build of its config; all of them
+    where its config cannot be read or built."""
+    try:
+        from torch import nn
+
+        from poros.metal import layout
+        from poros.plan.configs import read_model_config
+
+        built = layout.empty(layout.config_of(read_model_config(model, revision)))
+        has = {n.rsplit(".", 1)[-1] for n, m in built.named_modules()
+               if isinstance(m, nn.Linear) and ".experts." not in n}
+    except Exception:
+        return LAYER_TARGETS
+    return tuple(n for n in LAYER_TARGETS if n in has) or LAYER_TARGETS
+
+
 _NORM_SUFFIXES = ("layernorm.weight", "_norm.weight", ".norm.weight")
 _ROUTER_SUFFIX = ".mlp.gate.weight"
 _ROUTER_INFIX = ".router."

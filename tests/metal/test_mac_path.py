@@ -374,13 +374,15 @@ def test_a_rewritten_local_checkpoint_is_packed_again(checkpoint, tmp_path):
     assert not torch.equal(first.model.poros_source.slabs[0], second.model.poros_source.slabs[0])
 
 
-def test_cuda_still_refuses_a_dense_store(tmp_path, monkeypatch):
+def test_off_a_mac_a_dense_store_on_the_ssd_is_the_cuda_load_s(tmp_path, monkeypatch):
+    """Off a Mac, store: ssd on a dense model is no longer refused by the route: it is the CUDA
+    load's (poros.sss.dense), which without a CUDA GPU refuses as any NF4 load does."""
     from poros.core.errors import PorosConfigError
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     config = _config("Qwen/x", tmp_path, store="ssd")
     monkeypatch.setattr("poros.preflight.arch.cheap_model_type", lambda *a: "qwen2")
-    with pytest.raises(PorosConfigError, match="streams MoE"):
+    with pytest.raises(PorosConfigError, match="needs a CUDA GPU"):
         PorosTrainer.from_pretrained("Qwen/x", config=config)
 
 

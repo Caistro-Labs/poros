@@ -2,12 +2,16 @@
 
 The layout of ``poros.moe.inkling2.fused_kernels`` with the SiLU SwiGLU, the routing plan built on
 the device (``_plan_segmented``: rows sorted by (expert, segment), so a block-major call of several
-micro-batches gives each one the bits of its own call) and two weight sources per GEMM:
+micro-batches gives each one the bits of its own call) and three weight sources per GEMM:
 
+- ``CODEC = 0``: the layer's weights decoded to bf16 (``EXPERT_DQ_CACHE``).
 - ``CODEC = 1``: the expert's resident Block-128x128 FP8 slab, each tile decoded in registers
   inside the K loop (``_load_w_tile_fp8``: the fp8 values times their block's fp32 scale, rounded
   to bf16 once), through a table of slab pointers; no decoded copy of the layer.
-- ``CODEC = 0``: the layer's weights decoded to bf16 (``EXPERT_DQ_CACHE``).
+- ``CODEC = 2``: the expert's resident NF4 double-quant slab, each tile decoded in registers
+  inside the K loop (``_load_w_tile_nf4``: bit-exact to ``poros.moe.kernels._nf4_dequant``, with
+  explicit ``mul.rn.f32`` / ``add.rn.f32`` to prevent FMA contraction under ``enable_fp_fusion``),
+  through a table of slab pointers; no decoded copy of the layer.
 
 bf16 operands, fp32 accumulation, the adapter products and the activation in fp32, no atomics:
 each output row depends on that row's inputs alone, in one reduction order.
@@ -95,18 +99,111 @@ def _load_w_tile_fp8(base, r_start, c_start, rows_idx, cols_idx, mr, mc, total_r
 
 
 @triton.jit
+def _mul_rn_f32(a, b):
+    """IEEE fp32 multiply (PTX ``mul.rn.f32``: explicit ``.rn`` prevents FMA contraction)."""
+    a, b = tl.broadcast(a, b)
+    return tl.inline_asm_elementwise(
+        asm="mul.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _add_rn_f32(a, b):
+    """IEEE fp32 add (PTX ``add.rn.f32``: explicit ``.rn`` prevents FMA contraction)."""
+    a, b = tl.broadcast(a, b)
+    return tl.inline_asm_elementwise(
+        asm="add.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _load_w_tile_nf4(blob, rows_idx, cols_idx, mr, mc, total_cols, pa, a2, off, code8, code4,
+                     c0, R: tl.constexpr, C: tl.constexpr):
+    """Decode a ``[R, C]`` tile (tensor rows ``rows_idx``, columns ``cols_idx = c0 + arange(C)``)
+    from an NF4 double-quant blob in registers (bf16), the values of
+    ``poros.moe.kernels._nf4_dequant`` bit for bit.
+
+    Every load is 32-bit (the packed codes and the absmax codes read as int32 words, the bytes
+    taken out by shifts): a dot operand that traces back to 8-bit loads gets a wider register
+    packing (``kWidth``), which changes which products each MMA instruction sums, so the GEMM
+    would no longer give the decoded-weights GEMM's (CODEC 0) bits. ``total_cols`` is a multiple
+    of 64 (a 64-element block never crosses a row), ``c0`` a multiple of ``min(C, 64)``, ``C`` at
+    least 8, and ``pa`` and the blob start multiples of 4.
+    """
+    W: tl.constexpr = C // 8  # int32 words of packed codes per tile row
+    words32 = blob.to(tl.pointer_type(tl.int32))
+    blocks_per_row = total_cols >> 6
+    offset = tl.load((blob + off).to(tl.pointer_type(tl.float32)))
+    a2_ptr = (blob + a2).to(tl.pointer_type(tl.float32))
+    q8_words = (blob + pa).to(tl.pointer_type(tl.int32))
+
+    if C <= 64:
+        c_blk = c0 >> 6
+        blk = rows_idx.to(tl.int64) * blocks_per_row + c_blk
+        mb = mr & (c_blk < blocks_per_row)
+        q8w = tl.load(q8_words + (blk >> 2), mask=mb, other=0)
+        q8 = (q8w >> ((blk & 3) * 8).to(tl.int32)) & 255
+        am2 = tl.load(a2_ptr + (blk >> 8), mask=mb, other=0.0)
+        c8 = tl.load(code8 + q8, mask=mb, other=0.0)
+        absmax = _add_rn_f32(_mul_rn_f32(c8, am2), offset)
+        absmax = absmax[:, None]
+    else:
+        NB: tl.constexpr = C // 64
+        c_blks = (c0 >> 6) + tl.arange(0, NB)
+        blk = rows_idx[:, None].to(tl.int64) * blocks_per_row + c_blks[None, :].to(tl.int64)
+        mb = mr[:, None] & (c_blks < blocks_per_row)[None, :]
+        q8w = tl.load(q8_words + (blk >> 2), mask=mb, other=0)
+        q8 = (q8w >> ((blk & 3) * 8).to(tl.int32)) & 255
+        am2 = tl.load(a2_ptr + (blk >> 8), mask=mb, other=0.0)
+        c8 = tl.load(code8 + q8, mask=mb, other=0.0)
+        absmax = _add_rn_f32(_mul_rn_f32(c8, am2), offset)
+        absmax = tl.broadcast_to(absmax[:, :, None], (R, NB, 64)).reshape(R, C)
+
+    # word w of a row holds elements 8w .. 8w+7: byte b is elements 8w+2b (high nibble) and
+    # 8w+2b+1 (low nibble), little-endian
+    wcols = (c0 >> 3) + tl.arange(0, W)
+    mw = wcols < (total_cols >> 3)
+    w_off = rows_idx[:, None].to(tl.int64) * (total_cols >> 3) + wcols[None, :].to(tl.int64)
+    words = tl.load(words32 + w_off, mask=mr[:, None] & mw[None, :], other=0)
+    t = tl.arange(0, 8)
+    shift = 8 * (t >> 1) + 4 * (1 - (t & 1))
+    nib = (words[:, :, None] >> shift[None, None, :]) & 15
+    c4 = tl.load(code4 + nib.reshape(R, C))
+
+    vals = c4 * absmax
+    vals = tl.where(mr[:, None] & mc[None, :], vals, 0.0)
+    return vals.to(tl.bfloat16, fp_downcast_rounding="rtne")
+
+
+@triton.jit
 def _swiglu(g, u):
     return (g * tl.sigmoid(g)) * u
 
 
 @triton.jit
-def _gu_tiles(w, col_start, k0, cols, kk, mc, mk, H, NI, CODEC: tl.constexpr):
+def _gu_tiles(w, col_start, k0, cols, kk, mc, mk, H, NI, gu_pa, gu_a2, gu_off, code8, code4,
+              CODEC: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
     """The gate and up ``[BK, BN]`` weight tiles (rows ``cols`` and ``cols + NI`` of one expert's
-    gate_up ``[2I, H]``, columns ``kk``): from its FP8 slab at ``w`` (CODEC 1) or its decoded
-    weights at ``w``."""
+    gate_up ``[2I, H]``, columns ``kk``): from its FP8 slab (CODEC 1), NF4 slab (CODEC 2), or
+    decoded bf16 weights (CODEC 0) at ``w``."""
     if CODEC == 1:
         wg = tl.trans(_load_w_tile_fp8(w, col_start, k0, cols, kk, mc, mk, 2 * NI, H))
         wu = tl.trans(_load_w_tile_fp8(w, col_start + NI, k0, cols + NI, kk, mc, mk, 2 * NI, H))
+    elif CODEC == 2:
+        wg = tl.trans(_load_w_tile_nf4(w, cols, kk, mc, mk, H, gu_pa, gu_a2, gu_off, code8, code4,
+                                       k0, BN, BK))
+        wu = tl.trans(_load_w_tile_nf4(w, cols + NI, kk, mc, mk, H, gu_pa, gu_a2, gu_off, code8,
+                                       code4, k0, BN, BK))
     else:
         wg = tl.load(w + cols[None, :] * H + kk[:, None], mask=mk[:, None] & mc[None, :],
                      other=0.0)
@@ -130,10 +227,11 @@ def _lora_gu(g, u, a1, rows, mr, b, e, cols, mc, NI, r, s, RP: tl.constexpr):
     return g, u
 
 
-@triton.jit(do_not_specialize=["n_rows", "gu_start"])
+@triton.jit(do_not_specialize=["n_rows", "gu_start", "gu_pa", "gu_a2", "gu_off"])
 def _gate_up_fwd_q4(x, row_tok, w_or_ptrs, a1, b, hb, t_r0, t_r1, t_e, n_rows, H, NI, r, s,
-                    gu_start, RP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-                    BK: tl.constexpr, CODEC: tl.constexpr, LORA: tl.constexpr):
+                    gu_start, gu_pa, gu_a2, gu_off, code8, code4, RP: tl.constexpr,
+                    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, CODEC: tl.constexpr,
+                    LORA: tl.constexpr):
     """Gate/up forward + LoRA + SiLU SwiGLU: hb (bf16) for the rows of tile pid_m."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -148,7 +246,7 @@ def _gate_up_fwd_q4(x, row_tok, w_or_ptrs, a1, b, hb, t_r0, t_r1, t_e, n_rows, H
     col_start = pid_n * BN
     cols = col_start + tl.arange(0, BN)
     mc = cols < NI
-    if CODEC == 1:
+    if CODEC != 0:
         wbase = tl.load(w_or_ptrs + e).to(tl.pointer_type(tl.uint8)) + gu_start
     else:
         wbase = w_or_ptrs + e * (2 * NI) * H
@@ -158,7 +256,8 @@ def _gate_up_fwd_q4(x, row_tok, w_or_ptrs, a1, b, hb, t_r0, t_r1, t_e, n_rows, H
         kk = k0 + tl.arange(0, BK)
         mk = kk < H
         xt = tl.load(x + src[:, None] * H + kk[None, :], mask=mr[:, None] & mk[None, :], other=0.0)
-        wg, wu = _gu_tiles(wbase, col_start, k0, cols, kk, mc, mk, H, NI, CODEC)
+        wg, wu = _gu_tiles(wbase, col_start, k0, cols, kk, mc, mk, H, NI, gu_pa, gu_a2, gu_off,
+                           code8, code4, CODEC, BN, BK)
         accg = tl.dot(xt, wg, accg)
         accu = tl.dot(xt, wu, accu)
     if LORA:
@@ -168,10 +267,10 @@ def _gate_up_fwd_q4(x, row_tok, w_or_ptrs, a1, b, hb, t_r0, t_r1, t_e, n_rows, H
              mask=mr[:, None] & mc[None, :])
 
 
-@triton.jit(do_not_specialize=["n_rows", "d_start"])
+@triton.jit(do_not_specialize=["n_rows", "d_start", "d_pa", "d_a2", "d_off"])
 def _down_fwd_q4(hb, w_or_ptrs, a2, b, wr, dest, buf, t_r0, t_r1, t_e, n_rows, H, NI, r, s,
-                 d_start, RP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                 CODEC: tl.constexpr, LORA: tl.constexpr):
+                 d_start, d_pa, d_a2, d_off, code8, code4, RP: tl.constexpr, BM: tl.constexpr,
+                 BN: tl.constexpr, BK: tl.constexpr, CODEC: tl.constexpr, LORA: tl.constexpr):
     """Down forward + LoRA + routing weight: buf[dest[i], cols] (fp32)."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -185,7 +284,7 @@ def _down_fwd_q4(hb, w_or_ptrs, a2, b, wr, dest, buf, t_r0, t_r1, t_e, n_rows, H
     col_start = pid_n * BN
     cols = col_start + tl.arange(0, BN)
     mc = cols < H
-    if CODEC == 1:
+    if CODEC != 0:
         base = tl.load(w_or_ptrs + e).to(tl.pointer_type(tl.uint8)) + d_start
     else:
         wbase = w_or_ptrs + e * H * NI
@@ -197,6 +296,9 @@ def _down_fwd_q4(hb, w_or_ptrs, a2, b, wr, dest, buf, t_r0, t_r1, t_e, n_rows, H
                      mask=mr[:, None] & mk[None, :], other=0.0)
         if CODEC == 1:
             wt = tl.trans(_load_w_tile_fp8(base, col_start, k0, cols, kk, mc, mk, H, NI))
+        elif CODEC == 2:
+            wt = tl.trans(_load_w_tile_nf4(base, cols, kk, mc, mk, NI, d_pa, d_a2, d_off, code8,
+                                           code4, k0, BN, BK))
         else:
             wt = tl.load(wbase + cols[None, :] * NI + kk[:, None], mask=mk[:, None] & mc[None, :],
                          other=0.0)
@@ -214,11 +316,13 @@ def _down_fwd_q4(hb, w_or_ptrs, a2, b, wr, dest, buf, t_r0, t_r1, t_e, n_rows, H
              mask=mr[:, None] & mc[None, :])
 
 
-@triton.jit(do_not_specialize=["n_rows", "gu_start", "d_start"])
+@triton.jit(do_not_specialize=["n_rows", "gu_start", "d_start", "gu_pa", "gu_a2", "gu_off",
+                               "d_pa", "d_a2", "d_off"])
 def _mid_bwd_q4(x, gy, row_tok, wgu_or_ptrs, wd_or_dummy, a1, c2, bgu, ad, wr, hb, dgu, dw_part,
                 keep, pscale, t_r0, t_r1, t_e, n_rows, H, NI, r, s, gu_start, d_start,
-                RP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                CODEC: tl.constexpr, LORA: tl.constexpr, DROP: tl.constexpr):
+                gu_pa, gu_a2, gu_off, d_pa, d_a2, d_off, code8, code4, RP: tl.constexpr,
+                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, CODEC: tl.constexpr,
+                LORA: tl.constexpr, DROP: tl.constexpr):
     """Backward through the down projection and the SiLU SwiGLU: recomputes g, u and h, writes
     hb, dgu = d[g, u] (bf16) and the routing-weight grad partial dw_part[pid_n, i]."""
     pid_m = tl.program_id(0)
@@ -234,7 +338,7 @@ def _mid_bwd_q4(x, gy, row_tok, wgu_or_ptrs, wd_or_dummy, a1, c2, bgu, ad, wr, h
     col_start = pid_n * BN
     cols = col_start + tl.arange(0, BN)
     mc = cols < NI
-    if CODEC == 1:
+    if CODEC != 0:
         slab = tl.load(wgu_or_ptrs + e).to(tl.pointer_type(tl.uint8))
         gu_base = slab + gu_start
         d_base = slab + d_start
@@ -249,9 +353,13 @@ def _mid_bwd_q4(x, gy, row_tok, wgu_or_ptrs, wd_or_dummy, a1, c2, bgu, ad, wr, h
         mk = kk < H
         xt = tl.load(x + src[:, None] * H + kk[None, :], mask=mr[:, None] & mk[None, :], other=0.0)
         gt = tl.load(gy + src[:, None] * H + kk[None, :], mask=mr[:, None] & mk[None, :], other=0.0)
-        wg, wu = _gu_tiles(gu_base, col_start, k0, cols, kk, mc, mk, H, NI, CODEC)
+        wg, wu = _gu_tiles(gu_base, col_start, k0, cols, kk, mc, mk, H, NI, gu_pa, gu_a2, gu_off,
+                           code8, code4, CODEC, BN, BK)
         if CODEC == 1:
             wd = _load_w_tile_fp8(d_base, k0, col_start, kk, cols, mk, mc, H, NI)
+        elif CODEC == 2:
+            wd = _load_w_tile_nf4(d_base, kk, cols, mk, mc, NI, d_pa, d_a2, d_off, code8, code4,
+                                  col_start, BK, BN)
         else:
             wd = tl.load(wd_base + kk[:, None].to(tl.int64) * NI + cols[None, :],
                          mask=mk[:, None] & mc[None, :], other=0.0)
@@ -295,10 +403,11 @@ def _mid_bwd_q4(x, gy, row_tok, wgu_or_ptrs, wd_or_dummy, a1, c2, bgu, ad, wr, h
     tl.store(dw_part + pid_n.to(tl.int64) * n_rows + rows, part, mask=mr)
 
 
-@triton.jit(do_not_specialize=["n_rows", "gu_start"])
+@triton.jit(do_not_specialize=["n_rows", "gu_start", "gu_pa", "gu_a2", "gu_off"])
 def _dx_rows_q4(dgu, wgu_or_ptrs, c1, agu, dest, buf, keep, pscale, t_r0, t_r1, t_e, n_rows, H,
-                NI, r, s, gu_start, RP: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
-                BK: tl.constexpr, CODEC: tl.constexpr, LORA: tl.constexpr, DROP: tl.constexpr):
+                NI, r, s, gu_start, gu_pa, gu_a2, gu_off, code8, code4, RP: tl.constexpr,
+                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, CODEC: tl.constexpr,
+                LORA: tl.constexpr, DROP: tl.constexpr):
     """Input-grad GEMM ``dgu @ W_gu + s * c1 @ A_gu``: buf[dest[i], cols] (fp32)."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -312,7 +421,7 @@ def _dx_rows_q4(dgu, wgu_or_ptrs, c1, agu, dest, buf, keep, pscale, t_r0, t_r1, 
     col_start = pid_n * BN
     cols = col_start + tl.arange(0, BN)
     mc = cols < H
-    if CODEC == 1:
+    if CODEC != 0:
         base = tl.load(wgu_or_ptrs + e).to(tl.pointer_type(tl.uint8)) + gu_start
     else:
         wbase = wgu_or_ptrs + e * (2 * NI) * H
@@ -325,6 +434,9 @@ def _dx_rows_q4(dgu, wgu_or_ptrs, c1, agu, dest, buf, keep, pscale, t_r0, t_r1, 
                      mask=mr[:, None] & mk[None, :], other=0.0)
         if CODEC == 1:
             wt = _load_w_tile_fp8(base, k0, col_start, kk, cols, mk, mc, two_ni, H)
+        elif CODEC == 2:
+            wt = _load_w_tile_nf4(base, kk, cols, mk, mc, H, gu_pa, gu_a2, gu_off, code8, code4,
+                                  col_start, BK, BN)
         else:
             wt = tl.load(wbase + kk[:, None].to(tl.int64) * H + cols[None, :],
                          mask=mk[:, None] & mc[None, :], other=0.0)

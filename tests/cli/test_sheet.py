@@ -363,17 +363,21 @@ def test_a_moe_card_picks_ram_or_ssd_streaming_in_one_row(tmp_path, monkeypatch)
     assert not any(o.label in ("store", "store_path", "sss_ram") for o in more)
 
 
-def test_a_dense_card_says_it_trains_from_ram_and_refuses_ssd(tmp_path, monkeypatch):
-
+def test_a_dense_card_picks_ram_or_ssd_for_its_layers(tmp_path, monkeypatch):
     ctx = _store_ctx(tmp_path, monkeypatch)
     sheet = Sheet(sheets.train_form(parse("train Qwen2.5-7B --data notes.jsonl"), ctx))
     row = _row(sheet, "--store")
-    assert row.shown == "in RAM" and "MoE" in row.source
-    assert [o.label for o in row.options()] == ["in RAM"]
+    assert row.label == "layers" and row.shown == "in RAM"
+    assert [o.label for o in row.options()] == ["in RAM", "from SSD"]
+    sheet._set("--store", "ssd")
+    assert _row(sheet, "--store").shown == "from SSD" and "--store ssd" in sheet.view.command
     import poros.cli.verbs.train as train
 
     s = parse("train Qwen2.5-7B --data notes.jsonl --store ssd")
-    with pytest.raises(Refusal, match="dense"):
+    a = train.inspect(train.resolve(s, ctx).action, ctx)
+    assert (a.config["store"], a.config["store_path"]) == ("ssd", str(tmp_path / "home" / "sss"))
+    s = parse("train Qwen2.5-7B --data notes.jsonl --store nvme:/x")  # a plugin's: MoE only
+    with pytest.raises(Refusal, match="nvme"):
         train.inspect(train.resolve(s, ctx).action, ctx)
 
 

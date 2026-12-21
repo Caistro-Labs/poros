@@ -153,16 +153,21 @@ def keeps(save: int, steps: int, limit: int = 0) -> str:
     """Which checkpoints a run of ``steps`` keeps, saving every ``save`` steps and keeping the
     newest ``limit`` on disk (none pruned at 0): a short run on a Mac, whose table row saves every
     1000, keeps only its end and a stop's."""
+    from poros.core.env import under_agent
+
     sets = "save_steps=N sets it"
+    stop = "poros agents run stop" if under_agent() else "poros runs stop or poros jobs cancel"
     if save <= 0:
-        return f"only at its end (and at a stop): save_steps=0 saves none between; {sets}"
+        return (f"only at its end, or on {stop}, not on Ctrl-C: "
+                f"save_steps=0 saves none between; {sets}")
     if steps and steps <= save:
-        return (f"only at its end (and at a stop): it saves every {save:,} steps and runs "
-                f"{steps:,}; {sets}")
+        return (f"only at its end, or on {stop}, not on Ctrl-C: "
+                f"it saves every {save:,} steps and runs {steps:,}; {sets}")
     saves = (steps - 1) // save + 1 if steps else None  # its saves on the way, and its end's
     newest = (f", the newest {limit} kept (save_total_limit=N)"
               if limit > 0 and (saves is None or saves > limit) else "")
-    return f"every {save:,} steps, at a stop and at its end{newest}; {sets}"
+    return (f"every {save:,} steps, at its end, and on "
+            f"{stop}, not on Ctrl-C{newest}; {sets}")
 
 
 def plan_said(a: "TrainAction") -> dict:
@@ -187,8 +192,18 @@ def plan_said(a: "TrainAction") -> dict:
     said = {"steps": a.steps, "seq_len": a.seq_len, "rows": a.rows, "eval_rows": held,
             "learning_rate": a.lr, "recipe": a.recipe, "save_steps": save,
             "keeps": keeps(save, a.steps, int(setting("save_total_limit")))}
-    if a.shape == "chats" and (base := base_on_chats(a.model)):
-        said["warning"] = base
+    plan = getattr(a, "plan", None)
+    from poros.plan.make import host_tight
+
+    warned = [w for w in (a.shape == "chats" and base_on_chats(a.model),
+                          plan is not None and host_tight(plan)) if w]
+    if warned:
+        said["warning"] = "; ".join(warned)
+    if a.config.get("store") == "ssd" and plan is not None:  # what the SSD store takes here
+        row = next((x for x in getattr(plan, "stores", None) or () if x.store == "ssd"), None)
+        said["store"] = {"store": "ssd", "store_path": a.config.get("store_path"),
+                         "peak_host_ram_gib": plan.peak_host_ram.value,
+                         "disk_gib": None if row is None else row.disk_gib}
     cert = getattr(a, "certified", None)  # a built-in certified here at these settings, same loop
     from poros.cli.sheets.fit import on_a_drive
 
@@ -213,9 +228,10 @@ def plan_said(a: "TrainAction") -> dict:
 
 
 def _clear_previous(out: Path) -> None:
-    """What a previous run left in ``out``: its checkpoints, adapter and events. Called once
-    this run's checks have passed; config.resolved.json is by then this run's own."""
-    for d in out.glob("checkpoint-*"):
+    """What a previous run left in ``out``: its checkpoints, adapter, events and cached DPO
+    reference. Called once this run's checks have passed; config.resolved.json is by then this
+    run's own."""
+    for d in (*out.glob("checkpoint-*"), out / "reference"):
         shutil.rmtree(d, ignore_errors=True)
     for name in (
         *(n for n in _PREVIOUS if n != "config.resolved.json"),

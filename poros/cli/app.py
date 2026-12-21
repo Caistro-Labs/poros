@@ -88,6 +88,10 @@ def dispatch(argv: Sequence[str], ctx: Optional[Context] = None) -> Optional[int
         argv = argv[lead:] + ["--json"]
     if not argv:
         return None
+    return _dispatch_words(argv, ctx)
+
+
+def _dispatch_words(argv: list[str], ctx: Optional[Context]) -> Optional[int]:
     head = argv[0].lower().lstrip("/")
     if head in BUILT and ({"--help", "-h"} & set(argv[1:])):
         return _help(head)  # one help per verb, its config-file form too (`train run.yaml -h`)
@@ -196,7 +200,8 @@ def _known_flags(verb: str, s) -> None:
         "E_USAGE",
         "Unknown flag",
         f"{verb} has no {unknown[0]}" + (f"; did you mean {near[0]}?" if near else ""),
-        context=["its flags: " + " ".join(f for f in shown if f != "--json")],
+        context=[f"its flags: {' '.join(own)}" if (own := [f for f in shown if f != "--json"])
+                 else f"{verb} takes no flags"],
         fix=f"poros {verb} --help",
         note="every flag, with what it does",
     )
@@ -266,8 +271,11 @@ def run_sentence(verb: str, s: Sentence, ctx: Context) -> int:
         return _cancelled()
     if s.flags.pop("--check", None):  # train --check: what starting it would ask; nothing starts
         asks = [questions.commands_for(q, s) for q in mod.confirmations(action, ctx)]
+        run, step = getattr(action, "from_run", None), getattr(action, "from_step", None)
+        # --from last, as the run it names: once this run starts, last is this run
+        own = {"--from": f"poros://{run}/weights/{step}" if step else run} if run else None
         return _shown(mod, mod.checked(action, questions.with_all(asks, s),
-                                       shlex.join(["poros", *s.canonical()])))
+                                       shlex.join(["poros", *s.canonical(set_flags=own)])))
     shown = 0  # lines of the resolved-action screen on the terminal now
     while True:
         confirms = mod.confirmations(action, ctx)

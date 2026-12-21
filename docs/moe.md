@@ -18,7 +18,16 @@ poros train qwen3-30b-a3b-instruct-2507 --data chats.jsonl --store ssd   # exper
   load followed by quantization.
 - **Train.** The NF4 experts wait in host RAM, or on an SSD, and stream to the GPU expert by
   expert; the other layers stay bf16 and stream by block. LoRA trains every routed expert's
-  `gate_up_proj` and `down_proj`; the router, attention and shared experts stay frozen.
+  `gate_up_proj` and `down_proj`. By default it also trains the attention, the linear attention
+  (Gated DeltaNet), Qwen4's hyper-connections, the shared expert and any dense MLP layer. The
+  router is never trained.
+- **Choosing the layers.** `lora_target_modules` picks the layers beside the experts. Unset is the
+  default above. `experts` trains the experts alone. A list of names,
+  such as `[q_proj, k_proj, v_proj, o_proj]`, trains the experts and the linears whose names end
+  with one of them. A name that matches nothing is refused. Inkling 2 Mini trains its experts
+  and attention and takes no `lora_target_modules`. Each extra layer adds time to an update;
+  `experts` is the fastest choice. On a Mac, a MoE model other than Inkling 2
+  Mini still trains its experts alone, and a list is refused there.
 - **Optimizer.** The expert adapters are bf16, where plain AdamW drops an update smaller than a
   weight's last bit. Poros steps them with its own AdamW: each update is computed in fp32 from
   the weight and a remainder kept beside it, and the remainder and both moments are rounded up
@@ -60,8 +69,10 @@ naming `store_package` when the config sets it.
 
 - **Families.** On a GPU, a MoE family that is not supported is refused, even with
   `--unvalidated`. Load DeepSeek-V2 without `trust_remote_code`.
-- **Adapters.** `lora_target_modules` and `lora_bias` are refused before anything loads, and so is
-  `block_size` on a GPU.
+- **Adapters.** `lora_bias` is refused before anything loads, and so is `block_size` on a GPU.
+  `lora_target_modules` cannot name `lm_head` or `embed_tokens` on a MoE model.
+- **Out of memory.** A MoE run takes no `block_size`. If it runs out of memory, use
+  `path=sequential` or a shorter `--seq-len`.
 - **Settings.** `torch_dtype: float16`, an `adam_epsilon` under 2^-39 / sqrt(1 - beta2) (5.75e-11
   at the default beta2) and a learning rate above 1 are refused before anything loads.
 - **Inkling 2 Mini on Linux and Mac.** Poros supports and validates

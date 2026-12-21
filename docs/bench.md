@@ -210,6 +210,7 @@ pip install "poros-train[bench]"
 poros bench run spec.yaml -o ./bench_output       # one spec
 poros bench matrix matrix.yaml                    # several models
 poros bench compare ./bench_output/a ./bench_output/b
+poros bench compare ./bench_output/a ./bench_output/b --wall-time
 poros bench report ./bench_output --md            # report.html, and report.md
 ```
 
@@ -267,6 +268,9 @@ share of the device map (`gpu_max_memory_gb`) and `gradient_checkpointing`.
   (`vram_load_peak_mb`), and times each optimizer step with a synchronized clock.
 - Each cell records its environment: the driver, PCIe link, host RAM and container limits, thread
   count and package versions.
+- The Unsloth arm requests the specified FP16 or BF16 load and records the base tensor element
+  counts by dtype before attaching adapters (`method_info.base_elements_by_dtype`). NF4 lets
+  Unsloth choose the compute dtype. Existing results without that field have no dtype inventory.
 
 Two things differ between methods. The Poros method trains through `PorosTrainer`'s own data path
 and schedule. Gradient checkpointing is on for DeepSpeed and Unsloth, and off for PEFT and
@@ -278,6 +282,19 @@ memory, not results: `poros prove` checks what a run computes.
 The output folder is `reporting.output_dir`, or `-o`. It gets `spec.json`, one
 `{method}_{arch}_{precision}.json` artifact per cell, and `results.jsonl`, which grows as each cell
 finishes. `poros schema artifact` prints the artifact's JSON Schema.
+
+`wall_seconds` measures the entire method call on the parent clock, including interpreter
+startup, model loading, warmup, updates and process exit. It includes any download performed
+by that arm. For a cold-start comparison, give each arm an equivalent cache; for a warm-cache
+comparison, prefetch each pinned checkpoint. The metric ends at exit and includes adapter
+export only if the chosen arm performs one.
+
+Successful repeated runs report the median wall time. `pass_wall_seconds` keeps each
+attempt so its sum accounts for the whole campaign. If a later pass fails, the status and
+wall time describe that failed attempt. `bench compare --wall-time` displays elapsed time
+for failures and computes a wall-time delta only when both runs succeeded with matching
+model, precision, training and LoRA settings. Historical results without elapsed timings
+display a dash.
 
 ## Next
 

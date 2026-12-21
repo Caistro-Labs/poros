@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Optional
@@ -132,6 +133,12 @@ def _pick(do: Do, all_runs: list[runs.Run]) -> Question:
     )
 
 
+def _kept(r) -> bool:
+    from poros.core.checkpoints import list_checkpoints
+
+    return bool(list_checkpoints(Path(r.output_dir)))
+
+
 def resolve(s: Sentence, ctx: Context) -> Draft[RunsAction]:
     do: Do = s.action or ("show" if s.subject else "list")  # type: ignore[assignment]
     follow = bool(s.flags.get("--follow") or s.flags.get("-f"))
@@ -183,8 +190,18 @@ def resolve(s: Sentence, ctx: Context) -> Draft[RunsAction]:
         raise Refusal(
             "E_NOT_FOUND", "No such run", found.reason, fix="poros runs", note="lists them"
         )
+    r = next(x for x in all_runs if x.id == found)
+    if (do == "continue" and s.flags.get("--more") and r.state in ("cancelled", "failed")
+            and r.total and (r.step or 0) < r.total):  # its last step kept no checkpoint
+        data = s.flags.get("--data")
+        raise Refusal("E_USAGE", "Not finished",
+                      f"run {r.id} stopped at step {r.step or 0:,} of {r.total:,}; --more trains "
+                      "a finished run further",
+                      fix=f"poros runs continue {r.id}" + (f" --data {shlex.quote(data)}"
+                                                           if data else ""),
+                      note="goes on from its last checkpoint" if _kept(r)
+                      else "kept no checkpoint: says how to start it again")
     if s.flags.get("--more") is True:  # `--more` with no number: how many
-        r = next(x for x in all_runs if x.id == found)
         return Draft(None, [_more_question(r)])
     copy = delete = None
     if do == "checkpoints":  # --copy and --delete each name one of its checkpoints

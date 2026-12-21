@@ -365,7 +365,38 @@ def _update(home):
     return outs
 
 
+def _media_repair(home):
+    work = home / "work"
+    (work / "labels.json").write_text('{"kind":"labels","targets":["SKU"]}')
+    return [agent("media", "repair", "missing.png", "--criteria", "labels.json")]
+
+
+def _media_train(home):
+    return [agent("media", "train", "missing.yaml"),
+            agent("media", "train", "flux", "--data", "absent.jsonl", "-o", "run")]
+
+
+def _media_sample(home):
+    return [agent("media", "sample", "missing", "--prompt", " ", "-o", "test.wav")]
+
+
+def _media_transcribe(home):
+    return [agent("media", "transcribe", "missing", "test.wav")]
+
+
+def _media_lab(home):
+    return [agent("media", "lab", "list"), agent("media", "lab", "run", "wan", "missing")]
+
+
+def _media_models(home):
+    return [agent("media", "models"), agent("media", "models", "audio"),
+            agent("media", "models", "visual", "flux"), agent("media", "models", "no-such-model")]
+
+
 SHAPES = {
+    "media lab": _media_lab, "media repair": _media_repair, "media train": _media_train,
+    "media sample": _media_sample, "media transcribe": _media_transcribe,
+    "media models": _media_models,
     "version": _version, "machine": _machine, "model list": _model_list,
     "data": _data, "train": _train, "run list": _run_list, "run info": _run_info,
     "run watch": _run_watch, "run stop": _run_stop, "run continue": _run_continue,

@@ -72,7 +72,7 @@ def test_a_recipes_run_is_scored_as_it_trained_and_says_which_rows(tmp_path, mon
     assert "it held no rows out: these are rows it trained on" in text
     assert "2.100 base" in text and "0.000 trained" in text
     flat = " ".join(text.replace("\\\n", " ").split())  # a long command wraps on the screen
-    assert f"poros export {folder} -o ./merged" in flat
+    assert f"poros export {folder} --format merged -o ./merged" in flat
     said = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert said["schema"] == "poros.eval.v1" and said["rows_from"] == "file"
     assert said["trained"]["loss"] == 0.0002 and said["base"]["loss"] == 2.1

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from collections import namedtuple
+from pathlib import Path
 
 import pytest
 
@@ -53,7 +54,21 @@ def test_room_enough_or_a_store_already_built_passes(tmp_path, monkeypatch):
     built = sss_file_path(cfg.store_path, cfg.model_name_or_path)
     built.parent.mkdir(parents=True)
     built.write_bytes(b"")
-    store_room(cfg, MOE)
+    index = Path(f"{built}.idx")
+    with pytest.raises(PorosDiskError):  # no index: a build that did not finish, built again
+        store_room(cfg, MOE)
+    import torch
+
+    from poros import __version__
+
+    for poros, refused in (("0.0.1", True), (__version__, False)):  # another release's: rebuilt
+        index.write_text(json.dumps({"meta": {"versions": {
+            "poros": poros, "torch": torch.__version__.split("+")[0]}}}))
+        if refused:
+            with pytest.raises(PorosDiskError):
+                store_room(cfg, MOE)
+        else:
+            store_room(cfg, MOE)
     store_room(cfg.model_copy(update={"store": "ram"}), MOE)
 
 

@@ -155,6 +155,12 @@ def _axis(k: Card, cw: int) -> Line:
             put(text, at, "e")
             taken.append((at, at + len(text)))
             shown += 1
+    # the count of the rest, a space clear of the end's number: a spike's label gives way to it
+    while shown < len(jumps) and taken and taken[-1][1] + 2 + len(f"+{len(jumps) - shown}") >= \
+            cw - len(end):
+        a, b = taken.pop()
+        put(" " * (b - a), a, None)
+        shown -= 1
     if shown < len(jumps) and taken:
         more = f"+{len(jumps) - shown}"
         put(more, taken[-1][1] + 1, "e")

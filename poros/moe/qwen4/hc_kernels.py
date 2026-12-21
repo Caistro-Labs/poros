@@ -281,16 +281,21 @@ def _supported(x: torch.Tensor, hc_count: int, hidden_size: int) -> bool:
 def hc_pre(hyper_input: torch.Tensor, norm_weight: torch.Tensor, eps: float,
            down_weight: torch.Tensor, up_weight: torch.Tensor, inject_weight: torch.Tensor | None,
            *, hc_count: int, hidden_size: int):
-    """Fused ``Qwen4MoeTextGatedResidual.forward``."""
+    """Fused ``Qwen4MoeTextGatedResidual.forward``. Each of the three projections is a weight
+    or the module itself (a LoRA-adapted linear, ``poros.moe.adapters``), called as it is."""
     if not _supported(hyper_input, hc_count, hidden_size):
         raise ImportError("hc_kernels unsupported for this shape/device")
+
+    def proj(w, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, w) if isinstance(w, torch.Tensor) else w(x)
+
     hyper_normed = _GroupRMSNormFn.apply(hyper_input, norm_weight, hc_count, hidden_size, eps)
-    down = F.silu(F.linear(hyper_normed, down_weight) / hc_count)
-    up = F.linear(down, up_weight)
+    down = F.silu(proj(down_weight, hyper_normed) / hc_count)
+    up = proj(up_weight, down)
     mixed = _HCMixFn.apply(up, hyper_normed, hc_count, hidden_size)
     if inject_weight is None:
         return mixed
-    inject = 2.0 * torch.sigmoid(F.linear(hyper_normed, inject_weight) / hc_count)
+    inject = 2.0 * torch.sigmoid(proj(inject_weight, hyper_normed) / hc_count)
     return mixed, hyper_input, inject
 
 

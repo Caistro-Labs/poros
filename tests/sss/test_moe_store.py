@@ -100,9 +100,10 @@ def test_ssd_needs_a_path():
         load_moe_streamed("unused", store="nvme")
 
 
-def _train(model, steps, batches, *, mark, trainers=False):
+def _train(model, steps, batches, *, mark, trainers=False, targets="experts"):
     report = prepare_moe(model, MoeConfig(streamed=True, device="cpu", capacity_bytes=1,
-                                          look_ahead=1, lora_dropout=0.0))
+                                          look_ahead=1, lora_dropout=0.0,
+                                          lora_target_modules=targets))
     assert report.streamed
     residency = next(m.residency for m in model.modules() if hasattr(m, "residency"))
     # one layer's slices plus look-ahead: forces eviction and rematerialization
@@ -160,8 +161,9 @@ def test_ram_and_ssd_training_are_bitwise_equal(checkpoint, tmp_path):
 
 
 @needs_fadvise
+@pytest.mark.parametrize("targets", ["experts", None])  # None: 1.0.5's default, the layers too
 def test_ram_and_ssd_training_with_the_trainers_optimizer_are_bitwise_equal(
-        checkpoint, tmp_path, cpu_bf16_backward):
+        checkpoint, tmp_path, cpu_bf16_backward, targets):
     """The same as above, with the optimizer the trainer builds for these adapters
     (``build_optimizer``: ExpertAdamW on bf16 expert adapters): losses, logits, grads, weights,
     and the optimizer's whole state (both moments, the remainder, the step) equal, bit for
@@ -172,13 +174,15 @@ def test_ram_and_ssd_training_with_the_trainers_optimizer_are_bitwise_equal(
     batches = [torch.randint(0, VOCAB, (2, 12), generator=g) for _ in range(4)]
     torch.manual_seed(0)
     ram_steps, ram_final, ram_opt = _train(load_moe_streamed(str(checkpoint)), 4, batches,
-                                           mark=False, trainers=True)
+                                           mark=False, trainers=True, targets=targets)
     torch.manual_seed(0)
     model = load_moe_streamed(str(checkpoint), store="ssd", store_path=tmp_path,
                               ssd_options={"depth": 4, "chunk_bytes": 4096})
-    ssd_steps, ssd_final, ssd_opt = _train(model, 4, batches, mark=True, trainers=True)
+    ssd_steps, ssd_final, ssd_opt = _train(model, 4, batches, mark=True, trainers=True,
+                                           targets=targets)
     assert isinstance(ram_opt, ExpertAdamW) and isinstance(ssd_opt, ExpertAdamW)
-    assert all(p.dtype == torch.bfloat16 for p in ram_final)
+    bf16 = {p.dtype for p in ram_final} == {torch.bfloat16}
+    assert bf16 == (targets == "experts")  # the layer adapters are fp32
     for step, ((la, xa, ga), (lb, xb, gb)) in enumerate(zip(ram_steps, ssd_steps, strict=True)):
         assert torch.equal(la, lb) and torch.equal(xa, xb), step
         assert all(torch.equal(a, b) for a, b in zip(ga, gb, strict=True)), step
@@ -186,8 +190,9 @@ def test_ram_and_ssd_training_with_the_trainers_optimizer_are_bitwise_equal(
     a, b = ram_opt.state_dict()["state"], ssd_opt.state_dict()["state"]
     assert a.keys() == b.keys() and a
     for i in a:
-        assert set(a[i]) == {"step", "exp_avg", "exp_avg_sq", "remainder"}
+        assert {"step", "exp_avg", "exp_avg_sq"} <= set(a[i]) <= {"step", "exp_avg", "exp_avg_sq",
+                                                                 "remainder"}
         for k in a[i]:
             assert torch.equal(a[i][k], b[i][k]), (i, k)
-    assert any(bool(s["remainder"].abs().sum() > 0) for s in a.values())
+    assert any(bool(s["remainder"].abs().sum() > 0) for s in a.values() if "remainder" in s)
     model._poros_moe_store.source.close()
