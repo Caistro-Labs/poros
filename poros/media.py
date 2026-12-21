@@ -217,7 +217,8 @@ def train(model_id: str | Recipe, *, data=None, output=None, **settings) -> dict
                 if not job["data"].is_file():
                     raise PorosDatasetNotFoundError(f"Manifest does not exist: {job['data']}")
                 if not check and (job["output"].exists() or job["output"].is_symlink()):
-                    raise PorosConfigError(f"Output already exists: {job['output']}")
+                    raise PorosConfigError(f"Output already exists: {job['output']}",
+                                           remediation="Choose a new output folder.")
             if runs is not None:
                 return _native(family, "train", runs=jobs, **settings)
             return _native(family, "train", **jobs[0], **settings)
@@ -324,7 +325,8 @@ def sample(
         except (KeyError, ValueError, TypeError, OSError) as exc:
             raise PorosConfigError(f"Invalid media run descriptor in {run}") from exc
         if output.exists() or output.is_symlink():
-            raise PorosConfigError(f"Output already exists: {output}")
+            raise PorosConfigError(f"Output already exists: {output}",
+                                   remediation="Choose a new -o file.")
         for name, value in (("first_frame", first_frame), ("direction", direction),
                             ("reference_audio", reference_audio),
                             ("reference_text", reference_text)):

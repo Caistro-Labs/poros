@@ -139,6 +139,13 @@ def _weights(model_id: str, size: int) -> str:
 
     hub = hf_cache_shown()
     free = shutil.disk_usage(nearest_existing(Path(hub).expanduser())).free / 1e9
+    if size > free * 1e9:  # no yes makes it fit: refused before the question, as train does
+        from poros.cli import contract
+
+        contract.refuse("E_DISK", "Disk full", f"{model_id} is a {disk_text(size / 1e9)} "
+                        f"download and {disk_text(free)} is free at the Hugging Face cache "
+                        f"({hub})", context=["free space there, or point HF_HOME at a larger "
+                                             "disk"])
     return (f"{model_id.split('/')[-1]}'s weights ({disk_text(size / 1e9)} to download from "
             f"Hugging Face into {hub}, {disk_text(free)} free)")
 

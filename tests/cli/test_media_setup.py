@@ -151,6 +151,27 @@ def test_one_question_covers_the_install_and_the_download_with_their_sizes(monke
     cli._ready(False, "Training", "sdxl", None, "cuda", ("sdxl", {}))  # all here: no question
 
 
+def test_a_download_past_the_free_disk_is_refused_before_the_question(monkeypatch, capsys):
+    """14.2 GB to fetch and 8.6 GB free: E_DISK with both sizes and the folder, never a yes."""
+    import shutil
+    from collections import namedtuple
+
+    from poros import media
+
+    monkeypatch.setattr(media_setup, "missing", lambda: [])
+    monkeypatch.setattr(media, "download_bytes", lambda model_id, **kw: 14_200_000_000)
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(10**12, 10**12, 8_600_000_000))
+    monkeypatch.setenv("POROS_AGENT", "1")
+    contract.force_json()
+    with pytest.raises(typer.Exit) as stop:
+        media_setup.ensure(False, "Training", download=("stabilityai/sdxl", {}))
+    said = json.loads(capsys.readouterr().out)
+    assert stop.value.exit_code == 5 and said["error"]["code"] == "E_DISK", said
+    words = said["error"]["message"]
+    assert "14.2 GB download and 8.6 GB is free at the Hugging Face cache (" in words, words
+
+
 def test_a_pipe_is_told_to_say_yes_and_nothing_installs(monkeypatch, capsys):
     _missing(monkeypatch)
     monkeypatch.delenv("POROS_AGENT", raising=False)

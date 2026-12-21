@@ -43,6 +43,23 @@ def test_missing_manifest_is_dataset_not_found(tmp_path):
         media.train("sdxl", data=tmp_path / "absent.jsonl", output=tmp_path / "run")
 
 
+def test_an_output_that_exists_says_to_choose_a_new_one(tmp_path):
+    """The way forward is a new -o, not the configuration docs."""
+    manifest = tmp_path / "rows.jsonl"
+    manifest.write_text("")
+    (tmp_path / "run").mkdir()
+    with pytest.raises(PorosConfigError, match="already exists") as said:
+        media.train("sdxl", data=manifest, output=tmp_path / "run")
+    assert said.value.info.remediation == "Choose a new output folder."
+    run = tmp_path / "portable"
+    run.mkdir()
+    media._mark_run(run, "wan")
+    (tmp_path / "shot.mp4").write_bytes(b"x")
+    with pytest.raises(PorosConfigError, match="already exists") as said:
+        media.sample(run, output=tmp_path / "shot.mp4", prompt="Lift the cap")
+    assert said.value.info.remediation == "Choose a new -o file."
+
+
 def test_only_recognition_runs_transcribe(tmp_path):
     media._mark_run(tmp_path, "dia")
     with pytest.raises(PorosConfigError, match="does not transcribe"):

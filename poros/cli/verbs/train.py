@@ -1098,6 +1098,16 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
 
     # A simulated run loads nothing, so it downloads nothing.
     what = None if simulate.enabled() else shared.download_confirm(a.model, size, ctx)
+    if what and not a.force and not ctx.unified:  # past the free disk: E_DISK, as the start's
+        from poros.core.config import PorosConfig
+        from poros.preflight.command import disk_refusal
+        from poros.preflight.disk import download_note
+
+        refused = disk_refusal(download_note(PorosConfig(
+            model_name_or_path=a.model, dataset="synthetic",
+            model_revision=a.config.get("model_revision"))))
+        if refused is not None:
+            raise refused
     if what and not (a.yes or a.download):
         out.append(shared.download_question(a.model, what, "--download", "Yes, download and train",
                                             a.disk))

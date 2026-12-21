@@ -431,7 +431,7 @@ def _train(cfg, device, rows, held, output):
                     "video_loss": video_loss.item(),
                     "audio_loss": audio_loss.item() if audio_loss is not None else None,
                 }
-                writer.emit(PorosEvent(event_type="step", step=i + 1, data=losses))
+                writer.emit(PorosEvent(event_type="step", step=i, data=losses))  # from 0
             staged = [block.weight_size_bytes for block in manager.blocks] if manager else []
             transferred = manager.h2d_bytes_total - start_bytes if manager else 0
             elapsed = time.perf_counter() - start_training

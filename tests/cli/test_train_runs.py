@@ -164,6 +164,30 @@ def test_continue_resumes_from_the_newest_checkpoint(home, capsys, monkeypatch):
     assert code == 0 and obj["runs"][0]["state"] == "succeeded"
 
 
+def test_more_on_a_stopped_run_is_refused_up_front_with_plain_continue(home, capsys,
+                                                                       monkeypatch):
+    """A stopped run short of its total has no checkpoint at its last step: `--more N` is
+    refused before anything is asked, and the fix is the plain continue, with its --data (never
+    a command that then fails). With no checkpoint at all, plain continue cannot work either."""
+    from poros.cli.verbs import runs as verb
+
+    rid = _fake_run("cancelled")
+    monkeypatch.setattr(verb, "_kept", lambda r: True)
+    for more in (["--more", "2"], ["--more", "2", "--yes"], ["--more"]):
+        code, obj = say(["runs", "continue", rid, *more], home, capsys)
+        assert obj["schema"] == "poros.error.v1" and obj["error"]["code"] == "E_USAGE", obj
+        assert obj["error"]["hint"] == f"poros runs continue {rid}"
+    code, obj = say(["runs", "continue", rid, "--more", "2", "--data", "m.jsonl"], home, capsys)
+    assert obj["error"]["hint"] == f"poros runs continue {rid} --data m.jsonl"
+    code, obj = say(["runs", "continue", rid, "--more", "2", "--data", "my notes.jsonl"], home,
+                    capsys)
+    assert obj["error"]["hint"] == f"poros runs continue {rid} --data 'my notes.jsonl'"
+    monkeypatch.setattr(verb, "_kept", lambda r: False)  # none kept: refused up front all the same
+    code, obj = say(["runs", "continue", rid, "--more", "2"], home, capsys)
+    assert obj["error"]["code"] == "E_USAGE"
+    assert obj["error"]["hint"] == f"poros runs continue {rid}"
+
+
 def test_continue_refuses_changed_settings(home, capsys):
     rid = _fake_run("cancelled")
     code, obj = say(["runs", "continue", rid, "--steps", "5"], home, capsys)

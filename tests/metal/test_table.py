@@ -426,6 +426,18 @@ def test_what_is_already_there_needs_no_room(mini, monkeypatch):
     assert store.missing_gb(home, BASE7) == 0 and store.pick(BASE7) == home
 
 
+def test_a_full_disk_says_how_much_to_free(mini, monkeypatch):
+    """The 10% rule's refusal names the absolute amount to free, not only the percentage:
+    20.8 GB plus 10% of 500 GB, less the 37 GB free, is 34 GB."""
+    import poros.cli.questions as questions
+
+    monkeypatch.setattr(questions, "setting", lambda name: str(mini / "own" / "hf"))
+    monkeypatch.setattr(store.shutil, "disk_usage",
+                        lambda _: type("U", (), {"total": 500e9, "free": 37e9})())
+    with pytest.raises(PorosDiskError, match="has 37 GB free of 500 GB; free 34 GB more"):
+        store.pick(BASE7)
+
+
 def test_part_of_the_shards_is_charged_what_is_left(mini):
     index = json.dumps({"weight_map": {"a": "model-1.safetensors", "b": "model-2.safetensors"}})
     hub = mini / "own" / "hub"

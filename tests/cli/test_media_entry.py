@@ -297,3 +297,43 @@ def test_the_picker_asks_wan_for_its_first_frame(tmp_path):
     form.values["--first-frame"] = "frame.png"
     view = sheet.Sheet(form).view
     assert view.ready and "--first-frame frame.png" in view.command
+
+
+@pytest.mark.parametrize("verb, bars", [("media", "None"), ("train", "1")])
+def test_a_media_command_in_a_terminal_shows_the_hubs_download_bar(verb, bars):
+    """`poros media` has no download line of its own: in a terminal the Hub's bar shows on
+    stderr. Every other command keeps it off (it draws over their screens)."""
+    import pty
+
+    script = (f"import sys; sys.argv = ['poros', '{verb}']; import os, poros.cli.root; "
+              "print(os.environ.get('HF_HUB_DISABLE_PROGRESS_BARS'))")
+    env = checkout_env()
+    env.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
+    main, tty = pty.openpty()
+    try:
+        said = subprocess.run([sys.executable, "-P", "-c", script], stdout=subprocess.PIPE,
+                              stderr=tty, text=True, env=env, check=True).stdout
+    finally:
+        os.close(main)
+        os.close(tty)
+    assert said.strip() == bars
+
+
+def test_a_media_run_in_a_terminal_shows_its_steps_on_stderr(capsys):
+    """The first step with where the live events.jsonl is, then a step at most each 10% of the
+    run or each 10 s; never on stdout."""
+    from pathlib import Path
+
+    from poros.cli.commands import media as command
+    from poros.core.events import PorosEvent
+
+    show = command._steps_shown(100)
+    for step in range(100):
+        show(Path("/stage/events.jsonl"),
+             PorosEvent(event_type="step", step=step, timestamp=0.5 * step, data={"loss": 0.25}))
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert out == "" and len(lines) == 11, lines
+    assert lines[0] == "step 1/100 · loss 0.25 · live events: /stage/events.jsonl"
+    assert lines[1] == "step 10/100 · loss 0.25 · 0.50 s/step"
+    assert lines[-1] == "step 100/100 · loss 0.25 · 0.50 s/step"

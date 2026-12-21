@@ -53,6 +53,24 @@ def _finish(result, as_json):
             )
 
 
+def _steps_shown(total: Optional[int]):
+    """A media run's steps in a terminal, on stderr: the first with where its live events.jsonl
+    is, then one at most each 10% of ``total`` (where it is given) or each 10 s."""
+    last: dict = {}
+
+    def show(path, event) -> None:
+        done = (event.step or 0) + 1
+        if event.event_type != "step" or (last and event.timestamp - last["t"] < 10 and not (
+                total and done * 10 // total > last["n"] * 10 // total)):
+            return
+        pace = (f" · {(event.timestamp - last['t']) / (done - last['n']):.2f} s/step"
+                if last else f" · live events: {path}")
+        typer.echo(f"step {done}{f'/{total}' if total else ''} · loss "
+                   f"{event.data.get('loss', float('nan')):.4g}{pace}", err=True)
+        last.update(t=event.timestamp, n=done)
+    return show
+
+
 def _call(func, *args, **kwargs):
     from poros.core.refusal import Refusal
     from poros.media import MediaDependencyError
@@ -201,7 +219,15 @@ def train(
         sdk._refusals(family.id, options)
         _ready(yes, "Training", family.id, options.get("interpreter"),
                options.get("device", "cuda"), None if check else (recipe, options))
-        result = _call(sdk.train, recipe, data=data, output=output, **options)
+        from poros.core.events import EventWriter
+
+        if not (check or many or as_json or contract.json_mode()):  # a person's terminal
+            steps = str(options.get("steps"))
+            EventWriter.watch = _steps_shown(int(steps) if steps.isdigit() else None)
+        try:
+            result = _call(sdk.train, recipe, data=data, output=output, **options)
+        finally:
+            EventWriter.watch = None
         if check:
             out = MediaOutput(action="check", media=family.output_kind, output="", plan=result)
             if as_json or contract.json_mode():

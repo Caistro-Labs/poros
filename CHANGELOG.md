@@ -138,9 +138,9 @@ All on one NVIDIA L4 (24 GB) on Colab, December 16 to 18. GiB here is bytes divi
   1.94 s with no cap, to the same adapters. At 8 GiB the check says the run will not fit.
 - A Hub id names itself, and a size such as `8b` names only that size. `Qwen/Qwen3-8B` and
   `qwen3-8b` used to resolve to Qwen4-35B-A3B-FP8.
-- `train --check` says host RAM when host RAM refused a run. A run past the card is offered
-  `path=sequential`, a smaller `--block-size` or a shorter `--seq-len` before `--force`, where
-  the check passes them.
+- `poros agents train --check` says host RAM when host RAM refused a run. A run past the card
+  is offered `path=sequential`, a smaller `--block-size` or a shorter `--seq-len` before
+  `--force`, where the check passes them.
 - A run whose host RAM peak leaves under 1 GiB free warns at `--check` and at the start, and
   names `--store ssd`.
 - A certified card whose memory is within 1% of the certified one stays certified.

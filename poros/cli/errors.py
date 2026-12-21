@@ -96,6 +96,17 @@ _HUB_SAID = {
 }
 
 
+def _hub_repo(exc: Optional[BaseException]) -> Optional[str]:
+    """The repo a Hub error's URL names (``huggingface.co/<org>/<name>/...``), down the causes."""
+    import re
+
+    while exc is not None:
+        if hit := re.search(r"huggingface\.co/(?:api/models/)?([\w.-]+/[\w.-]+)", str(exc)):
+            return hit[1].rstrip(".")
+        exc = exc.__cause__
+    return None
+
+
 def _hub_code(exc: BaseException) -> Optional[str]:
     """The code of a Hub failure a load raised (a gated repo, one that is not there, no way to
     reach the Hub with the files not cached), whatever wrapped it; None for anything else."""
@@ -254,6 +265,8 @@ def _friendly_error(exc: Exception) -> NoReturn:
     code = _error_code(exc)
     library = not isinstance(exc, PorosError) or exc.__cause__ is not None
     hub = _HUB_SAID.get(code) if not isinstance(exc, PorosError) and _hub_code(exc) else None
+    if hub and code == "E_HUB_AUTH" and (repo := _hub_repo(exc)):  # which model's license
+        hub = hub.replace("the model", repo, 1)
     if code == "E_INTERNAL" and not contract.json_mode():
         internal_error(exc)
     full = disk_full(exc) if not isinstance(exc, PorosError) else None

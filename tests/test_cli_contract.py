@@ -426,6 +426,32 @@ def test_a_gated_repo_is_a_login_to_do_not_a_bug_to_report():
     assert _error_code(OSError("something else")) == "E_INTERNAL"
 
 
+def test_a_gated_repo_names_the_model(capsys):
+    """E_HUB_AUTH names the gated repo the Hub refused, so a media family's own base (flux1's
+    FLUX.1-dev) is the one whose license to accept."""
+    from types import SimpleNamespace
+
+    import typer
+    from huggingface_hub.errors import GatedRepoError
+
+    from poros.cli import contract
+    from poros.cli.errors import _friendly_error
+
+    url = "https://huggingface.co/black-forest-labs/FLUX.1-dev/resolve/main/model_index.json"
+    exc = GatedRepoError(f"401 Client Error.\n\nCannot access gated repo for url {url}.",
+                         response=SimpleNamespace(headers={}, status_code=401, request=None,
+                                                  url=url, json=lambda: {}))
+    contract.force_json()
+    try:
+        with pytest.raises(typer.Exit):
+            _friendly_error(exc)
+    finally:
+        contract.reset()
+    said = json.loads(capsys.readouterr().out)["error"]
+    assert said["code"] == "E_HUB_AUTH"
+    assert said["message"].startswith("black-forest-labs/FLUX.1-dev is gated"), said
+
+
 def test_a_kernel_out_of_memory_is_e_oom():
     """path=fast's Triton kernel says it in a RuntimeError, not torch's OutOfMemoryError."""
     from poros.cli.errors import _error_code

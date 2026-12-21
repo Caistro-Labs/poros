@@ -132,6 +132,8 @@ class EventWriter:
         output_dir: Directory to write events.jsonl to.
     """
 
+    watch: Any = None  # called with (path, event) after each emit: `poros media`'s step line
+
     def __init__(self, output_dir: str | Path) -> None:
         self._path = Path(output_dir) / "events.jsonl"
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,3 +146,5 @@ class EventWriter:
         """
         with open(self._path, "a") as f:
             f.write(event.model_dump_json() + "\n")
+        if EventWriter.watch is not None:
+            EventWriter.watch(self._path, event)
