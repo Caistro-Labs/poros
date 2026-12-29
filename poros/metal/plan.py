@@ -134,6 +134,10 @@ def unified_plan(
     download: Optional[Figure],
     host_free_gib: Optional[float],
 ) -> PlanOutput:
+    from poros.core.compute import pass_rows
+    from poros.metal import longrow
+    from poros.plan.make import _told
+
     here_class = table.class_of(gpu.name)
     row = table.fill(cfg, here_class)
     refused = "" if row else (table.refusal(cfg.model_name_or_path, here_class) or NOT_HERE)
@@ -150,6 +154,8 @@ def unified_plan(
         entry = made.entry.entry
     req = Request.of(cfg, entry or "dense", cuda=False)
     req.selfcheck, req.load_strategy = False, f"metal_{cfg.store}"
+    if _told(cfg):  # a pair's two rows are no single row's run
+        req.pair = pass_rows(cfg) > cfg.per_device_batch_size
     if not any(c["key"]["model"] == req.model for c in cells.MAC_CELLS):  # an instruct: its base's
         req.model = cells._catalog_twin(cfg.model_name_or_path) or req.model  # same shapes
 
@@ -186,8 +192,6 @@ def unified_plan(
             basis += ("; that is an estimate: drop store=ram, and this Mac reads its layers from "
                       "the SSD, or try it anyway with --force")
     elif not refused:
-        from poros.metal import longrow
-
         cap = longrow.cap_bytes(here_class)  # the planned Mac's, not this machine's
         floor, long_rows = floor_for(cfg, cap=cap)
         how = ", by arithmetic on its config" if derived else ""

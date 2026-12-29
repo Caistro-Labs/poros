@@ -77,6 +77,28 @@ def test_a_recipes_run_says_it_the_same_way(ml, tmp_path, monkeypatch):
     assert caught.value.info.fix.get("max_seq_length") == (shorter if shorter < length else None)
 
 
+def test_off_a_mac_a_pass_out_of_memory_drops_no_update_in_progress(ml, tmp_path, monkeypatch):
+    """The Mac's memory guard clears an update's gradients as it stops a pass, and drops it. CUDA's
+    error clears none: a caller who catches it still applies the update it had begun."""
+    from poros.core.errors import PorosOOMError
+    from poros.train.run import Run
+    from tests.test_checkpoint_evals import Tok, _rows
+
+    torch = ml
+    tr = _trainer(torch, tmp_path)
+    run, (data, held) = Run.from_trainer(tr, Tok()), _rows()
+    run.forward_backward(data.batch(0))
+    before = [p.grad.clone() for p in tr.trainable_parameters]
+    _out_of_memory(torch, tr, monkeypatch)
+    with pytest.raises(PorosOOMError, match="while scoring the held-out rows"):
+        run.evaluate(held)
+    with pytest.raises(torch.cuda.OutOfMemoryError):  # not a looped run on the fused kernels
+        run.reference(held)
+    assert tr._watchdog is None and len(run._pending) == 1
+    assert all(torch.equal(p.grad, g) for p, g in zip(tr.trainable_parameters, before))
+    assert run.optim_step()["loss"] > 0
+
+
 def test_an_error_that_is_not_out_of_memory_is_left_as_it_is(ml, tmp_path, monkeypatch):
     torch = ml
     tr = _trainer(torch, tmp_path)

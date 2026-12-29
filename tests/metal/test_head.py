@@ -56,6 +56,23 @@ class _Recording:
         return self.inner[index]
 
 
+def test_a_chunk_is_widened_before_it_reaches_the_gpu():
+    """The device never holds a bf16 chunk beside its fp32 one: long rows ran near its cap."""
+    class Rows:
+        shape, seen = (8, 4), []
+
+        def __getitem__(self, index):
+            return self
+
+        def to(self, what):
+            self.seen.append(what)
+            return self
+
+    head = ChunkedHead(Rows())
+    head.chunk(0, 8, torch.device("mps"))
+    assert Rows.seen == [torch.float32, torch.device("mps")]
+
+
 def test_spans_cover_the_vocabulary(rows):
     assert ChunkedHead(rows).spans == [
         (0, CHUNK_ROWS),

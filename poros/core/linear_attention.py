@@ -6437,6 +6437,7 @@ def install(
             chunk_size=chunk_size,
         )
         module.forward = types.MethodType(patched, module)
+        module._poros_linear_attn = (actual_mode, level, window_size, chunk_size)
 
     return {"mode": actual_mode, "why": why}
 
@@ -6476,5 +6477,6 @@ def uninstall(model: nn.Module) -> bool:
         else:
             module.__dict__.pop("forward", None)
         delattr(module, _PATCH_ATTR)
+        module.__dict__.pop("_poros_linear_attn", None)
         restored = True
     return restored

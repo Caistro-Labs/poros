@@ -549,6 +549,52 @@ evidence = "checked"
 receipt = "docs/validation/metal/m4_16gb/receipts/gemma-4-26b-a4b-it-s128/gate-repeat.json"
 macos_build = "26B123"
 
+# ---- Muse Glimmer (muse_glimmer) --------------------------------------------
+
+[[model]]
+id = "meta-models/Muse-Glimmer-1.5-30B"
+arch = "muse_glimmer"
+family = "glimmer"
+size = "30b"
+variant = "instruct"
+entry = "dense"
+evidence = "validated"
+receipt = "docs/validation/int/4090/glimmer/fg_30dc96f55.txt"
+aliases = ["glimmer", "muse-glimmer"]
+
+[[model.metal]]
+device_class = "apple-m4-10gpu-16gb"
+seq = 128
+tier = "ssd"
+grad_accum = 1
+save_steps = 50
+synthetic_steps = 20
+evidence = "checked"
+receipt = "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s128/gate-repeat.json"
+macos_build = "26B131"
+
+[[model.metal]]
+device_class = "apple-m4-10gpu-16gb"
+seq = 256
+default = true  # its chat template alone takes about 150 tokens: no chat trains at 128
+tier = "ssd"
+grad_accum = 1
+save_steps = 50
+synthetic_steps = 20
+evidence = "checked"
+receipt = "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s256/gate-repeat.json"
+macos_build = "26B131"
+
+[[model.metal]]
+device_class = "apple-m4-10gpu-16gb"
+seq = 512
+tier = "ssd"
+grad_accum = 1
+save_steps = 50
+synthetic_steps = 20
+evidence = "measured"
+macos_build = "26B131"
+
 # ---- Inkling 2 Mini (inkling2_loop) ----------------------------------------
 
 [[model]]

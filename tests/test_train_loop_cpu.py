@@ -406,11 +406,14 @@ def test_native_validator_requires_exact_trainable_set():
     validate_native_adapter_state(model, full, "x")  # exact set passes
 
 
-def test_lm_head_targeted_adapter_truncation_is_strict_cpu():
+def test_lm_head_targeted_adapter_truncation_is_strict_cpu(monkeypatch):
     """The advisory rule covers ONLY optional copied base tensors. A LoRA
     tensor on an lm_head/embed target is a real adapter tensor: removing it
     must refuse, not warn-and-proceed with that tensor at init."""
     torch = _require_ml()
+    from poros.train.trainer import PorosTrainer
+
+    monkeypatch.setattr(PorosTrainer, "refuse_table_adapters", lambda self: None)  # as 1.0.6
     from safetensors.torch import load_file, save_file
 
     torch.manual_seed(0)

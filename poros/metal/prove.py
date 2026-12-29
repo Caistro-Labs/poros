@@ -126,6 +126,7 @@ def _run_arm(a) -> dict:
         eval_steps=0,
         output_dir=str(out / a.arm),
         progress=False,
+        mac_long_rows=False,  # whole logits: a chunked loss makes none to compare
     )
     trainer = PorosTrainer.from_pretrained(a.model, config=config)
     params = {n: p for n, p in trainer.model.named_parameters() if p.requires_grad}

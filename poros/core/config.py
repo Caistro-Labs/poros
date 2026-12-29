@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional, Union
 from urllib.parse import unquote
 
@@ -121,14 +122,14 @@ def sequential_reason(cfg: Any, model: Optional[dict] = None) -> Optional[str]:
 
     Block-major trains the decoder blocks' adapters and draws the LoRA dropouts' masks the
     sequential loop draws (poros.core.sequential_rng: a dense model's in that loop's order, a
-    MoE model's keyed by layer in both). It cannot follow: a trained embedding table or LM head
-    (outside the blocks), dropout masks the recompute does not restore (preserve_rng_state:
-    false), the model's own random draws (its config's dropout or router noise), or a MoE
-    model's router aux loss."""
+    MoE model's keyed by layer in both). It cannot follow: a LoRA on the embedding table or LM
+    head (outside the blocks: neither loop moves it, and a new run with one is refused),
+    dropout masks the recompute does not restore (preserve_rng_state: false), the model's own
+    random draws (its config's dropout or router noise), or a MoE model's router aux loss."""
     targets = cfg.lora_target_modules
     names = [targets] if isinstance(targets, str) else list(targets or ())
     if any(re.search(r"\b(lm_head|embed_tokens)\b", n) for n in names):
-        return "an embedding table or LM head that trains"
+        return "a LoRA on the embedding table or LM head"
     if cfg.lora_dropout > 0 and not cfg.preserve_rng_state:
         return "lora_dropout with preserve_rng_state: false"
     if not model:
@@ -290,17 +291,18 @@ class PorosConfig(BaseModel):
     block_size: Optional[int] = Field(None, ge=1, description=(
         "Frozen layers held on the GPU at once for dense models. Left unset (null), it defaults "
         "to 1 on dense Qwen3.5, 3.6, and 3.8 models on an NVIDIA GPU with rows up to 2,048 "
-        "tokens, where CUDA graphs make one layer faster. Other dense models and longer rows "
-        "default to 4, and a Mac always uses 1. If a run would not leave room, the check lowers "
+        "tokens, where CUDA graphs make one layer faster, and on Muse Glimmer at any length. "
+        "Other dense models and longer rows default to 4, and a Mac always uses 1. If a run would "
+        "not leave room, the check lowers "
         "a chosen 4 to 2, then 1, and records why in block_size_reason. A value you set is kept. "
         "In general, a larger block is faster and uses more GPU memory. The block size never "
         "changes the result. A MoE model on a GPU refuses block_size."))
     freeze_embeddings: bool = Field(True, description=(
         "The input embedding table stays frozen. Poros does not train the table itself: false "
-        "is refused (PorosConfigError). To adapt it, name embed_tokens in lora_target_modules."))
+        "is refused (PorosConfigError), and so is a new run that puts a LoRA on it."))
     freeze_lm_head: bool = Field(True, description=(
         "The LM head stays frozen. Poros does not train the head itself: false is refused "
-        "(PorosConfigError). To adapt it, name lm_head in lora_target_modules."))
+        "(PorosConfigError), and so is a new run that puts a LoRA on it."))
     preserve_rng_state: bool = Field(True, description=(
         "Save each block's RNG state in the forward and restore it for the backward's "
         "recompute, so its dropout masks are drawn again identically. Keep it true (default) "
@@ -363,8 +365,8 @@ class PorosConfig(BaseModel):
     lora_target_modules: Optional[Union[List[str], str]] = Field(None, description=(
         "The modules that get adapters: a list of module names (e.g. [q_proj, v_proj]), one "
         "name or pattern, or null (default) for the architecture's own choice (its attention "
-        "and MLP projections). Naming lm_head or embed_tokens trains that table: such a run "
-        "trains sequentially. A MoE model always adapts its routed experts; null (default) "
+        "and MLP projections). A new run that names lm_head or embed_tokens is refused: a LoRA on "
+        "them does not train. A MoE model always adapts its routed experts; null (default) "
         "also adapts its attention, linear attention, hyper-connection, shared-expert and "
         "dense MLP linears, experts adapts the experts alone, and a list "
         "of names (e.g. [q_proj, o_proj]) adapts those linears beside the experts. Its routers "
@@ -374,13 +376,14 @@ class PorosConfig(BaseModel):
     @field_validator("lora_target_modules", mode="before")
     @classmethod
     def _split_names(cls, v: Any) -> Any:
-        """A key=value's one string as a list: q_proj,k_proj and [q_proj, k_proj] (a regex's
-        {m,n} stays one pattern)."""
-        said = v.strip() if isinstance(v, str) else ""
+        """A key=value's one string as a list: q_proj,k_proj and [q_proj, k_proj], each name with
+        or without quotes (a regex's {m,n} stays one pattern)."""
+        said = v.strip().strip("\"'") if isinstance(v, str) else ""
         listed = said[:1] + said[-1:] == "[]"
         if "{" in said or not ("," in said or listed):
-            return v
-        return [n.strip() for n in (said[1:-1] if listed else said).split(",") if n.strip()]
+            return said or v
+        names = (n.strip(" \t\n\"'") for n in (said[1:-1] if listed else said).split(","))
+        return [n for n in names if n]
     lora_bias: Literal["none", "all", "lora_only"] = Field("none", description=(
         "Which biases train beside the adapters: none (default), all, or lora_only (PEFT's "
         "meanings)."))
@@ -612,6 +615,19 @@ class PorosConfig(BaseModel):
         "the first step, every eval_steps, at each checkpoint (eval_checkpoints) and after the "
         "last (pairs score DPO's loss). On every loop, the engine's own too."))
 
+    @field_validator("template_date", mode="before")
+    @classmethod
+    def _a_date(cls, value: Any) -> Any:
+        if isinstance(value, date):  # an unquoted YAML date, or a moment (a datetime is a date)
+            value = value.isoformat()
+        try:
+            if value is not None:
+                datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            raise ValueError("must be a date such as 2026-12-21, or a moment such as "
+                             "2026-12-21T09:00:00-06:00 (ISO 8601)") from None
+        return value
+
     @field_validator("dataset", "eval_dataset")
     @classmethod
     def _data_is_what_it_says(cls, value: Optional[str]) -> Optional[str]:
@@ -711,7 +727,7 @@ class PorosConfig(BaseModel):
         "through every block; slower, and its peak can be lower than efficient's. All three "
         "train the same update, bit for bit, at any number of micro-batches a step. null "
         "(default): efficient, else sequential where block-major "
-        "cannot train the same update (a trained embedding table or LM head, the model's own "
+        "cannot train the same update (a LoRA on the embedding table or LM head, the model's own "
         "dropout, a MoE model's router aux loss); that reason is logged and recorded as "
         "path_reason, and the loop the run's steps took as ran_path. The Mac and the CPU train "
         "sequentially."))
@@ -720,7 +736,12 @@ class PorosConfig(BaseModel):
     # (PorosTrainer.ran_path, written into poros_config.json and config.resolved.json).
     path_reason: Optional[str] = Field(None, description=(
         "Machine-written: why the run's loop was decided as it was, where path was left unset "
-        "and the run did not take block-major's first choice (e.g. a trained LM head)."))
+        "and the run did not take block-major's first choice (e.g. the model's own dropout)."))
+    template_date: Optional[str] = Field(None, description=(
+        "The date or moment (ISO 8601) the run's chat templates render its training and eval "
+        "text at. null (default): when the run starts, which its records keep. A template that "
+        "writes today's date into its prompt gives the same text after midnight, on a resume, an "
+        "eval or a re-run from the saved config. Chat and sampling render at the current date."))
     ran_path: Optional[Literal["efficient", "fast", "sequential"]] = Field(None, description=(
         "Machine-written: the loop the run's steps took, beside path as set (sequential "
         "where block-major gave up on an update: a draw it cannot follow)."))
@@ -916,8 +937,7 @@ class PorosConfig(BaseModel):
             raise PorosConfigError(
                 f"{' and '.join(f'{n}: false' for n in thawed)}: training the embedding table "
                 "or the LM head itself is not supported.",
-                remediation="Leave them frozen (true, the default); to adapt a table, name "
-                "embed_tokens or lm_head in lora_target_modules.")
+                remediation="Leave them frozen (true, the default).")
         return self
 
     @field_validator("sss_ram", mode="before")
@@ -1003,6 +1023,10 @@ class PorosConfig(BaseModel):
     # rows_reach): at any other a copy plans, a cap. Batches pad to their longest row, so where
     # it is not proven max_seq_length is only a cap. Not saved.
     _reached_length: Optional[int] = PrivateAttr(None)
+    # the data's longest rows in tokens, longest first, as poros train's scan estimates them: what
+    # a Muse Glimmer run's memory is sized by (poros.plan.make._glimmer_row, _glimmer_tokens), its
+    # limit being a power of two
+    _longest_rows: Optional[tuple] = PrivateAttr(None)
     # A plan of the release's figures and rules (b7df188e1): what the check decides a cap's path
     # and tables on (poros.plan.make.as_released). Not saved.
     _as_released: bool = PrivateAttr(False)
@@ -1078,12 +1102,13 @@ class PorosConfig(BaseModel):
         poros_config.json, and so its adapter's manifest, is as it was before the field; and
         mac_long_rows only where it is set. The long-row settings likewise: chunked_head,
         memory_efficient_attention and linear_attention only where set, chunked_softcap_loss
-        only where true; precision only where it is not full."""
+        only where true; precision only where it is not full; template_date only where a run
+        set it."""
         out = handler(self)
         if isinstance(out, dict):
             for name in ("offload_reason", "moe_expert_format", "inputs_reason",
                          "block_size_reason", "mac_long_rows", "chunked_head",
-                         "memory_efficient_attention", "linear_attention"):
+                         "memory_efficient_attention", "linear_attention", "template_date"):
                 if out.get(name) is None:
                     out.pop(name, None)
             if out.get("chunked_softcap_loss") is False:  # unset: as before the field

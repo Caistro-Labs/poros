@@ -53,7 +53,11 @@ ELEMENT = 4  # bytes: a dense model computes in fp32 on a Mac
 # attention function, or has no window: the chunked attention takes the window from the call and
 # the mask from its config. Not mistral: its config carries a window its attention does not pass.
 FAMILIES = frozenset({"qwen2", "qwen3", "llama", "gemma3", "gemma3_text", "gemma4",
-                      "gemma4_text", "qwen3_5", "qwen3_5_text"})
+                      "gemma4_text", "qwen3_5", "qwen3_5_text", "muse_glimmer_text"})
+
+# The families whose loss runs a chunk at a time at every length: their head is read from the drive
+# once an update that way, not twice (poros.metal.chunked._OneReadLogprob).
+ONE_READ = frozenset({"muse_glimmer_text"})
 
 # Why a path ran as it did, for the run's records (ran_compute's mac_long_rows).
 WHY_SET_ON = "mac_long_rows: true is set, so it runs chunked"
@@ -62,6 +66,7 @@ WHY_PAST = ("whole {what} at {seq:,} tokens would need {need:.2f} GiB, above {li
             "({share}), so it runs chunked")
 WHY_UNDER = ("whole {what} at {seq:,} tokens needs {need:.2f} GiB, within {limit:.2f} GiB "
              "({share}), so it stays whole")
+WHY_ONE_READ = "the loss runs chunked at every length, so each update reads the LM head once"
 WHY_FAMILY = "chunked attention does not support {family}, so attention runs eager"
 WHY_NOT_DENSE = "MoE models on a Mac use bf16 with their own head, so attention and loss run whole"
 WHY_DROPOUT = "attention dropout is {p:g} (not supported when chunked), so attention runs eager"
@@ -193,7 +198,7 @@ def decide(setting: Optional[bool], *, seq: int, batch: int, shapes: Shapes, cap
     why: dict = {}
     attn_ok = shapes.dense and shapes.family in FAMILIES
 
-    if setting is None and certified is not None:
+    if setting is None and certified is not None and shapes.family not in ONE_READ:
         said = WHY_CERTIFIED.format(key=certified[0], seq=certified[1])
         return Decision(attention=False, loss=False, queries=0, rows=0,
                         why={"attention": said, "loss": said}, true_chunks=_true_chunks(shapes))
@@ -223,6 +228,8 @@ def decide(setting: Optional[bool], *, seq: int, batch: int, shapes: Shapes, cap
                 attention = by_rule("attention", attention_bytes(seq, batch, shapes.heads))
             if setting:
                 loss, why["loss"] = True, WHY_SET_ON
+            elif shapes.family in ONE_READ:
+                loss, why["loss"] = True, WHY_ONE_READ
             else:
                 loss = by_rule("loss", logits_bytes(seq, batch, shapes.vocab, shapes.capped))
     return Decision(

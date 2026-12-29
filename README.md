@@ -13,8 +13,8 @@ Poros fine-tunes models that don't fit in your GPU's memory. The frozen 4-bit ba
 </picture>
 </p>
 
-- **Bigger than your GPU.** Train Qwen2.5-72B (41.4 GiB in 4-bit) on a 24 GB RTX 4090 at 13.5 GiB VRAM reserved, or Qwen3-30B-A3B (MoE) on an 8 GB RTX 4060 Laptop at 6.0 GiB.
-- **Apple silicon support.** Qwen2.5-72B trains on a 16 GB M4 Mac at 11.4 GiB peak unified memory, reading its layers from an external USB4 SSD. It takes 187 GB of disk and 41.0 s an update on 128-token rows.
+- **Bigger than your GPU.** On a 24 GB RTX 4090, train Qwen2.5-72B (41.4 GiB in 4-bit) at 13.5 GiB VRAM reserved, or Muse Glimmer 1.5 (26.5B text) with the card limited to 8 GB and the system RAM listed under Performance. On an 8 GB RTX 4060 Laptop, Qwen3-30B-A3B trains at 6.0 GiB.
+- **Apple silicon support.** On a 16 GB M4 Mac, Qwen2.5-72B trains from an external USB4 SSD at 11.4 GiB peak unified memory (187 GB of disk, 41.0 s on 128-token rows). Muse Glimmer 1.5 trains from an external SSD at 9.7 GiB and 13.8 s on 256-token rows.
 - **Same adapter, streamed or resident.** Streaming changes no results: on a supported family, a dense model trains to the same adapter streamed as when it fits whole on the GPU. If a run won't fit, Poros tells you in seconds before the weights download.
 
 ## Quickstart
@@ -32,7 +32,7 @@ On a Mac, install uv with `curl -LsSf https://astral.sh/uv/install.sh | sh`, ope
 
 Run `poros` on its own for the guided session.
 
-`poros machine` says whether this machine is ready to train. Chats train with SFT and preference pairs with DPO (IPO, KTO, ORPO and SimPO are built in), and `poros export` writes a merged model for vLLM or TGI. Guides: [Quickstart](https://github.com/Caistro-Labs/poros/blob/main/docs/quickstart.md) · [Installation](https://github.com/Caistro-Labs/poros/blob/main/docs/install.md).
+`poros machine` says whether this machine is ready to train. Chats train with SFT and preference pairs with DPO (IPO, KTO, ORPO and SimPO are built in), and `poros export` writes a merged model for vLLM. Guides: [Quickstart](https://github.com/Caistro-Labs/poros/blob/main/docs/quickstart.md) · [Installation](https://github.com/Caistro-Labs/poros/blob/main/docs/install.md).
 
 ## For coding agents
 
@@ -76,6 +76,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
 - **Qwen4-35B-A3B-FP8** on an RTX 4090: 5.63 s/update at 2,048 tokens (down from 9.96 s). Under a 12 GiB VRAM cap at 1,024 tokens, it trains at defaults with no `--force` (4.78 s at 1x4, 2.82 s at 4x1), keeping all routed experts, attention, Gated DeltaNet, hyper-connections, and shared expert trainable while spilling expert optimizer state to pinned host RAM.
+- **Muse Glimmer 1.5** (26.5B text) on an RTX 4090, 8 rows an update: 19.5 GiB by nvidia-smi and 4.01 s on chats up to 1,024 tokens (16.1 GiB RAM), or 19.4 GiB and 17.9 s at 2,048 tokens (20.8 GiB RAM). In 8 GB of VRAM, measured on an RTX 4090 limited to 8 GB, rows of about 1,000 tokens use 7.5 GiB on the card, take 12.7 s and need about 30 GiB of system RAM. On a 16 GB M4 Mac from an external SSD, one 256-token row takes 13.8 s at 9.7 GiB peak.
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
 

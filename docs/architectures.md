@@ -13,6 +13,7 @@ Poros validates models by family, reading `model_type` from a model's `config.js
 | Qwen3.5, Qwen3.6, and Qwen3.8 | Dense | Qwen3.5-4B, Qwen3.8-27B |
 | Gemma 3 | Dense | gemma-3-1b, gemma-3-27b |
 | Gemma 4 | Dense | gemma-4-31B (Gemma 4 E2B and E4B are not supported) |
+| Muse Glimmer 1.5 | Dense | Muse-Glimmer-1.5-30B (validated on Linux with an NVIDIA GPU; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 256-token rows; the text model trains, the vision tower does not) |
 | Qwen3 MoE | MoE | Qwen3-30B-A3B, Qwen3-Coder-30B-A3B |
 | Qwen3.5 / 3.6 MoE | MoE | Qwen3.6-35B-A3B |
 | Gemma 4 MoE | MoE | gemma-4-26B-A4B |
@@ -42,7 +43,7 @@ poros train Qwen/Qwen3-30B-A3B-Instruct-2507 --data chats.jsonl --store ssd   # 
 
 ## What supported means
 
-On the release build, each of the 15 architecture rows listed in [Benchmarks](bench.md#architectures-checked) passed the same checks on an RTX 4090. Every training path gives the same adapter as training fully on the GPU, and a repeated run is bit-identical. That table lists each row and the model it was checked on.
+On the release build, each of the 15 architecture rows listed in [Benchmarks](bench.md#architectures-checked) passed the same checks on an RTX 4090. Every training path gives the same adapter as training fully on the GPU, and a repeated run is bit-identical. That table lists each row and the model it was checked on. Muse Glimmer 1.5 is not in it: its first 8 layers passed the same checks on an RTX 4090 before the release build.
 
 ## A model from another architecture
 

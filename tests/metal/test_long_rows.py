@@ -1089,7 +1089,7 @@ def test_every_routed_family_hands_attention_its_window():
 
     assert "mistral" not in longrow.FAMILIES
     for family, module in (("qwen2", "qwen2"), ("qwen3", "qwen3"), ("gemma3_text", "gemma3"),
-                           ("gemma4_text", "gemma4")):
+                           ("gemma4_text", "gemma4"), ("muse_glimmer_text", "muse_glimmer")):
         src = inspect.getsource(importlib.import_module(
             f"transformers.models.{module}.modeling_{module}"))
         assert family in longrow.FAMILIES and "sliding_window=self.sliding_window" in src
@@ -1433,6 +1433,17 @@ GRID_FACTS = {
          'vocab_size': 201024,
          'final_logit_softcapping': 30.0,
          'n_routed_experts': 128},
+    'meta-models/Muse-Glimmer-1.5-30B':  # its text_config, tests/metal/real_configs
+        {'model_type': 'muse_glimmer_text',
+         'num_attention_heads': 32,
+         'num_key_value_heads': 2,
+         'head_dim': 128,
+         'hidden_size': 6656,
+         'num_hidden_layers': 52,
+         'intermediate_size': 19968,
+         'vocab_size': 202048,
+         'final_logit_softcapping': 20.0,
+         'attention_dropout': 0.0},
     'Qwen/Qwen1.5-MoE-A2.7B':
         {'model_type': 'qwen2_moe',
          'num_attention_heads': 16,
@@ -1563,6 +1574,7 @@ ADDED_FIRST_REFUSED = {
     "thinkingmachines/Inkling-2-Mini": 3072,
     "Qwen/Qwen4-35B-A3B-FP8": 2304,
     "Qwen/Qwen4-35B-A3B": 2304,
+    "meta-models/Muse-Glimmer-1.5-30B": 2816,
 }
 
 

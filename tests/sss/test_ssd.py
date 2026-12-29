@@ -638,8 +638,10 @@ def test_pinned_budget_finds_a_ceiling_and_keeps_headroom(monkeypatch):
     monkeypatch.delenv("POROS_PIN_BUDGET", raising=False)
     pinning.reset()
     try:
-        assert pinning.reserve(256 << 20)  # verified with a 1 GiB step + headroom
-        assert pinning.reserve(512 << 20)  # inside the verified GiB: no probe
+        assert pinning.reserve(100 << 20)  # verified a quarter GiB at a time, + headroom
+        assert pinning.reserve(156 << 20)  # inside it: no probe
+        assert pinning.reserve(512 << 20)  # its own size, + headroom
+        assert calls == [768 << 20, 1024 << 20]
         assert not pinning.reserve(2 << 30)  # past the ceiling: refused, and pinning stops
         st = pinning.status()
         assert st["capped"] and st["granted"] == 768 << 20 and st["verified"] == 768 << 20

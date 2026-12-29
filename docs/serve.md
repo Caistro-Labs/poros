@@ -9,6 +9,8 @@ poros export last --format adapter
 
 `--format merged` folds the adapter into the base model and writes a standalone folder. `--format adapter` writes the LoRA weights alone for servers that load adapters. To test a run before exporting, run `poros chat <run>`.
 
+A merged export keeps a small adapter (a short run, or a low learning rate): where its change is too small for bf16, `poros export` rounds weights up or down at random, in proportion. Unmerged, a server that runs in bf16 can still lose it, as vLLM with `--enable-lora` does; PEFT keeps it on the NF4 (4-bit) base it trained on, prepared with `prepare_model_for_kbit_training`, so that hidden states are fp32. On a Mac, run it with `poros chat`.
+
 ## Ollama
 
 ```bash

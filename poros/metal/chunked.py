@@ -388,6 +388,44 @@ class _ChunkedLogprob(torch.autograd.Function):
         return dh, None, None, None, None
 
 
+class _OneReadLogprob(torch.autograd.Function):
+    """``_ChunkedLogprob`` for a head read from the drive (``ChunkedHead.one_read``): each span of
+    its rows is read once an update, not again for the backward. The gradient of a row's
+    log p(target) needs the softmax, and so the whole row's log-sum-exp, only as one factor: the
+    forward sums it unscaled beside the running log-sum-exp, scaled along with it, and divides at
+    the end. Keeps that gradient, [N, hidden]."""
+
+    @staticmethod
+    def forward(ctx, h, target, head, cap, rows):
+        n_rows, graded = h.shape[0], ctx.needs_input_grad[0]
+        m, se, tgt = h.new_full((n_rows,), float("-inf")), h.new_zeros(n_rows), h.new_zeros(n_rows)
+        soft, own = (torch.zeros_like(h), torch.zeros_like(h)) if graded else (None, None)
+        tiles = _tiles(n_rows, rows)
+        for a, b, w in head.read(h.device):
+            for r0, r1 in tiles:
+                s, t = _capped(F.linear(h[r0:r1], w), cap)
+                y = target[r0:r1]
+                hit, at = (y >= a) & (y < b), (y - a).clamp(0, b - a - 1)
+                tgt[r0:r1] = torch.where(hit, s.gather(1, at[:, None])[:, 0], tgt[r0:r1])
+                top = torch.maximum(m[r0:r1], s.amax(1))
+                p, was = torch.exp(s - top[:, None]), torch.exp(m[r0:r1] - top)
+                se[r0:r1] = se[r0:r1] * was + p.sum(1)
+                m[r0:r1] = top
+                if graded:
+                    slope = torch.ones_like(s) if t is None else 1 - t * t
+                    soft[r0:r1] = soft[r0:r1] * was[:, None] + torch.mm(p * slope, w)
+                    mine = w.index_select(0, at) * slope.gather(1, at[:, None])
+                    own[r0:r1] = torch.where(hit[:, None], mine, own[r0:r1])
+        if graded:
+            ctx.save_for_backward(own - soft / se[:, None])
+        return tgt - (m + torch.log(se))
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        return ctx.saved_tensors[0] * grad[:, None], None, None, None, None
+
+
 def logprobs(hidden: torch.Tensor, target: torch.Tensor, head: Any, cap: Optional[float],
              rows: int) -> torch.Tensor:
     """log p(target) at every position of the final norm's output ``hidden`` [B, T, hidden], as
@@ -400,8 +438,13 @@ def logprobs(hidden: torch.Tensor, target: torch.Tensor, head: Any, cap: Optiona
     if bool(((target < 0) & ~ignored).any() | (target >= head.out_features).any()):
         raise ValueError(f"a target outside the vocabulary of {head.out_features} tokens "
                          f"(neither a token nor {IGNORE}, the ignore index)")
-    lp = torch.stack([_ChunkedLogprob.apply(hidden[i], target[i].clamp_min(0), head, cap, rows)
-                      for i in range(hidden.shape[0])])
+    # one read of the head for every row of the batch
+    if getattr(head, "one_read", False):
+        lp = _OneReadLogprob.apply(hidden.flatten(0, 1), target.flatten().clamp_min(0), head, cap,
+                                   rows).view_as(target)
+    else:
+        lp = torch.stack([_ChunkedLogprob.apply(hidden[i], target[i].clamp_min(0), head, cap, rows)
+                          for i in range(hidden.shape[0])])
     return torch.where(ignored, torch.zeros((), dtype=lp.dtype, device=lp.device), lp)
 
 
@@ -442,7 +485,7 @@ def _mac_head():
                 final_norm = t._get_final_norm()
                 if final_norm is not None:
                     hidden = final_norm(hidden)
-            return chunked_loss(hidden, labels, head, t._final_logit_softcapping(),
+            return chunked_loss(self.scaled(hidden), labels, head, t._final_logit_softcapping(),
                                 self.decision.rows)
 
         def run_logprobs(self, feed: dict, batch: Any) -> Optional[torch.Tensor]:
@@ -485,7 +528,7 @@ def _mac_head():
             if final_norm is not None:
                 hidden = final_norm(hidden)
             want = batch.tensors(hidden.device)
-            return logprobs(hidden, want["target"], t._get_lm_head(),
+            return logprobs(self.scaled(hidden), want["target"], t._get_lm_head(),
                             t._final_logit_softcapping(), self.decision.rows) * want["mask"]
 
     return MacHead

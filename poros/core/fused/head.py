@@ -45,6 +45,7 @@ import torch
 
 CHUNK_ROWS = 1024
 MOE_ROWS = 512  # the poros.moe losses' rows per chunk
+SLICE_ROWS = 64  # rows a step of _mm_f32's split, whose fp32 copies were the head pass's peak
 F16 = "f16"  # HeadTokenLogprobs' ``dense`` for its fp16 tensor-core GEMMs (poros.core.fused.head16)
 
 
@@ -84,10 +85,23 @@ def _mm_f32(a: torch.Tensor, b: torch.Tensor, split: bool) -> torch.Tensor:
     but for ``a``'s bits past 16 (2^-17 relative), at bf16 GEMM speed."""
     if not split:
         return a @ b
+    lo, hi = _products(*_halves(a), b)
+    return lo.add_(hi)
+
+
+def _halves(a: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp32 ``a`` as a bf16 head and the bf16 tail that left."""
     hi = a.to(torch.bfloat16)
-    lo = (a - hi.float()).to(torch.bfloat16)
-    out = torch.mm(lo, b, out_dtype=torch.float32)
-    return out.add_(torch.mm(hi, b, out_dtype=torch.float32))
+    lo = torch.empty_like(hi)
+    for r in range(0, a.shape[0], SLICE_ROWS):  # each value its own: the same bits, not two more
+        lo[r:r + SLICE_ROWS] = a[r:r + SLICE_ROWS] - hi[r:r + SLICE_ROWS].float()  # fp32 copies
+    return hi, lo
+
+
+def _products(hi: torch.Tensor, lo: torch.Tensor, b: torch.Tensor
+              ) -> tuple[torch.Tensor, torch.Tensor]:
+    """The tail's and the head's products with ``b``, fp32: their sum, in that order, is a @ b."""
+    return torch.mm(lo, b, out_dtype=torch.float32), torch.mm(hi, b, out_dtype=torch.float32)
 
 
 class HeadCrossEntropy(torch.autograd.Function):
@@ -308,6 +322,17 @@ class HeadTokenLogprobs(torch.autograd.Function):
                 and W.dtype == torch.bfloat16 and hc.dtype == torch.float32)
 
     @staticmethod
+    def _cap16(h: torch.Tensor, halves: bool, softcap: float | None, vocab: int) -> Any:
+        """``poros.core.fused.softcap16`` where it computes a chunk (its GEMMs in bf16 ``halves``,
+        the gradient formed), else None."""
+        if not (halves and softcap is not None and h.is_cuda and h.dtype == torch.float32
+                and _fused_ce()):
+            return None
+        from poros.core.fused import softcap16
+
+        return softcap16 if softcap16.fits(softcap, vocab) else None
+
+    @staticmethod
     def _logits(hc: torch.Tensor, W: torch.Tensor, dense: Any) -> torch.Tensor:
         if HeadTokenLogprobs._f16(hc, W, dense, None):
             from poros.core.fused import head16
@@ -335,6 +360,7 @@ class HeadTokenLogprobs(torch.autograd.Function):
             if grad else None
         split = dense and W.dtype == torch.bfloat16
         f16 = HeadTokenLogprobs._f16(h, W, dense, softcap)
+        capped = HeadTokenLogprobs._cap16(h, split and grad, softcap, W.shape[0])
         for r0 in range(0, n, MOE_ROWS):
             tc = tv[r0:r0 + MOE_ROWS]
             if f16:  # the log probability and the row's gradient, the first from the second
@@ -345,18 +371,30 @@ class HeadTokenLogprobs(torch.autograd.Function):
                     rows_grad[r0:r0 + MOE_ROWS] = G
                 del G
                 continue
+            if capped is not None:  # the steps below in two kernels, the same bits
+                z, th = capped.cap(*_products(*_halves(hv[r0:r0 + MOE_ROWS]), W.t()), softcap)
+                lp[r0:r0 + MOE_ROWS], hi, lo = capped.grad_halves(
+                    z, th, z.exp().sum(dim=-1).log(), tc)
+                del z, th
+                lo, hi = _products(hi, lo, W)
+                rows_grad[r0:r0 + MOE_ROWS] = lo.add_(hi)
+                del lo, hi
+                continue
             z, th = HeadTokenLogprobs._capped(
                 HeadTokenLogprobs._logits(hv[r0:r0 + MOE_ROWS], W, dense), softcap)
             # log_softmax's way: shifted by the row's maximum first, so a huge logit keeps the
             # answer (two equal logits of 2**26 give -log 2, not the 0 an unshifted sum rounds to)
             z.sub_(z.amax(dim=-1, keepdim=True))
-            lse = torch.logsumexp(z, dim=-1)
+            # torch.logsumexp's sum over all the rows (fewer round otherwise), its own maximum
+            # known to be 0: one copy of the logits beside them, not two
+            lse = z.exp().sum(dim=-1).log()
             lp[r0:r0 + MOE_ROWS] = z.gather(1, tc[:, None]).squeeze(1) - lse
             if rows_grad is not None:
                 z.sub_(lse[:, None]).exp_().neg_()  # -softmax
                 z[torch.arange(z.shape[0], device=z.device), tc] += 1.0  # one target a row
                 if th is not None:
                     z.mul_(th.mul_(th).neg_().add_(1.0))
+                    th = None
                 rows_grad[r0:r0 + MOE_ROWS] = (_mm_f32(z, W, split) if dense
                                                else (z.to(h.dtype) @ W).float())
             del z, th

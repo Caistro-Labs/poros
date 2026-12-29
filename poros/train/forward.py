@@ -16,7 +16,7 @@ import torch.nn as nn
 
 from poros.core.blockwise import rematerialize_adapter_block
 from poros.core.config import train_path
-from poros.core.tables import cast_to, embed_as
+from poros.core.tables import cast_to, drop_pages, embed_as
 from poros.train.state import _TrainerState
 
 logger = logging.getLogger("poros.train.trainer")  # the trainer's own log, as before
@@ -285,7 +285,7 @@ class _Forward(_TrainerState):
                     getattr(layer, attention, None), "layer_type", None
                 )
         if attn_type is None and layer_index is not None:
-            backbone = self._get_backbone_module()
+            backbone = self._get_decoder_backbone()  # a wrapper's text config holds them
             layer_types = getattr(
                 getattr(backbone, "config", None), "layer_types", None
             )
@@ -332,6 +332,18 @@ class _Forward(_TrainerState):
             return self._select_from_type_mapping(by_type, layer, layer_index)
         return dec.position_embeddings
 
+    def _nope_layer(self, layer: nn.Module, layer_index: Optional[int]) -> bool:
+        """Whether this layer takes no rotary embedding: Muse Glimmer's ``layer_rope_theta`` 0
+        (its full attention layers), which its model forward passes ``position_embeddings=None``."""
+        thetas = getattr(getattr(self._get_decoder_backbone(), "config", None),
+                         "layer_rope_theta", None)
+        if not isinstance(thetas, list):
+            return False
+        if layer_index is None:
+            layer_index = getattr(getattr(layer, "self_attn", None), "layer_idx", None)
+        return layer_index is not None and 0 <= layer_index < len(thetas) \
+            and not thetas[layer_index]
+
     def _call_layer(
         self,
         layer: nn.Module,
@@ -369,7 +381,7 @@ class _Forward(_TrainerState):
             kwargs["position_embeddings_global"] = dec.position_embeddings_global
             if "position_embeddings_local" in params:
                 kwargs["position_embeddings_local"] = dec.position_embeddings_local
-        elif "position_embeddings" in params:
+        elif "position_embeddings" in params and not self._nope_layer(layer, layer_index):
             pos_emb = self._select_layer_position_embeddings(
                 layer, layer_index, dec
             )
@@ -437,14 +449,19 @@ class _Forward(_TrainerState):
             input_ids = input_ids.to(
                 embed_device, non_blocking=embed_device.type == "cuda"
             )
+            # a table in host RAM (offloaded) or the checkpoint's mapped one: only its rows go up
+            away = embed_device != self.device and (
+                getattr(self.config, "offload_embeddings_and_head", False)
+                or getattr(embed_layer.weight, "poros_mapped", None) is not None)
             hidden_states = embed_as(embed_layer, input_ids,
-                                     self._table_dtype(embed_layer.weight))
-            if (getattr(self.config, "offload_embeddings_and_head", False)
-                    and hidden_states.device != self.device):  # offloaded table: rows go up
+                                     self._table_dtype(embed_layer.weight),
+                                     self.device if away else None)
+            if away:
                 hidden_states = hidden_states.to(
                     self.device, non_blocking=self.device.type == "cuda"
                 )
                 input_ids = input_ids.to(self.device)
+            drop_pages(embed_layer.weight)
 
             # Handle absolute position embeddings (GPT-2 style)
             pos_emb = self._get_position_embeddings()
@@ -471,13 +488,13 @@ class _Forward(_TrainerState):
 
         # Build position_ids for rotary embeddings
         position_ids = batch.get("position_ids")
-        if position_ids is None and input_ids is not None:
-            seq_len = input_ids.shape[1]
+        if position_ids is None:  # a caller's embeddings alone too: a layer given no rotary may
+            rows, seq_len = hidden_states.shape[:2]  # take it for one that has none
             position_ids = torch.arange(
                 seq_len, device=hidden_states.device
             ).unsqueeze(0)
-            position_ids = position_ids.expand(hidden_states.shape[0], seq_len)
-        elif position_ids is not None:
+            position_ids = position_ids.expand(rows, seq_len)
+        else:
             position_ids = position_ids.to(
                 hidden_states.device,
                 non_blocking=hidden_states.device.type == "cuda",
@@ -648,8 +665,13 @@ class _Forward(_TrainerState):
             return dec
         mapping = {"full_attention": create_causal_mask(**mask_kwargs)}
         if has_sliding:
+            # Muse Glimmer's rows up to the window: the full layers' mask (the same rule; at
+            # exactly the window transformers writes one out, and its fused layers take none)
             mapping["sliding_attention"] = (
-                create_sliding_window_causal_mask(**mask_kwargs)
+                mapping["full_attention"]
+                if getattr(cfg, "model_type", None) == "muse_glimmer_text"
+                and hidden_states.shape[1] <= cfg.sliding_window
+                else create_sliding_window_causal_mask(**mask_kwargs)
             )
         if isinstance(layer_types, list) and "linear_attention" in layer_types:
             # Gated DeltaNet layers multiply by a 2-D padding mask, never a 4-D
@@ -659,13 +681,18 @@ class _Forward(_TrainerState):
                 cfg, hidden_states, attention_mask
             )
         dec.mask = mapping
-        from poros.core.fused import attention, layer_graphs
+        from poros.core.fused import layer_graphs
 
-        if (attention_mask is not None and layer_graphs.installed_in(backbone)
-                and getattr(cfg, "_attn_implementation", None) in ("sdpa", attention.LONG_NAME)):
+        if attention_mask is not None and layer_graphs.takes_rows(backbone):
             # dense Qwen3.5 layer graphs: a right-padded micro-batch's layers run row by row,
-            # unmasked (causal only where SDPA takes no mask as causal; eager would not)
+            # unmasked
             layer_graphs.tag_rows(mapping, attention_mask)
+        elif (has_sliding and getattr(cfg, "model_type", None) == "muse_glimmer_text"
+              and hidden_states.shape[1] > cfg.sliding_window
+              and mapping["full_attention"] is None  # one is written for a row of documents
+              and layer_graphs.takes_rows(backbone)):
+            # whole rows past the window: its fused layers take the window itself, not the mask
+            layer_graphs.tag_whole(mapping["sliding_attention"], *hidden_states.shape[:2])
 
         return dec
 
@@ -796,14 +823,23 @@ class _Forward(_TrainerState):
                 if isinstance(module, nn.Module):
                     module.to(device)
             return
+        rows_only: Optional[nn.Module] = None
         if device.type == "cuda":
             # on CUDA a table stays in its load dtype on the device, half the bytes, cast where
             # it is used as with offload (exact): the embedding's rows a lookup reads; the
             # head's bf16 values as the head multiplies them (the fp32 table it replaces was
             # cast back to bf16 a call). 27B: 9.5 GiB of tables in fp32, 4.7 GiB in bf16.
             self._compact_tables = {id(p): torch.float32 for p in uncast}
+            embed = self._get_input_embeddings()
             for table in uncast:
-                table.data = table.data.to(device)
+                mapped = getattr(table, "poros_mapped", None)
+                if (mapped is not None and table is getattr(embed, "weight", None)
+                        and table.data_ptr() == mapped.data_ptr()
+                        and table is not self._get_lm_head().weight):
+                    rows_only = embed  # the checkpoint's mapped table: a lookup reads its rows
+                else:
+                    table.data = table.data.to(device)
+                    drop_pages(table)
         else:
             for table in uncast:  # PEFT's cast, made on the device: no fp32 copy in host RAM
                 table.data = cast_to(table.data, device, torch.float32)
@@ -820,7 +856,7 @@ class _Forward(_TrainerState):
             "embed_out",
         ]:
             module = self._get_attr_by_path(self.model, path)
-            if isinstance(module, nn.Module):
+            if isinstance(module, nn.Module) and module is not rows_only:
                 module.to(device)
         # VLM-nested backbones (e.g. Gemma 3 multimodal) keep these modules
         # under ``language_model``; resolve them through the same accessors
@@ -833,7 +869,7 @@ class _Forward(_TrainerState):
         except AttributeError:
             pass
         for module in resolved:
-            if isinstance(module, nn.Module):
+            if isinstance(module, nn.Module) and module is not rows_only:
                 module.to(device)
 
     def _offload_embeddings_and_head(self) -> None:
@@ -1045,10 +1081,12 @@ class _Forward(_TrainerState):
 
     def _scores_block_major(self) -> bool:
         """Whether a scoring pass reads each block once a group of batches: a dense model on
-        the SSD store, where reading the model once a batch is what a score would cost."""
+        the SSD store, where reading the model once a batch is what a score would cost (on a Mac,
+        a run that keeps layers beside those it streams: ``poros.metal.keep``)."""
         bm = self.block_manager
-        return (bm is not None and getattr(bm, "ssd_store", None) is not None
-                and self._visit_runner is None)
+        return (bm is not None and self._visit_runner is None
+                and (getattr(bm, "ssd_store", None) is not None
+                     or getattr(bm, "scores_a_layer_once", False)))
 
     @contextlib.contextmanager
     def _block_major_scoring(self, feeds: Iterable[Dict[str, torch.Tensor]]) -> Iterator[None]:
@@ -1081,6 +1119,7 @@ class _Forward(_TrainerState):
 
         def run(group: List[List[Any]]) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
             for block_id in range(bm.num_blocks):
+                self._scoring_boundary()
                 bm.load_block_for_inference(block_id, dev)
                 if prefetch is not None and block_id + 1 < bm.num_blocks:
                     bm.load_block_for_inference(block_id + 1, dev, stream=prefetch)

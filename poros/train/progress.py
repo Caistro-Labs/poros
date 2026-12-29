@@ -255,6 +255,10 @@ class _Progress(_TrainerState):
                 if use_cuda
                 else 0.0
             )
+            if self.device.type == "mps":  # one pool: the process's peak
+                from poros.metal import machine
+
+                peak_gib = (machine.memory_sample(self.device).footprint or 0) / 2**30
             total = self._total_optimizer_steps or done
             self._progress_print(
                 f"step {done:>4}/{total}  "

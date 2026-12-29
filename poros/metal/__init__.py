@@ -63,6 +63,8 @@ ALLOWED = frozenset({
     "learning_rate", "adam_beta1", "adam_beta2", "adam_epsilon", "weight_decay",
     "max_grad_norm", "warmup_steps", "lr_scheduler", "num_epochs", "max_steps", "seed",
     "resolved_base_model_path", "model_revision", "dataset", "output_dir", "eval_steps",
+    # written by the run itself, never set (poros.core.template_guard; what ran, in a saved config)
+    "template_date", "ran_compute", "ran_path",
     "eval_checkpoints",
     "logging_steps", "save_total_limit", "progress", "push_to_hub", "hub_model_id", "memory_guard",
     # poros.Run and its recipes run on the same engine.

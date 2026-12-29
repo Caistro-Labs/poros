@@ -270,12 +270,14 @@ def unfit_refusal(fit, host: bool = False):
     return None if err is None else refusal_of(err)
 
 
-def host_said(p, ssd_gib: Optional[float] = None, paths: tuple = ()) -> str:
+def host_said(p, ssd_gib: Optional[float] = None, paths: tuple = (),
+              shorter: Optional[str] = None) -> str:
     """A run short of host RAM, in the words of the refusal the check would raise for it
-    (poros.preflight.fit.host_ram_error): its head, its cause and what helps, one sentence."""
+    (poros.preflight.fit.host_ram_error, ``shorter`` as it takes it): its head, its cause and what
+    helps, one sentence."""
     from poros.preflight.fit import host_ram_error
 
-    err = host_ram_error(p, ssd_gib, paths)
+    err = host_ram_error(p, ssd_gib, paths, shorter)
     if err is None:
         return ""
     return (err.head + (f", for {err.cause}" if err.cause else "") + ". What helps: "

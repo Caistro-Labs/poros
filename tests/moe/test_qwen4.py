@@ -392,6 +392,12 @@ def test_qwen4_export_refuses_what_would_harm_the_base_or_mix_models(tmp_path: P
     q4_export.export_merged(str(ckpt), moved, str(out), **kw)
     second = {p.name: p.read_bytes() for p in out.glob("*.safetensors")}
     assert set(first) == set(second) and first != second  # replaced, not kept from the first
+    from poros.train.export import kept_share
+
+    whole = kept_share()
+    small = {k: v * 1e-2 for k, v in moved.items()}  # its change: 1e-4 of the one before
+    q4_export.export_merged(str(ckpt), small, str(tmp_path / "small"), **kw)
+    assert kept_share() == pytest.approx(1.0, abs=0.2) and whole > 0.9
     assert (out / "tokenizer-compat" / "vocab.json").is_file()  # the folder replaced whole
     # a shard only the earlier export's index named goes; a file of the user's stays
     index = json.loads((out / "model.safetensors.index.json").read_text())

@@ -108,6 +108,21 @@ def test_embed_as_is_the_module_itself_when_dtypes_match():
     assert torch.equal(embed_as(emb, ids, torch.float32), emb(ids))
 
 
+def test_embed_as_runs_an_adapted_table_where_it_is():
+    """PEFT's wrapper owns no weight parameter to stand rows in for: an offloaded table under a
+    LoRA (lora_target_modules names embed_tokens) looks up on the host, as in 1.0.6."""
+    pytest.importorskip("peft")
+    from peft import LoraConfig, get_peft_model
+
+    from poros.core.tables import embed_as
+
+    model = get_peft_model(_tiny_qwen(tie=False).float(), LoraConfig(
+        r=2, target_modules=["embed_tokens"]))
+    embed, ids = model.get_input_embeddings(), torch.tensor([[1, 2, 3]])
+    got = embed_as(embed, ids, torch.float32, torch.device("cpu"))
+    assert torch.equal(got, embed(ids))
+
+
 @pytest.mark.parametrize("tie", [False, True])
 def test_vocab_tables_are_the_16bit_embedding_and_head_once(tie):
     from poros.core.tables import vocab_tables
@@ -434,3 +449,29 @@ def test_a_block_kept_resident_moves_whole_or_stays_streamed(cpu_only, monkeypat
     got = model.state_dict()
     for k, v in ref.items():
         assert torch.equal(got[k], v), k
+
+
+@pytest.mark.skipif(not hasattr(__import__("mmap"), "MADV_DONTNEED"), reason="no madvise")
+def test_dropped_pages_read_the_same_again(tmp_path):
+    """A mapped table's pages leave the process's RAM after a lookup, and read back unchanged."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    from poros.core.tables import drop_pages
+
+    def in_ram():
+        with open("/proc/self/status") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("RssFile")) << 10
+
+    want = torch.randn(4096, 4096).to(torch.bfloat16)  # 32 MiB
+    save_file({"a": torch.ones(3), "w": want}, str(tmp_path / "t.safetensors"))
+    with safe_open(str(tmp_path / "t.safetensors"), framework="pt", device="cpu") as f:
+        table = f.get_tensor("w")
+    drop_pages(table)  # not marked: left alone
+    table.poros_mapped = table
+    before = in_ram()
+    assert torch.equal(table, want)
+    read = in_ram()
+    drop_pages(table)
+    assert read - before > 24 << 20 and in_ram() - before < 4 << 20
+    assert torch.equal(table, want)

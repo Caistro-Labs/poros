@@ -121,7 +121,8 @@ def models_listing(ctx: Context) -> sh.Listing:
                     _cell(e.size.upper(), 6, "tx"),
                     _cell("moe" if e.entry == "moe" else "", 5, "dm"),
                     _cell(f"certified: {', '.join(keys)}" if keys else
-                          ON_ASSERTION_WORDS if flag else "", 30, "a"),
+                          ON_ASSERTION_WORDS if flag else
+                          mac.ESTIMATED_WORDS if mac.estimated(e.id, ctx) else "", 30, "a"),
                 ],
                 tag=tag,
                 text=" ".join([e.short, e.id, e.size, e.entry, e.family]),

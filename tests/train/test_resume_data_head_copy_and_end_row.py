@@ -54,7 +54,8 @@ def test_a_frozen_head_whose_end_row_is_another_tokens_is_said():
     w = torch.randn(10, 16)
     w[7] = w[5] * 1.0000001  # the end token (7) has token 5's row
     said = degenerate_end_row(w, 7, [5, 6, 7], frozen=True, train_on="answers")
-    assert said and "token 5" in said and "lm_head in lora_target_modules" in said
+    assert said and "token 5" in said and "Train the Instruct model of this base" in said
+    assert "lora_target_modules" not in said  # a LoRA on the head does not train
     assert degenerate_end_row(w, 7, [5, 6, 7], frozen=False, train_on="answers") is None
     assert degenerate_end_row(w, 7, [5, 6, 7], frozen=True, train_on="all") is None
     assert degenerate_end_row(torch.randn(10, 16), 7, [5, 6, 7], frozen=True,

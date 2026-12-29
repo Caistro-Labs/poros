@@ -231,24 +231,24 @@ def test_an_unset_path_short_of_host_ram_takes_the_one_that_fits(receipts):
 
 
 def test_a_setting_that_forces_the_sequential_loop_reads_as_it(receipts):
-    """A LoRA on the LM head trains outside the blocks, which block-major cannot: a run takes the
-    sequential loop (PorosConfig.apply_cuda_defaults, the trainer's own rule, which the plan
+    """Dropout masks the recompute does not restore, which block-major cannot follow: a run takes
+    the sequential loop (PorosConfig.apply_cuda_defaults, the trainer's own rule, which the plan
     calls), and the card says so, and why."""
-    sheet = Sheet(sheets.train_form(parse(CARD_SAYS + " lora_target_modules=lm_head|q_proj"),
+    sheet = Sheet(sheets.train_form(parse(CARD_SAYS + " lora_dropout=0.1 preserve_rng_state=false"),
                                     _ctx(receipts)))
     a, _, _ = sheets.common._resolved("train", sheet.form.values, _ctx(receipts))
     assert (a.plan.path, a.plan.path_reason) == (
-        "sequential", "an embedding table or LM head that trains")
+        "sequential", "lora_dropout with preserve_rng_state: false")
     more = _row(sheet, "more").options()
     assert next(o for o in more if o.value == "path=").now == "auto → sequential"
     sheet._add("path=", "")
     row = _row(sheet, "path=")
     assert (row.shown, row.source) == ("auto → sequential",
-                                       "an embedding table or LM head that trains")
+                                       "lora_dropout with preserve_rng_state: false")
     said = {o.label: o.note for o in row.options()}
     assert list(said)[0] == "auto → sequential"
     assert said["fast"] == said["efficient"] == (
-        "refused: block-major cannot train an embedding table or LM head that trains")
+        "refused: block-major cannot train lora_dropout with preserve_rng_state: false")
 
 
 def test_a_mac_card_has_no_path_row_and_no_paths(tmp_path):

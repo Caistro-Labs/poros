@@ -270,7 +270,7 @@ config` prints every field. The ones you are most likely to set:
 | `max_steps`, `num_epochs` | steps, or with `max_steps` -1, passes over the data | -1, 1 |
 | `per_device_batch_size`, `gradient_accumulation_steps` | rows in a micro-batch, and micro-batches in a step | 1, 8 |
 | `max_seq_length` | tokens per row | 2048 |
-| `block_size` | layers on the GPU at once | None (1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 NVIDIA runs up to 2,048 tokens, 4 otherwise; check can lower a chosen 4 to 2, then 1) |
+| `block_size` | layers on the GPU at once | None (1 on a Mac and, on NVIDIA, on Muse Glimmer and on dense Qwen3.5, 3.6, and 3.8 runs up to 2,048 tokens, 4 otherwise; check can lower a chosen 4 to 2, then 1) |
 | `path` | `efficient`, `fast` or `sequential` | None (`efficient`; `sequential` for Inkling 2 Mini) |
 | `memory_efficient_attention` | dense models on an NVIDIA GPU: attention through the memory-efficient kernel in deterministic mode | None (on where the math kernel's score matrix at `max_seq_length` would take over a tenth of the GPU's total memory, off otherwise; True always, False never) |
 | `chunked_head` | dense models on an NVIDIA GPU (chats, pairs and `poros.Run`): LM head per-token log probabilities a chunk of rows at a time | None (on where one pass's fp32 logits would take over an eighth of the GPU's total memory, off otherwise) |

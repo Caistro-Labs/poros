@@ -10,6 +10,8 @@ one the fp32 table would hold, so the results do not change by a bit.
 
 from __future__ import annotations
 
+import ctypes
+import mmap
 from typing import List, Optional
 
 import torch
@@ -76,18 +78,38 @@ def cast_to(t: torch.Tensor, device: torch.device, dtype: torch.dtype,
     return out
 
 
-def embed_as(embed: nn.Module, input_ids: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """``embed(input_ids)`` as if ``embed``'s table were in ``dtype``: only the rows it reads are
-    cast, and ``embed``'s own forward runs on them (a scaled embedding scales in ``dtype``, as it
-    would). ``padding_idx`` is set aside for the call: it shapes only the gradient of a lookup,
-    never its value, and the small table has none of the vocabulary's indices."""
+def drop_pages(table: torch.Tensor) -> None:
+    """The pages read so far of the checkpoint's mapping behind a table the streamed load left
+    mapped (``poros_mapped``: the mapping itself, whatever ``table`` holds now) leave this
+    process's RAM. The page cache keeps them, and the next read maps them again; else every new
+    token's rows would stay counted here until the whole table is. Nothing for any other table,
+    or where the platform has no such call."""
+    mapped, advice = getattr(table, "poros_mapped", None), getattr(mmap, "MADV_DONTNEED", None)
+    if mapped is None or advice is None:
+        return
+    at, page = mapped.data_ptr(), mmap.PAGESIZE
+    start = -(-at // page) * page
+    size = (at + mapped.numel() * mapped.element_size() - start) // page * page
+    if size > 0:
+        ctypes.CDLL(None).madvise(ctypes.c_void_p(start), ctypes.c_size_t(size), advice)
+
+
+def embed_as(embed: nn.Module, input_ids: torch.Tensor, dtype: torch.dtype,
+             device: Optional[torch.device] = None) -> torch.Tensor:
+    """``embed(input_ids)`` as if ``embed``'s table were in ``dtype`` (and on ``device``, where
+    given): only the rows it reads are moved and cast, and ``embed``'s own forward runs on them
+    there (a normed embedding's mean and power round differently on the CPU). ``padding_idx`` is
+    set aside for the call: it shapes only the gradient of a lookup, never its value, and the
+    small table has none of the vocabulary's indices. A LoRA'd table (PEFT's wrapper owns no weight
+    to stand rows in for) looks up where it is."""
     weight = embed.weight
-    if weight.dtype == dtype:
+    renorms = getattr(embed, "max_norm", None) is not None
+    if weight.dtype == dtype and (device is None or renorms or "weight" not in embed._parameters):
         return embed(input_ids)
-    if getattr(embed, "max_norm", None) is not None:  # renorms its own table in place
+    if renorms:  # renorms its own table in place
         raise ValueError("a compact embedding table cannot renormalize (max_norm)")
-    rows = weight.index_select(0, input_ids.reshape(-1)).to(dtype)
-    local = torch.arange(rows.shape[0], device=input_ids.device).view(input_ids.shape)
+    rows = weight.index_select(0, input_ids.reshape(-1)).to(device or weight.device).to(dtype)
+    local = torch.arange(rows.shape[0], device=rows.device).view(input_ids.shape)
     if not hasattr(embed, "padding_idx"):
         return torch.func.functional_call(embed, {"weight": rows}, (local,))
     pad, embed.padding_idx = embed.padding_idx, None

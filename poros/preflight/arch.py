@@ -247,8 +247,8 @@ def hub_fault(model: str, revision: Optional[str] = None) -> Optional[str]:
 # What Poros trains, by the names people know (a refusal never lists model_type names), and the
 # families first-timers try first that it does not
 FAMILIES_SAID = ("Poros trains Qwen2.5, Qwen3, Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen1.5-MoE, "
-                 "Gemma 3, Gemma 4, Inkling 2, OLMoE and DeepSeek-V2; Llama, Mistral and Phi "
-                 "are not supported yet")
+                 "Gemma 3, Gemma 4, Muse Glimmer 1.5, Inkling 2, OLMoE and DeepSeek-V2; Llama, "
+                 "Mistral and Phi are not supported yet")
 
 
 def routable_arch_types() -> set[str]:

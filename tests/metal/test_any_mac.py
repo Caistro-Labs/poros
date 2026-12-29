@@ -64,6 +64,7 @@ LATER_MODELS = (
     "thinkingmachines/Inkling-2-Mini",
     "Qwen/Qwen4-35B-A3B-FP8",
     "Qwen/Qwen4-35B-A3B",
+    "meta-models/Muse-Glimmer-1.5-30B",
 )
 
 

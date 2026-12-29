@@ -12,7 +12,9 @@ check it adds (a validated carried family's own checks) is not reached.
 
 Qwen4 (qwen4_moe, qwen4_moe_text) came after a8d784071: its rows are tests/data/
 family_checks_qwen4.json, the same probe on this tree, where each reads as inkling2_loop does
-(a validated carried family: the same calls in the same order, the family's name in its place)."""
+(a validated carried family: the same calls in the same order, the family's name in its place).
+Muse Glimmer (muse_glimmer) came after too: its rows are in the same file, each as gemma4_text's (a
+validated dense family)."""
 
 from __future__ import annotations
 

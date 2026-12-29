@@ -29,13 +29,18 @@ pytest.importorskip("transformers")
 pytest.importorskip("peft")
 pytest.importorskip("accelerate")
 
-from safetensors.torch import load_file  # noqa: E402
+from safetensors.torch import load_file, save_file  # noqa: E402
 from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM  # noqa: E402
 
 from poros.core.config import PorosConfig  # noqa: E402
 from poros.core.errors import PorosExportError  # noqa: E402
 from poros.moe import quant  # noqa: E402
-from poros.train.export import export_merged_dense  # noqa: E402
+from poros.train.export import (  # noqa: E402
+    export_merged_dense,
+    kept_share,
+    merge_weight,
+    random_rounding,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 BF16 = torch.bfloat16
@@ -689,3 +694,142 @@ def test_a_merge_checks_both_disks_before_it_downloads_its_base(tmp_path, monkey
             ex.room_before_download("Org/Model", None, tmp_path / "out")
     else:
         ex.room_before_download("Org/Model", None, tmp_path / "out")
+
+
+# ---------------------------------------------------------------------------
+# How much of the adapter's change the rounding kept
+# ---------------------------------------------------------------------------
+
+
+def _shrink(run, by):
+    """The run's adapter with its change made ``by`` times as large."""
+    path = run / "adapter_model.safetensors"
+    state = load_file(path)
+    save_file({k: v * by if ".lora_B." in k else v for k, v in state.items()}, path)
+
+
+def _kept(base, run, out):
+    """What a merge kept, from its files: <written - seen, change> / <change, change>."""
+    before, after = _checkpoint(base), _checkpoint(out)
+    state, moved, whole = load_file(run / "adapter_model.safetensors"), 0.0, 0.0
+    for key, a in state.items():
+        if ".lora_A." in key:
+            name = key.removeprefix("base_model.model.").replace(".lora_A.", ".")
+            change = 2.0 * (state[key.replace(".lora_A.", ".lora_B.")].float() @ a.float())
+            moved += float(((after[name].float() - _seen(before[name]).float()) * change).sum())
+            whole += float((change * change).sum())
+    return moved / whole
+
+
+@pytest.mark.parametrize("dtype", [BF16, torch.float16, torch.float32])
+def test_measuring_a_merge_changes_no_byte_of_it_and_no_input(dtype):
+    g = torch.Generator().manual_seed(0)
+    seen = (torch.randn(32, 48, generator=g) * 0.05).to(dtype)
+    a, b = torch.randn(4, 48, generator=g), torch.randn(32, 4, generator=g) * 1e-3
+    was = [t.clone() for t in (seen, a, b)]
+    want = (seen.float() + 2.0 * (b @ a)).to(dtype)
+    assert torch.equal(merge_weight(seen, a, b, 2.0, dtype), want)
+    assert all(torch.equal(t, w) for t, w in zip((seen, a, b), was))
+
+
+def _small(dtype=BF16, rows=512, size=1e-4):
+    """Weights of a real model's size, and factors whose change is ``size`` of them."""
+    g = torch.Generator().manual_seed(0)
+    seen = (torch.randn(rows, 1024, generator=g) * 0.012).to(dtype)
+    return seen, torch.randn(4, 1024, generator=g), torch.randn(rows, 4, generator=g) * (
+        0.006 * size)
+
+
+@pytest.mark.parametrize("ran, written", [(BF16, BF16), (torch.float16, torch.float16),
+                                          (torch.float16, BF16)])
+def test_a_change_that_rounding_would_lose_is_kept_on_average(monkeypatch, ran, written):
+    """Today's rounding keeps none of it (or, of an fp16 run on a bf16 base, too much): each
+    weight goes to one of its two neighbours at random, in proportion to its distance."""
+    from poros.train import export as ex
+
+    seen, a, b = _small(ran, size=1e-5 if written == torch.float16 else 1e-4)
+    exact = seen.double() + 2.0 * (b.double() @ a.double())
+    change = exact - seen.double()
+
+    def share(out):
+        return float(((out.double() - seen.double()) * change).sum() / (change * change).sum())
+
+    state = torch.get_rng_state()
+    out = merge_weight(seen, a, b, 2.0, written)
+    assert not 0.9 < share(exact.to(written)) < 1.1 and share(out) == pytest.approx(1.0, abs=0.1)
+    assert torch.equal(torch.get_rng_state(), state)  # no one else's draws are moved
+    off = (out.double() - exact).abs()  # under one step: one of the two values around it
+    spacing = 2.0 ** (torch.frexp(exact.abs())[1] - (8 if written == BF16 else 11)).double()
+    spacing = spacing.clamp_min(2.0 ** (-133 if written == BF16 else -24))  # near 0
+    assert bool((off < spacing).all()) and out.dtype == written
+    # the same bytes after another tensor, and however many rows are taken at once
+    merge_weight(*_small(rows=64), 2.0, BF16)
+    monkeypatch.setattr(ex, "_ROWS", 7)
+    assert torch.equal(merge_weight(seen, a, b, 2.0, written), out)
+
+
+def test_random_rounding_at_the_ends_of_the_range():
+    """Exact weights, zeros and signs stay; the smallest and the largest numbers round between
+    their own neighbours, never to a new infinity; fp32 is left alone."""
+    top, tiny = torch.finfo(BF16).max, 2.0 ** -133  # the smallest bf16 above 0
+    ends = torch.tensor([[0.0, -0.0, tiny, -tiny, 2.0 ** -126, 1.0, -1.0, top, -top]])
+    rows = ends.repeat(4096, 1).to(BF16)
+    one, none = torch.ones(1, 9), torch.zeros(4096, 1)
+
+    def rounded(change):
+        from poros.train import export as ex
+
+        out = rows.clone()
+        ex._round_at_random(out, rows, one, none + change, 1.0)
+        return out
+
+    assert torch.equal(rounded(0.0), rows)
+    up = rounded(tiny / 4).double().mean(0) - rows.double().mean(0)
+    assert up[:5] == pytest.approx(torch.full((5,), tiny / 4).double(), rel=0.2)
+    assert torch.equal(up[5:], torch.zeros(4).double())  # 1e-40 beside 1.0: as good as never
+    assert bool(rounded(1e30).isfinite().all())
+    seen, a, b = _small(torch.float32, size=1e-9)
+    assert torch.equal(merge_weight(seen, a, b, 1.0, torch.float32), seen + b @ a)
+
+
+@pytest.mark.parametrize("by, least, most", [(1.0, 0.98, 1.02), (1e-3, 0.8, 1.2)])
+def test_a_merge_reports_the_share_of_the_change_its_files_hold(tmp_path, by, least, most):
+    base, run = _base(tmp_path / "base"), tmp_path / "run"
+    _, cfg = _peft_run(base, run)
+    _shrink(run, by)
+    report = export_merged_dense(cfg, run, str(tmp_path / "out"), nf4_device="cpu")
+    assert least < report.kept < most
+    assert report.kept == pytest.approx(_kept(base, run, tmp_path / "out"), abs=1e-4)
+    export_merged_dense(cfg, run, str(tmp_path / "again"), nf4_device="cpu")
+    for shard in (tmp_path / "out").glob("*.safetensors"):
+        assert shard.read_bytes() == (tmp_path / "again" / shard.name).read_bytes()
+
+
+def test_a_moe_merge_reports_it_too_and_each_merge_its_own(tmp_path):
+    from poros.moe.export import export_merged
+
+    adapter = _moe_adapter(_moe_base(tmp_path / "base"))
+    small = {k: v * 1e-3 if "lora_B" in k else v for k, v in adapter.items()}
+    shares = []
+    for state in (adapter, small, adapter):
+        export_merged(str(tmp_path / "base"), state, str(tmp_path / "out"), scaling=2.0)
+        shares.append((kept_share(), random_rounding()))
+    assert [at_random for _, at_random in shares] == [False, True, False]
+    assert shares[0] == shares[2] and [s for s, _ in shares] == pytest.approx([1.0] * 3, abs=0.2)
+
+
+@pytest.mark.cuda_host(reason="as above: a Mac's merge checks the base's recorded revision")
+@pytest.mark.parametrize("by, small", [(1.0, False), (1e-3, True)])
+def test_an_export_says_once_that_a_small_adapter_was_rounded_at_random(
+        tmp_path, cpu_only, by, small):
+    from typer.testing import CliRunner
+
+    from poros.cli.main import app
+
+    run = tmp_path / "run"
+    _peft_run(_base(tmp_path / "base"), run)
+    _shrink(run, by)
+    res = CliRunner().invoke(app, ["export", str(run), "-o", str(tmp_path / "out")])
+    assert res.exit_code == 0, res.output
+    shown = " ".join(res.output.replace("│", " ").split())
+    assert shown.count("at random") == small and "prepare_model_for_kbit_training" not in shown

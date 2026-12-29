@@ -5307,6 +5307,135 @@
   }
  },
  {
+  "id": "mac-muse-glimmer-1.5-30b-s256",
+  "key": {
+   "model": "meta-models/Muse-Glimmer-1.5-30B",
+   "quantization": "nf4",
+   "seq_len": 256,
+   "block_size": 1,
+   "batch": 1,
+   "grad_accum": 1,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": "metal_ssd",
+   "selfcheck": false,
+   "entry": "dense",
+   "gpu": "Apple M4 10-core GPU 16GB"
+  },
+  "host": {},
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 9.676,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s256/receipt.json#/peak_vram_allocated_gb",
+    "method": "30 steps"
+   },
+   "gpu_visible": {
+    "value": 8.903,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s256/events.jsonl#/data/vram_reserved_mb",
+    "method": "30 steps"
+   },
+   "s_per_step": {
+    "value": 14.437,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s256/receipt.json#/s_per_step",
+    "method": "30 steps"
+   },
+   "load_time": {
+    "value": 1.46,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s256/receipt.json#/load_s"
+   }
+  }
+ },
+ {
+  "id": "mac-muse-glimmer-1.5-30b-s512",
+  "key": {
+   "model": "meta-models/Muse-Glimmer-1.5-30B",
+   "quantization": "nf4",
+   "seq_len": 512,
+   "block_size": 1,
+   "batch": 1,
+   "grad_accum": 1,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": "metal_ssd",
+   "selfcheck": false,
+   "entry": "dense",
+   "gpu": "Apple M4 10-core GPU 16GB"
+  },
+  "host": {},
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 8.579,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s512/receipt.json#/peak_vram_allocated_gb",
+    "method": "12 steps"
+   },
+   "gpu_visible": {
+    "value": 7.882,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s512/events.jsonl#/data/vram_reserved_mb",
+    "method": "12 steps"
+   },
+   "s_per_step": {
+    "value": 22.783,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s512/receipt.json#/s_per_step",
+    "method": "12 steps"
+   },
+   "load_time": {
+    "value": 1.46,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s512/receipt.json#/load_s"
+   }
+  }
+ },
+ {
+  "id": "mac-muse-glimmer-1.5-30b-s1024",
+  "key": {
+   "model": "meta-models/Muse-Glimmer-1.5-30B",
+   "quantization": "nf4",
+   "seq_len": 1024,
+   "block_size": 1,
+   "batch": 1,
+   "grad_accum": 1,
+   "lora_rank": 16,
+   "lora_dropout": 0.0,
+   "load_strategy": "metal_ssd",
+   "selfcheck": false,
+   "entry": "dense",
+   "gpu": "Apple M4 10-core GPU 16GB"
+  },
+  "host": {},
+  "fields": {
+   "peak_vram_allocated": {
+    "value": 8.65,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s1024/receipt.json#/peak_vram_allocated_gb",
+    "method": "6 steps"
+   },
+   "gpu_visible": {
+    "value": 7.948,
+    "unit": "GiB",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s1024/events.jsonl#/data/vram_reserved_mb",
+    "method": "6 steps"
+   },
+   "s_per_step": {
+    "value": 51.312,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s1024/receipt.json#/s_per_step",
+    "method": "6 steps"
+   },
+   "load_time": {
+    "value": 1.26,
+    "unit": "s",
+    "receipt": "docs/validation/metal/m4_16gb/receipts/muse-glimmer-1.5-30b-s1024/receipt.json#/load_s"
+   }
+  }
+ },
+ {
   "id": "recipe-first-run-rtx4090",
   "key": {
    "model": "Qwen/Qwen2.5-0.5B-Instruct",

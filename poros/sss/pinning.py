@@ -20,6 +20,7 @@ for receipts and the plan.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import mmap
 import os
@@ -28,7 +29,8 @@ import weakref
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["HEADROOM", "PinnedArena", "pinned_size", "release", "reserve", "reset", "status"]
+__all__ = ["HEADROOM", "PinnedArena", "pinned_size", "release", "reserve", "reset", "slab",
+           "status"]
 
 HEADROOM = 512 << 20
 _STEP = 1 << 30
@@ -134,6 +136,18 @@ def pinned_size(nbytes: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
+def _register(at: int, nbytes: int) -> bool:
+    """``cudaHostRegister``; whether the host took it. CUDA keeps a refusal as its last error, which
+    torch's next kernel would raise as its own: one is launched here to take it."""
+    import torch
+
+    if int(torch.cuda.cudart().cudaHostRegister(at, nbytes, 0)) == 0:
+        return True
+    with contextlib.suppress(RuntimeError):
+        torch.zeros(1, device="cuda").add_(1)
+    return False
+
+
 def _register_ok(nbytes: int) -> bool:
     """Can ``nbytes`` more be page-locked right now? (registered, then released)."""
     try:
@@ -142,19 +156,21 @@ def _register_ok(nbytes: int) -> bool:
         return False
     if not torch.cuda.is_available():
         return False
-    rt = torch.cuda.cudart()
     # Private anonymous memory, its pages faulted in by torch's threads before registering:
     # mmap(-1, n) alone is shared memory, which cudaHostRegister faults in one page at a time
     # (a 1.5 GiB probe 1.94 s on an RTX 4090 host; 1.18 s private, untouched). Same bytes.
     # Windows has no MAP_PRIVATE (nor a flags argument): its anonymous mapping as before.
     private = getattr(mmap, "MAP_PRIVATE", None)
     mm = mmap.mmap(-1, nbytes) if private is None else mmap.mmap(-1, nbytes, flags=private)
+    if private is not None and hasattr(mmap, "MADV_HUGEPAGE"):  # fewer pages to fault and to lock
+        with contextlib.suppress(OSError):  # a kernel without them
+            mm.madvise(mmap.MADV_HUGEPAGE)
     t = torch.frombuffer(mm, dtype=torch.uint8)
     try:
         t.fill_(0)
-        ok = int(rt.cudaHostRegister(t.data_ptr(), nbytes, 0)) == 0
+        ok = _register(t.data_ptr(), nbytes)
         if ok:
-            rt.cudaHostUnregister(t.data_ptr())
+            torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
         return ok
     finally:
         del t
@@ -187,7 +203,10 @@ def reserve(nbytes: int) -> bool:
         elif _state["capped"] or not _cuda():
             ok = False
         else:
-            want = max(granted + nbytes, _state["verified"] + _STEP)
+            # what is probed is host RAM for that moment: a GiB at a time beside boundary slabs of
+            # a quarter set a run's peak
+            step = min(_STEP, max(nbytes, _STEP // 4))
+            want = max(granted + nbytes, _state["verified"] + step)
             if _register_ok(want - granted + HEADROOM):
                 _state["verified"] = want
                 ok = True
@@ -274,6 +293,56 @@ def status() -> dict:
         return dict(_state)
 
 
+_HUGE = 2 << 20  # bytes of a huge page
+_HUGE_PAGES = "/sys/kernel/mm/transparent_hugepage/enabled"
+
+
+def slab(nbytes: int):
+    """``nbytes`` of page-locked memory (uint8), in 2 MiB pages where Linux gives them: the GPU
+    then looks up an address per 2 MiB of a copy, not per 4 KiB (268 MB copied to an RTX 4090 on
+    an EPYC 7502 host: 22 GiB/s against 18 from ``pin_memory``, 18 against 15 beside a copy the
+    other way). torch's own ``pin_memory`` elsewhere (WSL2 included: ``_env_budget``). Raises
+    RuntimeError where the host refuses."""
+    import torch
+
+    t = _huge_slab(nbytes) if nbytes >= _HUGE and not _wsl() else None
+    return t if t is not None else torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+
+
+def _huge_slab(nbytes: int):
+    """``slab``'s registered mapping, or None where this system has no huge pages to give or
+    refuses to register them."""
+    import torch
+
+    advice = getattr(mmap, "MADV_HUGEPAGE", None)
+    try:
+        with open(_HUGE_PAGES) as f:
+            if advice is None or "[never]" in f.read() or not _cuda():
+                return None
+        mapping = mmap.mmap(-1, nbytes + _HUGE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        mapping.madvise(advice)
+    except (OSError, ValueError):
+        return None
+    whole = torch.frombuffer(mapping, dtype=torch.uint8)
+    t = whole[-whole.data_ptr() % _HUGE:][:nbytes]
+    t.fill_(0)  # its pages, faulted in by torch's threads
+    at = t.data_ptr()
+    if not _register(at, nbytes):
+        return None
+    # the storage lives as long as any view of it; at exit the process's end unlocks it
+    weakref.finalize(t.untyped_storage(), _unlock, at).atexit = False
+    return t
+
+
+def _unlock(at: int) -> None:
+    """A slab of ``_huge_slab``'s is no longer used by the host: once no copy reads it either, its
+    pages are unlocked (its mapping goes with the storage)."""
+    import torch
+
+    torch.cuda.synchronize()
+    torch.cuda.cudart().cudaHostUnregister(at)
+
+
 class PinnedArena:
     """Page-locked copies of many tensors, carved from shared slabs.
 
@@ -347,6 +416,4 @@ class PinnedArena:
             return t
 
     def _new_slab(self, nbytes: int):
-        import torch
-
-        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        return slab(nbytes)

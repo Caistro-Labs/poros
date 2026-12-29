@@ -20,14 +20,100 @@ runs these same kernels and stays bitwise-equal to the others.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+import contextlib
+from typing import Any, Iterator, List, Optional, Tuple
 
 import torch
 
 from poros.core.fused_tiles import pad
-from poros.core.nf4_cache import dequantized_weight
+from poros.core.nf4_cache import dequantized_weight, linear_into
 
 _aten = torch.ops.aten
+
+#: the micro-batches a packed call's rows are, in order (``segments``): their rows and real
+#: tokens; None: one
+_SEGMENTS: Optional[Tuple[Tuple[int, ...], Tuple[int, ...]]] = None
+
+
+@contextlib.contextmanager
+def segments(lengths: Tuple[int, ...], real: Tuple[int, ...]) -> Iterator[None]:
+    """Calls whose rows are these micro-batches' (``lengths`` rows each, in order, the first
+    ``real`` of each its tokens and the rest padding) run their adapter side per micro-batch, as
+    each would alone: the A products, the backward kernels (whose row splits follow the row count)
+    and the weight grads, those summed in micro-batch order as ``block_major._accumulate`` adds
+    them. The frozen GEMMs (a row's bits the same at any row count: ``fixed_gemm``) take the real
+    tokens of all of them at once, the padding's rows zeros (whose gradients are zeros)."""
+    global _SEGMENTS
+    was, _SEGMENTS = _SEGMENTS, (tuple(lengths), tuple(real))
+    try:
+        yield
+    finally:
+        _SEGMENTS = was
+
+
+#: whether the layer running is one its graph would serve (``like_a_graph``)
+_LIKE_A_GRAPH = False
+
+
+@contextlib.contextmanager
+def like_a_graph(on: bool = True) -> Iterator[None]:
+    """The frozen GEMMs of a layer run eagerly in its graph's place take the graph's route: the
+    weight dequantized, then ``F.linear``. bitsandbytes 0.50 runs few rows through a 4-bit kernel
+    of its own (on an RTX 4090 up to 128 tokens of Muse Glimmer's MLP, 192 of Qwen3.5-0.8B's),
+    whose bits differ."""
+    global _LIKE_A_GRAPH
+    was, _LIKE_A_GRAPH = _LIKE_A_GRAPH, on
+    try:
+        yield
+    finally:
+        _LIKE_A_GRAPH = was
+
+
+def _spans(M: int) -> List[Tuple[int, int]]:
+    """The row ranges a call of ``M`` rows runs its adapter side over (``segments``)."""
+    seg = _SEGMENTS[0] if _SEGMENTS is not None else None
+    if seg is None or len(seg) == 1:
+        return [(0, M)]
+    if sum(seg) != M:
+        raise RuntimeError(f"a packed call of {M} rows over micro-batches of {seg}")
+    ends = [0]
+    for n in seg:
+        ends.append(ends[-1] + n)
+    return list(zip(ends[:-1], ends[1:]))
+
+
+def _real(spans: List[Tuple[int, int]]) -> Optional[List[Tuple[int, int]]]:
+    """The row ranges of ``spans``' real tokens (``segments``); None where every row is."""
+    if len(spans) == 1 or _SEGMENTS is None or _SEGMENTS[0] == _SEGMENTS[1]:
+        return None
+    return [(m0, m0 + n) for (m0, _), n in zip(spans, _SEGMENTS[1])]
+
+
+def _on_rows(f: Any, x: torch.Tensor, N: int, rows: Optional[List[Tuple[int, int]]]
+             ) -> torch.Tensor:
+    """``f(x)`` [M, N] computed on ``rows`` alone (the others zeros), or on all of them."""
+    if rows is None:
+        return f(x)
+    y = f(torch.cat([x[a:b] for a, b in rows]))
+    out = y.new_zeros(x.shape[0], N)
+    o = 0
+    for a, b in rows:
+        out[a:b] = y[o:o + b - a]
+        o += b - a
+    return out
+
+
+def _a_rows(x2: torch.Tensor, A: torch.Tensor, spans: List[Tuple[int, int]]) -> torch.Tensor:
+    """``x2 @ A^T`` (fp32, cuBLAS), each span's rows alone."""
+    At = A.t()
+    if len(spans) == 1:
+        return x2 @ At
+    return torch.cat([x2[m0:m1] @ At for m0, m1 in spans])
+
+
+def _added(acc: Optional[torch.Tensor], g: torch.Tensor) -> torch.Tensor:
+    """A weight grad summed over spans: the first as it is, the later ones added in order."""
+    return g if acc is None else acc.add_(g)
 
 
 class Lin:
@@ -97,24 +183,41 @@ def _undrop(g: torch.Tensor, mask: Optional[torch.Tensor], lin: Lin) -> torch.Te
     return _aten.native_dropout_backward(g, mask, 1.0 / (1.0 - lin.p))
 
 
-def _frozen(lin: Lin, xb: torch.Tensor) -> torch.Tensor:
+def _frozen(lin: Lin, xb: torch.Tensor, rows: Optional[List[Tuple[int, int]]] = None,
+            out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """The frozen GEMM: bitsandbytes' ``Linear4bit.forward`` on an input already in its compute
     dtype (PEFT calls it on the fp32 input, which it casts to the same bf16 first). In a layer
-    graph's capture (poros.core.fused.layer_graphs) the weight is its dequantized slot."""
+    graph's capture (poros.core.fused.layer_graphs) the weight is its dequantized slot. Into
+    ``out`` where given (poros.core.fused.frozen_keep's room)."""
     w = lin.base.__dict__.get("_poros_wslot")
+    if lin.base.__dict__.get("_poros_fixed"):  # rows the same at any row count (fixed_gemm)
+        from poros.core.fused import fixed_gemm
+
+        if w is None:
+            w = dequantized_weight(lin.base.weight, lin.base.weight.quant_state, xb.dtype, "fwd")
+        y = _on_rows(lambda t: fixed_gemm.linear(t, w), xb, lin.N, rows)
+        return y if out is None else out.copy_(y)
+    if w is None and _LIKE_A_GRAPH:
+        w = dequantized_weight(lin.base.weight, lin.base.weight.quant_state, xb.dtype, "fwd")
     if w is not None:
-        return torch.nn.functional.linear(xb, w)
-    return lin.base(xb)
+        return (torch.nn.functional.linear(xb, w) if out is None
+                else torch.mm(xb, w.t(), out=out))
+    return lin.base(xb) if out is None else linear_into(lin.base, xb, out)
 
 
-def _frozen_grad(lin: Lin, gb: torch.Tensor) -> torch.Tensor:
+def _frozen_grad(lin: Lin, gb: torch.Tensor, rows: Optional[List[Tuple[int, int]]] = None
+                 ) -> torch.Tensor:
     """``MatMul4Bit.backward``'s input grad: ``gb @ dequantize_4bit(W)`` (via the block visit's
     dequantization cache when one is active, or a layer graph's slot in its capture)."""
     slot = lin.base.__dict__.get("_poros_wslot")
-    if slot is not None:
-        return torch.matmul(gb, slot)
-    w = lin.base.weight
-    return torch.matmul(gb, dequantized_weight(w, w.quant_state, gb.dtype))
+    if slot is None:
+        w = lin.base.weight
+        slot = dequantized_weight(w, w.quant_state, gb.dtype)
+    if lin.base.__dict__.get("_poros_fixed"):
+        from poros.core.fused import fixed_gemm
+
+        return _on_rows(lambda t: fixed_gemm.grad(t, slot), gb, lin.K, rows)
+    return torch.matmul(gb, slot)
 
 
 def _a_product(xd: torch.Tensor, A: torch.Tensor, rp: int) -> torch.Tensor:
@@ -168,13 +271,16 @@ def _residual_2d(res: Optional[torch.Tensor], M: int) -> Optional[torch.Tensor]:
 
 
 def _out_bwd(K: Any, g: torch.Tensor, a: torch.Tensor, Bp: torch.Tensor, s: float,
-             dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(g in ``dtype``, s * g @ B  [M, rp], s * g^T @ a  [N, rp]) for the grad g [M, N]."""
+             dtype: torch.dtype, gb: Optional[torch.Tensor] = None
+             ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(g in ``dtype`` (into ``gb`` where given), s * g @ B  [M, rp], s * g^T @ a  [N, rp]) for
+    the grad g [M, N]."""
     M, N = g.shape
     rp = a.shape[1]
     t = K.tiles(rp)
     bm, bn, warps, stages = t.out_bwd
-    gb = torch.empty(M, N, dtype=dtype, device=g.device)
+    if gb is None:
+        gb = torch.empty(M, N, dtype=dtype, device=g.device)
     if not t.chunk:
         nt, ns, rows = K.splits(M, N, bm, bn)
         da = torch.empty(nt, M, rp, dtype=torch.float32, device=g.device)
@@ -223,11 +329,12 @@ def _stacked_a(lins: List[Lin]) -> torch.Tensor:
     return torch.cat([_pad_a(lin.A, lin.rp) for lin in lins], 0)
 
 
-def _grad_in(K: Any, frozen: List[torch.Tensor], da: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
-    """da @ A + sum(float(f) for f in frozen), fp32 [M, Kin] (no dropout): the LoRA input grads of
-    the linears that read one input in one GEMM ([M, sum rp] x [sum rp, Kin]; cuBLAS, fp32), then
-    their frozen GEMMs' bf16 input grads added in one pass."""
-    out = da @ A
+def _grad_in(K: Any, frozen: List[torch.Tensor], da: torch.Tensor, A: torch.Tensor,
+             out: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """da @ A + sum(float(f) for f in frozen), fp32 [M, Kin] (no dropout; into ``out`` where
+    given): the LoRA input grads of the linears that read one input in one GEMM ([M, sum rp] x
+    [sum rp, Kin]; cuBLAS, fp32), then their frozen GEMMs' bf16 input grads added in one pass."""
+    out = torch.mm(da, A, out=out) if out is not None else da @ A
     M, Kin = out.shape
     f = frozen + [frozen[0]] * (3 - len(frozen))
     K.launch(K._add_f32, (K.cdiv(M, 32), K.cdiv(Kin, 256)),
@@ -259,6 +366,9 @@ class LoraLinears(torch.autograd.Function):
         dtype = lins[0].base.compute_dtype
         xb = x2.to(dtype)
         drops = any(lin.drops for lin in lins)
+        spans = _spans(M)
+        if len(spans) > 1 and (drops or rope is not None):
+            raise RuntimeError("packed micro-batches take no dropout and no fused rotary")
         masks: List[Optional[torch.Tensor]] = []
         if drops:  # each linear drops its own copy, in order (PEFT's draws)
             xds, avals = [], []
@@ -270,7 +380,7 @@ class LoraLinears(torch.autograd.Function):
         else:
             xds = [x2]
             masks = [None] * len(lins)
-            a_all = x2 @ _stacked_a(lins).t()
+            a_all = _a_rows(x2, _stacked_a(lins), spans)
             avals, c = [], 0
             for lin in lins:
                 avals.append(a_all[:, c:c + lin.rp])  # read in place (the kernels' LDA)
@@ -283,9 +393,11 @@ class LoraLinears(torch.autograd.Function):
             elif rope is not None and i < rope.n:
                 out = _rope_fwd(K, _frozen(lin, xb), a, _pad_b(lin.B, lin.rp), lin.s, rope)
             else:
-                out = _out_fwd(K, _frozen(lin, xb), a, _pad_b(lin.B, lin.rp), lin.s, res2)
+                out = _out_fwd(K, _frozen(lin, xb, _real(spans)), a, _pad_b(lin.B, lin.rp),
+                               lin.s, res2)
             outs.append(out.view(*lead, lin.N))
-        ctx.lins, ctx.lead, ctx.rope, ctx.drops = lins, lead, rope, drops
+        ctx.lins, ctx.lead, ctx.rope, ctx.drops, ctx.spans = lins, lead, rope, drops, spans
+        ctx.real = _real(spans)
         ctx.has_mask = [m is not None for m in masks]
         ctx.has_res = res is not None
         ctx.n_x = len(xds)
@@ -316,9 +428,17 @@ class LoraLinears(torch.autograd.Function):
             Bp = _pad_b(lin.B, lin.rp)
             if rope is not None and i < rope.n:
                 gb, da, db = _rope_bwd(K, g2, avals[i], Bp, lin.s, dtype, rope)
-            else:
+            elif len(ctx.spans) == 1:
                 gb, da, db = _out_bwd(K, g2, avals[i], Bp, lin.s, dtype)
-            frozen.append(_frozen_grad(lin, gb))
+            else:  # each micro-batch's call, into one gb for the frozen GEMM over all rows
+                gb = torch.empty(g2.shape, dtype=dtype, device=g2.device)
+                da, db = [], None
+                for m0, m1 in ctx.spans:
+                    _, da_s, db_s = _out_bwd(K, g2[m0:m1], avals[i][m0:m1], Bp, lin.s, dtype,
+                                             gb[m0:m1])
+                    da.append(da_s)
+                    db = _added(db, db_s)
+            frozen.append(_frozen_grad(lin, gb, ctx.real))
             del gb
             das.append(da)
             dBs.append(db[:, :lin.r].contiguous())
@@ -329,10 +449,20 @@ class LoraLinears(torch.autograd.Function):
         dAs: List[Optional[torch.Tensor]] = [None] * n
         if not ctx.drops:
             x2 = xds[0]
-            da_all = torch.cat([das[i] if das[i] is not None else
-                                x2.new_zeros(x2.shape[0], lins[i].rp) for i in range(n)], 1)
-            dx = _grad_in(K, frozen, da_all, _stacked_a(lins))
-            dA_all = da_all.t() @ x2
+            A = _stacked_a(lins)
+            if len(ctx.spans) == 1:
+                da_all = torch.cat([das[i] if das[i] is not None else
+                                    x2.new_zeros(x2.shape[0], lins[i].rp) for i in range(n)], 1)
+                dx = _grad_in(K, frozen, da_all, A)
+                dA_all = da_all.t() @ x2
+            else:  # each micro-batch's input grad and A grad, as it computes them alone
+                dx = torch.empty(x2.shape[0], A.shape[1], dtype=torch.float32, device=x2.device)
+                dA_all = None
+                for j, (m0, m1) in enumerate(ctx.spans):
+                    da_all = torch.cat([das[i][j] if das[i] is not None else
+                                        x2.new_zeros(m1 - m0, lins[i].rp) for i in range(n)], 1)
+                    _grad_in(K, [f[m0:m1] for f in frozen], da_all, A, dx[m0:m1])
+                    dA_all = _added(dA_all, da_all.t() @ x2[m0:m1])
             c = 0
             for i, lin in enumerate(lins):
                 if das[i] is not None:
@@ -391,12 +521,17 @@ class SwiGLUMLP(torch.autograd.Function):
     """``down(silu(gate(x)) * up(x))`` over three LoRA'd NF4 linears.
 
     ``skip_down``: the down linear's frozen GEMM is not run and the output is zeros (see
-    ``LoraLinears``' ``skip``); the gradients are unchanged.
+    ``LoraLinears``' ``skip``); the gradients are unchanged. ``kept``
+    (``poros.core.fused.down_keep``): None; an empty list, which takes the down linear's frozen
+    output (bf16) as computed; or a list holding that output from an earlier call on the same
+    input (the forward pass's, for its rematerialization), used instead of the GEMM: the same
+    bits.
     """
 
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, res: Optional[torch.Tensor], gate: Lin, up: Lin,
-                down: Lin, skip_down: bool, *params: torch.Tensor):
+                down: Lin, skip_down: bool, kept: Optional[List[torch.Tensor]],
+                *params: torch.Tensor):
         K = kernels()
         lead, H = x.shape[:-1], x.shape[-1]
         x2 = x.reshape(-1, H)
@@ -405,6 +540,9 @@ class SwiGLUMLP(torch.autograd.Function):
         Ni = gate.N
         dtype = gate.base.compute_dtype
         xb = x2.to(dtype)
+        spans = _spans(M)
+        if len(spans) > 1 and (gate.drops or up.drops or down.drops):
+            raise RuntimeError("packed micro-batches take no dropout")
         if gate.drops or up.drops:  # gate's draw, then up's (PEFT's order)
             xg, mg = _drop(x2, gate)
             ag = _a_product(xg, gate.A, gate.rp)
@@ -413,10 +551,10 @@ class SwiGLUMLP(torch.autograd.Function):
         else:
             xg = xu = x2
             mg = mu = None
-            a_all = x2 @ _stacked_a([gate, up]).t()
+            a_all = _a_rows(x2, _stacked_a([gate, up]), spans)
             ag, au = a_all[:, :gate.rp], a_all[:, gate.rp:]  # read in place (LDA)
-        bg = _frozen(gate, xb)
-        bu = _frozen(up, xb)
+        bg = _frozen(gate, xb, _real(spans))
+        bu = _frozen(up, xb, _real(spans))
         del xb
         hb = torch.empty(M, Ni, dtype=dtype, device=x.device)
         rp = gate.rp
@@ -428,16 +566,24 @@ class SwiGLUMLP(torch.autograd.Function):
             hd, md = _drop(hf, down)
             ad = hd @ Ad.t()
             del hf, hd
-        else:
+        elif len(spans) == 1:
             md = None
             ad = swiglu_fwd(K, bg, bu, ag, au, Bg, Bu, Ad, gate.s, hb, Ad)
+        else:  # its column-tile partials summed per micro-batch (an ATen sum's order follows M)
+            md = None
+            ad = torch.cat([swiglu_fwd(K, bg[m0:m1], bu[m0:m1], ag[m0:m1], au[m0:m1], Bg, Bu, Ad,
+                                       gate.s, hb[m0:m1], Ad) for m0, m1 in spans])
         if skip_down:
             out = x2.new_zeros(()).expand(M, down.N)
         else:
-            out = _out_fwd(K, _frozen(down, hb), ad, _pad_b(down.B, rp), down.s, res2)
+            frozen = kept[0] if kept else _frozen(down, hb, _real(spans))
+            if kept is not None and not kept:
+                kept.append(frozen)
+            out = _out_fwd(K, frozen, ad, _pad_b(down.B, rp), down.s, res2)
         del hb
         ctx.has_res = res is not None
         ctx.lins = (gate, up, down)
+        ctx.spans, ctx.real = spans, _real(spans)
         ctx.lead = lead
         ctx.same_x = xg is xu
         masks = [m for m in (mg, mu, md) if m is not None]
@@ -459,6 +605,8 @@ class SwiGLUMLP(torch.autograd.Function):
         rp = gate.rp
         M, Ni = bg.shape
         g2 = gout.reshape(-1, down.N).contiguous()
+        if len(ctx.spans) > 1:
+            return SwiGLUMLP._packed_backward(ctx, K, g2, xg, bg, bu, ag, au, ad)
         gbd, dad, dbd = _out_bwd(K, g2, ad, _pad_b(down.B, rp), down.s, dtype)
         dzb = _frozen_grad(down, gbd)
         del gbd
@@ -493,7 +641,60 @@ class SwiGLUMLP(torch.autograd.Function):
         H = dx.shape[1]
         dBd = dbd[:, :down.r].contiguous()
         return (dx.view(*ctx.lead, H), gout if ctx.has_res else None, None, None, None, None,
-                dAg, dBg, dAu, dBu, dAd, dBd)
+                None, dAg, dBg, dAu, dBu, dAd, dBd)
+
+    @staticmethod
+    def _packed_backward(ctx: Any, K: Any, g2: torch.Tensor, x: torch.Tensor, bg: torch.Tensor,
+                         bu: torch.Tensor, ag: torch.Tensor, au: torch.Tensor, ad: torch.Tensor):
+        """``backward`` over packed micro-batches (``segments``, no dropout): each one's adapter
+        side as ``backward`` computes it alone, the frozen GEMMs over all rows, the weight grads
+        summed in micro-batch order."""
+        gate, up, down = ctx.lins
+        dtype = gate.base.compute_dtype
+        rp = gate.rp
+        M, Ni = bg.shape
+        Bg, Bu, Bd, Ad = (_pad_b(gate.B, rp), _pad_b(up.B, rp), _pad_b(down.B, rp),
+                          _pad_a(down.A, rp))
+        gbd = torch.empty(g2.shape, dtype=dtype, device=g2.device)
+        dad: List[torch.Tensor] = []
+        dbd = None
+        for m0, m1 in ctx.spans:
+            _, d, b = _out_bwd(K, g2[m0:m1], ad[m0:m1], Bd, down.s, dtype, gbd[m0:m1])
+            dad.append(d)
+            dbd = _added(dbd, b)
+        dzb = _frozen_grad(down, gbd, ctx.real)
+        del gbd
+        dgb = torch.empty(M, Ni, dtype=dtype, device=bg.device)
+        dub = torch.empty(M, Ni, dtype=dtype, device=bg.device)
+        dag: List[torch.Tensor] = []
+        dau: List[torch.Tensor] = []
+        dBg = dBu = dAd = None
+        for j, (m0, m1) in enumerate(ctx.spans):
+            r = slice(m0, m1)
+            _, _, g_a, u_a, g_b, u_b, d_a = swiglu_bwd(
+                K, bg[r], bu[r], ag[r], au[r], Bg, Bu, dzb[r], dad[j], Ad, None, gate.s, 1.0,
+                dtype, out=(dgb[r], dub[r]))
+            dag.append(g_a.mul_(gate.s)[:, :gate.r])
+            dau.append(u_a.mul_(up.s)[:, :up.r])
+            dBg = _added(dBg, g_b.mul_(gate.s)[:, :gate.r].contiguous())
+            dBu = _added(dBu, u_b.mul_(up.s)[:, :up.r].contiguous())
+            dAd = _added(dAd, _grad_rows(d_a, 0, down.r, rp))
+        del dzb
+        fg = _frozen_grad(gate, dgb, ctx.real)
+        del dgb
+        fu = _frozen_grad(up, dub, ctx.real)
+        del dub
+        A = _stacked_a([gate, up])
+        dx = torch.empty(M, x.shape[1], dtype=torch.float32, device=x.device)
+        dA_all = None
+        for j, (m0, m1) in enumerate(ctx.spans):
+            da_all = torch.cat([_pad_cols(dag[j], rp), _pad_cols(dau[j], rp)], 1)
+            _grad_in(K, [fg[m0:m1], fu[m0:m1]], da_all, A, dx[m0:m1])
+            dA_all = _added(dA_all, da_all.t() @ x[m0:m1])
+        dAg, dAu = _grad_rows(dA_all, 0, gate.r, rp), _grad_rows(dA_all, rp, up.r, rp)
+        return (dx.view(*ctx.lead, x.shape[1]), g2.view(*ctx.lead, down.N) if ctx.has_res
+                else None, None, None, None, None, None, dAg, dBg, dAu, dBu, dAd,
+                dbd[:, :down.r].contiguous())
 
 
 def swiglu_fwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au: torch.Tensor,
@@ -543,7 +744,8 @@ def swiglu_fwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
 def swiglu_bwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au: torch.Tensor,
                Bg: torch.Tensor, Bu: torch.Tensor, dzb: torch.Tensor, dad: torch.Tensor,
                Ad: torch.Tensor, md: Optional[torch.Tensor], s: float, pscale: float,
-               dtype: torch.dtype) -> Tuple[torch.Tensor, ...]:
+               dtype: torch.dtype, out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+               ) -> Tuple[torch.Tensor, ...]:
     """``swiglu_fwd``'s backward with the down linear's input side: from the down GEMM's input
     grad ``dzb`` [M, N] and the down LoRA's A-product grad ``dad`` [M, R] (through the down
     dropout's mask ``md``, scaled ``pscale``), (dg, du in ``dtype`` [M, N]; dg @ Bg and du @ Bu
@@ -557,8 +759,8 @@ def swiglu_bwd(K: Any, bg: torch.Tensor, bu: torch.Tensor, ag: torch.Tensor, au:
     bm, bn, warps, stages = t.swiglu_bwd
     dev = bg.device
     f32 = torch.float32
-    dgb = torch.empty(M, N, dtype=dtype, device=dev)
-    dub = torch.empty(M, N, dtype=dtype, device=dev)
+    dgb, dub = out if out is not None else (torch.empty(M, N, dtype=dtype, device=dev),
+                                            torch.empty(M, N, dtype=dtype, device=dev))
     drop = md is not None
 
     def launch(m0: int, m1: int) -> Tuple[torch.Tensor, ...]:

@@ -26,6 +26,7 @@ import collections
 import contextlib
 import functools
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional
 
 import torch
@@ -56,6 +57,9 @@ _BLOCKS_AHEAD = 2
 # page-locked copy (72B: 2.3 GiB, ~0.1 s on PCIe beside the blocks' own weights) is then done by
 # the head phase. Started with the forward it would hold the forward's peak up too.
 _HEAD_LEAD = 4
+#: the longest rows whose micro-batches _pack runs as one (measured at 1,024 tokens; at 2,048 a
+#: micro-batch's rows fill the GEMMs already, and one layer's saved activations would be G times)
+PACK_MAX_LENGTH = 1024
 
 
 
@@ -148,28 +152,49 @@ def update(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     """One update's micro-batches, block-major. Returns their losses (detached; the caller sums
     them), or None where a draw the walk cannot follow stopped it before anything was applied:
     the generators are back where it started, and the caller runs it sequentially (as every
-    later update, ``rng_for``). The generators then hold what the sequential loop leaves. A
-    decoder that runs as visits takes its own visit-major order (poros.train.visit_major)."""
+    later update, ``rng_for``); once a group of micro-batches has left gradients, the draw is
+    raised. The generators then hold what the sequential loop leaves. A decoder that runs as
+    visits takes its own visit-major order (poros.train.visit_major)."""
     if getattr(trainer.model, "poros_visits", False):
         from poros.train import visit_major
 
         return visit_major.update(trainer, batches, rng, head_fns)
-    trainer.compute.dense_fits([_shape(b) for b in batches])  # a dense model's kept blocks
+    shapes = [_shape(b) for b in batches]
+    trainer._packed_micro_batches = _packs(trainer, batches)
+    if trainer._packed_micro_batches:  # the layers see one micro-batch of all their rows
+        trainer.compute.note(packed_micro_batches=True)
+        from poros.core.fused import layer_graphs
+
+        layer_graphs.clear_held_out()  # no packed layer runs from a graph (1.2 GiB)
+        shapes = [(sum(r for r, _ in shapes), max(n for _, n in shapes))]
+    trainer.compute.dense_fits(shapes)  # a dense model's kept blocks
+    losses: List[torch.Tensor] = []
     try:
         with _moe_scope(trainer, batches) as is_moe, _hf_checkpointing_off(trainer.model):
-            losses = _drive(trainer, batches, rng, head_fns, is_moe)
+            for gs in _spans(trainer, batches, head_fns):
+                if (keep := getattr(trainer, "_frozen_keep", None)) is not None:
+                    keep.rest = sum(math.prod(s) for g, s in enumerate(shapes) if g not in gs)
+                losses += _drive(trainer, batches[gs.start:gs.stop], rng, head_fns and
+                                 head_fns[gs.start:gs.stop], is_moe, len(batches))
             if not is_moe:  # a dense model's: what stays on the GPU (poros.train.compute)
-                trainer.compute.dense_update([_shape(b) for b in batches])
+                trainer.compute.dense_update(shapes)
     except UnknownDraw as exc:
         rng.rewind()
         _land_head_upload(trainer)
         trainer.head.weight_device = None
+        if losses:  # a group went back and left its gradients: broken, not run again
+            trainer._block_major_off = True
+            raise
         _give_up(trainer, exc)
         return None
     except BaseException:
         rng.rewind()  # nothing to check on the way out: the update failed
         _land_head_upload(trainer)
         raise
+    finally:
+        for kept in (getattr(trainer, name, None) for name in ("_frozen_keep", "_down_keep")):
+            if kept is not None:
+                kept.clear()
     rng.finish()
     trainer._ran_loop(block_major=True)
     return losses
@@ -398,16 +423,110 @@ def _backward_overlapped(trainer, bm, num_blocks, boundary, attn, pos, grad_hidd
             finish(prev)
 
 
+def _packs(trainer: "PorosTrainer", batches: List[Batch]) -> bool:
+    """Whether an update's G micro-batches run the decoder layers as one (``_pack``): a Muse
+    Glimmer's fused layers (each row runs as its micro-batch would alone, the adapters per
+    micro-batch, the frozen GEMMs over all rows with a row's bits the same at any row count:
+    ``poros.core.fused.fixed_gemm``), more than one micro-batch, nothing random in them (no
+    dropout), micro-batches of one row each, not all of one length (their padding mask says they
+    are micro-batches), rows of at most PACK_MAX_LENGTH tokens, all of them padded to the longest
+    within the rows the fixed GEMMs were checked at (what the packed block inputs hold too), no
+    positions of the caller's (they may start a document over within a row), no padding in a
+    micro-batch's own mask (alone, it runs at another length), and no gradient of an
+    earlier call pending (each micro-batch's is added to it in turn). On with
+    ``POROS_PACK_MICRO_BATCHES=1`` (the same bits on every path, packed or not, the frozen GEMMs
+    pinned: ``poros.core.fused.pin_gemms``): less VRAM, a little slower."""
+    import os
+
+    from poros.core.fused import GLIMMER_LAYERS, fixed_gemm, fixed_gemms, layer_graphs
+
+    if os.environ.get("POROS_PACK_MICRO_BATCHES", "0").strip() != "1":
+        return False  # first: a mask read below waits for the GPU
+    cfg = trainer.config
+    shapes, chunk = [_shape(b) for b in batches], layer_graphs.CHUNK
+    longest = -(-max(n for _, n in shapes) // chunk) * chunk
+    return (len(shapes) > 1 and trainer.device.type == "cuda"
+            and all(r == 1 for r, _ in shapes) and len({n for _, n in shapes}) > 1
+            and len(shapes) * longest <= max(fixed_gemm.CHECK_ROWS)
+            and all(b.get("position_ids") is None for b in batches)
+            and all(m is None or (m.dim() == 2 and bool(m.all()))
+                    for m in (b.get("attention_mask") for b in batches))
+            and all(p.grad is None for p in trainer.trainable_parameters)
+            and not float(getattr(cfg, "lora_dropout", 0.0) or 0.0)
+            and int(cfg.max_seq_length) <= PACK_MAX_LENGTH
+            and fixed_gemms(trainer.model)
+            and layer_graphs.takes_rows(trainer._get_decoder_backbone())
+            and any(type(m).__name__ in GLIMMER_LAYERS
+                    and "_poros_orig_forward" in vars(m) for m in trainer.model.modules()))
+
+
+def _pack(trainer: "PorosTrainer", boundary: List[List[torch.Tensor]], attn: List[Any],
+          pos: List[Any], is_moe: bool) -> Optional[Callable[[torch.Tensor, int], torch.Tensor]]:
+    """Where ``_packs``: the micro-batches' embeddings, padding masks and positions as one
+    right-padded micro-batch (their rows in order, each padded to the longest), in place in
+    ``boundary[0]``, ``attn[0]``, ``pos[0]``; returns how to take micro-batch g's rows of a packed
+    tensor. None where it does not pack (nothing changed)."""
+    from poros.core.fused import layer_graphs
+
+    if is_moe or not trainer._packed_micro_batches:
+        return None
+    G = len(boundary)
+    hs = [b[0] for b in boundary]
+    S = max(h.shape[1] for h in hs)
+    starts = [0]
+    for h in hs:
+        starts.append(starts[-1] + h.shape[0])
+
+    def padded(t: torch.Tensor, fill: Any) -> torch.Tensor:
+        return torch.nn.functional.pad(t, (0, 0, 0, S - t.shape[1]) if t.dim() == 3
+                                       else (0, S - t.shape[1]), value=fill)
+
+    masks = [a if a is not None else torch.ones(h.shape[:2], dtype=torch.bool, device=h.device)
+             for a, h in zip(attn, hs)]
+    boundary[0] = [torch.cat([padded(h, 0.0) for h in hs])]
+    attn[0] = torch.cat([padded(m, False) for m in masks])
+    setattr(attn[0], layer_graphs.MICRO_BATCHES, True)  # its rows are micro-batches
+    pos[0] = torch.cat([padded(p, 0) for p in pos])
+    lengths = [h.shape[1] for h in hs]
+    for g in range(1, G):
+        boundary[g].clear()
+
+    def rows(t: torch.Tensor, g: int) -> torch.Tensor:
+        return t[starts[g]:starts[g + 1], :lengths[g]]
+
+    return rows
+
+
+def _spans(trainer: "PorosTrainer", batches: List[Batch],
+           head_fns: Optional[List[HeadFn]] = None) -> List[range]:
+    """The micro-batches that go forward, through the head and back together (``_drive``), in
+    order: all of them, or a few at a time where the values kept for the rematerialization are then
+    those of few (poros.core.fused.frozen_keep; nothing random in them, so a span is what the
+    whole update runs of its micro-batches). A caller's own loss may draw random numbers, which
+    stops an update: all of them, so no gradient is there yet when it does. All of them on path
+    fast too, whose block inputs wait on the GPU, whichever go together."""
+    cfg = getattr(trainer, "config", None)
+    if (len(batches) < 2 or trainer._packed_micro_batches or getattr(cfg, "path", "") == "fast"
+            or not all(getattr(head, "own_loss", False) for head in head_fns or ())
+            or getattr(cfg, "offload_embeddings_and_head", False)
+            or float(getattr(cfg, "lora_dropout", 0.0) or 0.0)):
+        return [range(len(batches))]
+    return trainer.compute.dense_spans([_shape(b) for b in batches])
+
+
 def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
-           head_fns: Optional[List[HeadFn]], is_moe: bool) -> List[torch.Tensor]:
-    """The update itself: every block's forward for all G micro-batches, the head per
-    micro-batch, then every block's rematerializing backward for all of them, blocks reversed.
+           head_fns: Optional[List[HeadFn]], is_moe: bool, of: int) -> List[torch.Tensor]:
+    """The update itself, or its part of ``batches`` (``of``: the update's micro-batches): every
+    block's forward for all G of them, the head per micro-batch, then every block's
+    rematerializing backward for all of them, blocks reversed.
 
     It prefetches the next block on the prefetch stream while the current one computes (INV-2
     is load_block_for_inference's record_stream), keeps HF's mask and rotary per micro-batch for
     every block, may keep each block's inputs in host RAM (``path: efficient``) and one block's
     dequantized NF4 weights for all its micro-batches (``nf4_dequant_cache_mb``).
     """
+    from poros.core.fused import layer_graphs
+
     bm = trainer.block_manager
     assert bm is not None
     num_blocks = bm.num_blocks
@@ -417,6 +536,13 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     offload_head = bool(getattr(trainer.config, "offload_embeddings_and_head", False))
     cache = trainer._get_nf4_dequant_cache()
     cache_scope = cache.scope if cache is not None else contextlib.nullcontext
+    # frozen outputs of the forward pass, for the rematerialization (poros.core.fused.frozen_keep;
+    # sized after update 1 by RunCompute._keep_dense_blocks), or the down linears' alone (down_keep)
+    keep = getattr(trainer, "_frozen_keep", None)
+    kept = keep if keep is not None else getattr(trainer, "_down_keep", None)
+
+    def _keep(g: int, mode: str) -> Any:
+        return kept.scope(g, mode) if kept is not None else contextlib.nullcontext()
 
     boundary: List[List[torch.Tensor]] = [[] for _ in range(G)]
     # path: efficient: block inputs wait in pinned host RAM for the backward (one pool of
@@ -432,11 +558,23 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
     attn: List[Any] = [None] * G
     pos: List[Any] = [None] * G
     labels: List[Any] = [None] * G
-    for g, batch in enumerate(batches):
+
+    def _embed(g: int) -> None:
         rng.set(g, 0)
-        h, attn[g], pos[g], labels[g] = trainer._build_inputs(batch)
+        h, attn[g], pos[g], labels[g] = trainer._build_inputs(batches[g])
         rng.check(g, 0, "the embedding")
         boundary[g].append(h.detach())
+
+    # a dense model's later micro-batches are embedded while block 0 runs the ones before them:
+    # each takes the host some milliseconds, the GPU idle where nothing runs yet
+    together = is_moe or trainer._packed_micro_batches or not num_blocks
+    for g in range(G if together else 1):
+        _embed(g)
+
+    # the micro-batches' rows as one right-padded micro-batch for the decoder layers (_packs): the
+    # head still takes each micro-batch alone
+    split = _pack(trainer, boundary, attn, pos, is_moe)
+    L = 1 if split is not None else G  # what the layer passes walk
 
     # HF's mask/rotary for micro-batch g, built once and reused by every block in both passes:
     # create_causal_mask's padding check (padding_mask.all()) is a host sync, which per block x
@@ -449,7 +587,7 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         d = dec_cache.get(key)
         if d is None:
             d = dec_cache[key] = trainer._prepare_decoder_attention(
-                h, attn[g], pos[g], input_ids=batches[g].get("input_ids")
+                h, attn[g], pos[g], input_ids=None if split else batches[g].get("input_ids")
             )
         return d
 
@@ -461,6 +599,14 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         if prefetch is not None and ahead is not None:
             bm.load_block_for_inference(ahead, device=dev, stream=prefetch)
 
+    if keep is not None:  # what this forward keeps; a held block whose place that takes streams
+        was = list(keep.blocks)
+        keep.plan(tuple(map(sum, zip(*(
+            layer_graphs.tokens(boundary[g][0].shape, _dec(g, boundary[g][0]).mask) if boundary[g]
+            else layer_graphs.tokens(_shape(batches[g]), None) for g in range(L))))),
+            max(_shape(b)[1] for b in batches))
+        for block_id in set(was) - set(keep.blocks):
+            bm.release_block(block_id)
     if prefetch is not None and num_blocks > 0:
         bm.load_block_for_inference(0, device=dev, stream=prefetch)
 
@@ -485,14 +631,16 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
             # head phase
             head_upload = trainer.head.upload_pending = trainer.head.begin_upload()
         try:
-            with cache_scope():
+            with cache_scope(), layer_graphs.visiting():
                 # a MoE layer's experts once for all G (poros.moe.batching), added in by finish()
                 visit = moe_batch(trainer).forward(bm.get_block_modules(block_id), G) \
                     if is_moe else None
-                for g in range(G):
+                for g in range(L):
                     trainer._record_remat_event("bm_forward", block_id)
+                    if not boundary[g]:
+                        _embed(g)
                     rng.set(g, block_id)
-                    with torch.no_grad():
+                    with torch.no_grad(), _keep(g, "keep"):
                         run = functools.partial(
                             trainer._forward_block_layers,
                             block_id, boundary[g][block_id], attn[g], pos[g],
@@ -505,6 +653,8 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
                         # this block's input is next needed by its backward
                         host_b[g][block_id] = offl.offload(boundary[g][block_id])
                         boundary[g][block_id] = None  # type: ignore[call-overload]
+                if keep is not None and offl is not None:
+                    keep.send(block_id, offl)
                 if visit is not None:
                     with torch.no_grad():
                         visit.finish()
@@ -515,6 +665,8 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
             # then it makes room for the head's weight)
             if block_id != num_blocks - 1 or offload_head:
                 bm.release_block(block_id)
+                if keep is not None:
+                    keep.passed(block_id)
         _pace()
 
     # ---- Head per micro-batch: grad of its loss w.r.t. the final hidden ----
@@ -526,9 +678,13 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         head_upload = None  # the copy is the trainer's alone, freed with it below
     losses: List[torch.Tensor] = []
     grad_hidden: List[torch.Tensor] = []
+    packed_final = boundary[0][num_blocks].detach() if split is not None else None
     for g in range(G):
         rng.set(g, num_blocks)
-        final_hidden = boundary[g][num_blocks].detach().requires_grad_(True)
+        if packed_final is None:
+            final_hidden = boundary[g][num_blocks].detach().requires_grad_(True)
+        else:  # micro-batch g's rows of the packed output, as its own tensor
+            final_hidden = split(packed_final, g).clone().requires_grad_(True)
         with torch.enable_grad():
             logits = None
             if head_fns is not None:
@@ -545,14 +701,22 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
                 scaled = loss
             else:  # the sequential loop's loss, chosen in one place (poros.train.head)
                 loss = trainer.head.loss(final_hidden, labels[g], normed=False)
-                scaled = loss / G
+                scaled = loss / of
             grad = torch.autograd.grad(scaled, final_hidden, retain_graph=False,
                                        create_graph=False)[0]
         del logits
         rng.check(g, num_blocks, "the head")
-        grad_hidden.append(grad)
+        if packed_final is None:
+            grad_hidden.append(grad)
+            boundary[g].pop()  # the final hidden is no longer needed
+        else:  # into its rows of the packed grad, its bits (a -0 stays one)
+            if not grad_hidden:
+                grad_hidden.append(torch.zeros_like(packed_final))
+            split(grad_hidden[0], g).copy_(grad)
         losses.append(loss.detach())
-        boundary[g].pop()  # the final hidden is no longer needed
+    if packed_final is not None:
+        del packed_final
+        boundary[0].pop()
     # off the GPU between uses: the head's copy is freed before the backward (whose blocks reuse
     # its memory); the next update's forward uploads it again
     trainer.head.weight_device = None
@@ -566,6 +730,8 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         _backward_overlapped(trainer, bm, num_blocks, boundary, attn, pos, grad_hidden, rng,
                              _load, _dec, _pace, offl, pending, host_b, cache_scope)
         num_blocks = 0  # every block's backward ran there
+    if keep is not None:
+        keep.begin_backward()
     for block_id in reversed(range(num_blocks)):
         trainable_params = _collect_block_trainable_params(trainer, block_id)
         _load(block_id, block_id - 1 if block_id > 0 else None)
@@ -580,14 +746,17 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
             for g in range(G):
                 if block_id - 1 in host_b[g]:  # one block ahead, on its own stream
                     pending[g][block_id - 1] = offl.fetch(host_b[g].pop(block_id - 1))
+            if keep is not None:
+                keep.fetch(block_id - 1, offl)
         try:
-            with cache_scope():
+            with cache_scope(), layer_graphs.visiting():
                 if is_moe:  # every micro-batch's expert backward in one call
                     moe_batch(trainer).backward(bm.get_block_modules(block_id), grad_hidden)
-                for g in range(G):
+                for g in range(L):
                     trainer._record_remat_event("bm_backward", block_id)
                     rng.set(g, block_id)  # the masks its forward drew
-                    with torch.enable_grad(), trainer._remat_scope(block_id), _keeping():
+                    with torch.enable_grad(), trainer._remat_scope(block_id), _keeping(), \
+                            _keep(g, "use"):
                         remat_input = boundary[g][block_id].detach().requires_grad_(True)
                         remat_output = trainer._forward_block_layers(
                             block_id, remat_input, attn[g], pos[g], checkpoint=False,
@@ -610,7 +779,12 @@ def _drive(trainer: "PorosTrainer", batches: List[Batch], rng: UpdateRng,
         finally:
             if is_moe:
                 moe_batch(trainer).end_backward(bm.get_block_modules(block_id))
-            bm.release_block(block_id)
+            place = (keep.hold(block_id) if keep is not None and block_id not in getattr(
+                bm, "resident_block_ids", ()) else None)
+            if place is not None:  # the next forward finds it here
+                bm.hold_block(block_id, place)
+            else:
+                bm.release_block(block_id)
         _pace()
 
     if is_moe:  # the batched expert visits' checks, read once (fail closed before the step)

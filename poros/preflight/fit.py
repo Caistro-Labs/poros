@@ -35,6 +35,9 @@ from poros.core.card import card_refusal
 from poros.core.errors import PorosHostRamError, PorosVramError
 from poros.core.schemas import PlanGpu, PlanOutput
 from poros.plan.make import (
+    GLIMMER_RECEIPT,
+    HOST_NEED,
+    gpu_unmeasured,
     _holds_less,
     headroom_gib,
     headroom_measured,
@@ -65,6 +68,12 @@ def _within_card(q: PlanOutput) -> bool:
                               and not over_card(q))
 
 
+#: What the sequential loop costs a Muse Glimmer run moved to it (docs/validation/int/4090/glimmer).
+GLIMMER_SEQUENTIAL = ("Not enough host RAM for the default path, by an estimate from your rows, so "
+                      "this run uses sequential. The result is the same; a step takes up to 2.7 "
+                      "times as long on short rows, 1.8 times on 2,048-token rows.")
+
+
 def path_that_fits_host(cfg: "PorosConfig", plan: Callable[["PorosConfig"], PlanOutput]
                         ) -> Optional[tuple[str, str]]:
     """Where a run leaves ``path`` to be decided and the path it would take does not fit host RAM,
@@ -80,8 +89,9 @@ def path_that_fits_host(cfg: "PorosConfig", plan: Callable[["PorosConfig"], Plan
     for alt in ("fast", "sequential"):
         p = plan(cfg.model_copy(update={"path": alt}))
         if p.host_fits is not False and _within_card(p):
-            return alt, (f"the check turned down {first.path}: its block inputs are past the "
-                         "host RAM available")
+            return alt, (GLIMMER_SEQUENTIAL if p.peak_vram_allocated.receipt == GLIMMER_RECEIPT
+                         else f"the check turned down {first.path}: its block inputs are past the "
+                              "host RAM available")
     return None
 
 
@@ -477,10 +487,11 @@ def vram_error(cfg: "PorosConfig", plan: Callable[["PorosConfig"], PlanOutput],
                           any_path=(cfg.path is None or cfg.path_decided) and not p.gpu.unified)
 
 
-def host_ram_error(p: PlanOutput, ssd_gib: Optional[float] = None, open_paths: tuple = ()
-                   ) -> Optional[PorosHostRamError]:
+def host_ram_error(p: PlanOutput, ssd_gib: Optional[float] = None, open_paths: tuple = (),
+                   shorter: Optional[str] = None) -> Optional[PorosHostRamError]:
     """The refusal for a plan whose peak host RAM exceeds what is available; ``ssd_gib``: the SSD
-    store's peak where it would fit (``ssd_alternative``), named first in the remedy."""
+    store's peak where it would fit (``ssd_alternative``), named first in the remedy. ``shorter``:
+    a length that needs less, in the caller's words (None: the plan's own, where it has one)."""
     if p.host_fits is not False:
         return None
     need = p.peak_host_ram
@@ -490,8 +501,11 @@ def host_ram_error(p: PlanOutput, ssd_gib: Optional[float] = None, open_paths: t
                                  "blockwise residency keeps the streamed base in host RAM",
                                  at_least=True, ssd_gib=ssd_gib)
     basis = need.method or (f"measured on {p.gpu.name}" if p.gpu is not None else "measured")
+    said, _, length = p.host_fit_basis.partition("; ")
     return PorosHostRamError(p.model, need.value, p.host_ram_free_gib, basis, ssd_gib=ssd_gib,
-                             path=p.path, open_paths=open_paths)
+                             path=p.path, open_paths=open_paths,
+                             need=said if said.startswith(HOST_NEED.split("{")[0]) else "",
+                             shorter=length if shorter is None else shorter)
 
 
 def open_paths(cfg: "PorosConfig", plan: Planner, p: PlanOutput) -> tuple:
@@ -519,7 +533,10 @@ def ssd_alternative(cfg: "PorosConfig", plan: Planner, p: PlanOutput) -> Optiona
     if p.entry not in ("moe", "dense") or getattr(cfg, "store", "ram") != "ram" \
             or p.host_fits is not False or (p.gpu is not None and p.gpu.unified):
         return None
-    q = plan(cfg.model_copy(update={"store": "ssd", "store_path": cfg.store_path or "ssd"}))
+    ssd = cfg.model_copy(update={"store": "ssd", "store_path": cfg.store_path or "ssd"})
+    q = plan(ssd)
+    if q.host_fits is False and (moved := path_that_fits_host(ssd, plan)):  # as a start would
+        q = plan(ssd.model_copy(update={"path": moved[0]}))
     if q.host_fits is not False and q.peak_host_ram.value is not None:
         return q.peak_host_ram.value
     return None
@@ -747,35 +764,47 @@ _SMALLER_BLOCKS = (2, 1)
 #: measured), the sequential loop, a Mac, or where the graphs are off (POROS_LAYER_GRAPHS=0).
 GRAPHED_BLOCK = 1
 #: The longest rows it was measured at: above, the graphs serve no layer (MAX_TOKENS) and the
-#: block stays 4.
+#: block stays 4 (a Muse Glimmer's stays 1: LONG_BLOCK_REASON).
 GRAPHED_MAX_LENGTH = 2048
-GRAPHED_BLOCK_REASON = ("a dense Qwen3.5 model runs faster one layer a block than at 4 (measured "
-                        "up to 2,048 tokens); a micro-batch of at most 1,024 tokens replays its "
-                        "layers from layer graphs")
+GRAPHED_BLOCK_REASON = ("a dense Qwen3.5 or Muse Glimmer model runs faster one layer a block "
+                        "than at 4 (measured up to 2,048 tokens); a micro-batch of at most 1,024 "
+                        "tokens replays its layers from layer graphs")
+SEQUENTIAL_BLOCK_REASON = ("a Muse Glimmer takes one layer a block on every path: the least a "
+                           "backward can hold on the GPU")
+LONG_BLOCK_REASON = ("a Muse Glimmer's rows above 2,048 tokens take one layer a block: that is how "
+                     "they were measured, up to 4,096 tokens, and four layers a block hold more "
+                     "GPU memory")
 _GRAPHED_TYPES = ("qwen3_5", "qwen3_5_text")
 
 
 def graphed_model(model_config: Optional[dict]) -> bool:
-    """Whether config.json is a dense Qwen3.5 model's: Gated DeltaNet layers in its layer_types
-    (the decoder layers poros.core.fused.layer_graphs replays)."""
+    """Whether config.json is a dense Qwen3.5 model's (Gated DeltaNet layers in its layer_types)
+    or a Muse Glimmer's: the decoder layers poros.core.fused.layer_graphs replays."""
     t = (model_config or {}).get("text_config") or model_config or {}
     return (t.get("model_type") in _GRAPHED_TYPES
-            and "linear_attention" in (t.get("layer_types") or ()))
+            and "linear_attention" in (t.get("layer_types") or ()) or _glimmer(model_config))
+
+
+def _glimmer(model_config: Optional[dict]) -> bool:
+    t = (model_config or {}).get("text_config") or model_config or {}
+    return t.get("model_type") == "muse_glimmer_text"
 
 
 def graphed_applies(settings: dict, model_config: Optional[dict], *, rows: bool) -> bool:
     """Whether a run of ``settings`` (its config fields, as set) on a CUDA GPU takes
     GRAPHED_BLOCK where block_size is left to Poros: a dense Qwen3.5 model, NF4, the fused
     compute and the layer graphs not off, off the sequential loop, at most GRAPHED_MAX_LENGTH
-    tokens, ``rows`` poros.Run's chat or SFT rows. Torch-free: the planner imports none."""
+    tokens and ``rows`` poros.Run's chat or SFT rows (a Muse Glimmer: any length, loop and path).
+    Torch-free: the planner imports none."""
     import os
 
     off = os.environ.get("POROS_LAYER_GRAPHS", "1").strip().lower() in ("0", "false", "off", "no")
-    return (rows and not off and graphed_model(model_config)
+    return (not off and graphed_model(model_config)
             and settings.get("quantization", "nf4") == "nf4"
             and settings.get("fused_compute") is not False
-            and settings.get("path") != "sequential"
-            and int(settings.get("max_seq_length") or 0) <= GRAPHED_MAX_LENGTH)
+            and (_glimmer(model_config)
+                 or rows and settings.get("path") != "sequential"
+                 and int(settings.get("max_seq_length") or 0) <= GRAPHED_MAX_LENGTH))
 
 
 def graphed_block(cfg: "PorosConfig", plan: Planner) -> Optional[str]:
@@ -790,7 +819,9 @@ def graphed_block(cfg: "PorosConfig", plan: Planner) -> Optional[str]:
     p = plan(cfg)
     if p.entry != "dense" or p.gpu is None or p.gpu.unified:
         return None
-    cfg.block_size, cfg.block_size_reason = GRAPHED_BLOCK, GRAPHED_BLOCK_REASON
+    cfg.block_size, cfg.block_size_reason = GRAPHED_BLOCK, (
+        LONG_BLOCK_REASON if cfg.max_seq_length > GRAPHED_MAX_LENGTH
+        else SEQUENTIAL_BLOCK_REASON if cfg.path == "sequential" else GRAPHED_BLOCK_REASON)
     return cfg.block_size_reason
 
 
@@ -893,6 +924,7 @@ MEMORY_FREE_FIELDS = {
     "num_epochs": "how long it trains",
     "max_steps": "how long it trains",
     "seed": "which random values",
+    "template_date": "the date a chat template writes into the text",
     "lora_alpha": "the adapter's scale",
     "train_on": "which positions the loss counts: the same logits",
     "dpo_beta": "a scalar of the pair loss",
@@ -1340,6 +1372,8 @@ def tell(fit: Fit, cfg: "PorosConfig", say: Callable[..., None], *, check_fit: b
             logger.info("linear attention: %s", hint)
     if getattr(fit, "cap", None):  # said once, apart from the GPU's warning
         say("%s", fit.cap)
+    if (said := gpu_unmeasured(fit.p)) and check_fit:
+        say("not measured on this card: %s", said)
     if getattr(fit, "host_warning", None) and check_host_ram:
         say("may run out of host RAM: %s", fit.host_warning)
     if cfg.offload_reason and cfg.offload_reason != tables_said:  # decided here: once

@@ -29,6 +29,7 @@ import json
 import math
 import time
 from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -78,9 +79,12 @@ LOGPROB_CHUNK_BYTES = 256 * 2**20
 
 def _logprob_chunks(logits: torch.Tensor) -> Iterator[Tuple[int, slice]]:
     """``(row, positions)`` chunks of ``logits``: ``LOGPROB_CHUNK_BYTES`` of float32 at most, and
-    a quarter of a row at most, so a chunk's few float32 buffers never outweigh one row's."""
+    a quarter of a row at most, so a chunk's few float32 buffers never outweigh one row's. On a
+    Mac's GPU each row whole: Metal rounds a chunk's log-softmax otherwise (``_TokenLogprobs``)."""
     rows, length, vocab = logits.shape
     step = max(1, min(LOGPROB_CHUNK_BYTES // (4 * vocab), -(-length // 4)))
+    if logits.device.type == "mps":
+        step = max(1, length)
     for i in range(rows):
         for a in range(0, length, step):
             yield i, slice(a, a + step)
@@ -90,14 +94,34 @@ def _chunk_logprobs(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return -torch.nn.functional.cross_entropy(logits.float(), target, reduction="none")
 
 
+def _metal_row_grad(logits: torch.Tensor, target: torch.Tensor, g: torch.Tensor,
+                    out: torch.Tensor) -> None:
+    """The gradient autograd gives ``_chunk_logprobs(logits, target)`` for ``g``, bit for bit, into
+    ``out``: on Metal only the sum inside the log-softmax rounds by the tensor's shape. That is
+    taken of the whole row, and ``onehot(target) g - softmax g`` of it 64 positions at a time,
+    where autograd holds two more float32 [T, vocab] buffers (a 30B MoE at 1,024 tokens on a 16 GB
+    Mac: swap past the memory guard's stop). The one-hot is a comparison: a Mac trains with
+    deterministic algorithms on, and ``scatter`` has none there."""
+    lp = torch.nn.functional.log_softmax(logits.float(), dim=-1)
+    g = g.masked_fill(target == -100, 0)  # cross_entropy's ignored target
+    ids = torch.arange(lp.shape[1], device=lp.device)
+    for a in range(0, lp.shape[0], 64):
+        c = slice(a, a + 64)
+        w = g[c, None]
+        out[c] = (ids == target[c, None]) * w - torch.exp(lp[c]) * w
+
+
 class _TokenLogprobs(torch.autograd.Function):
     """``-cross_entropy(logits[i].float(), target[i])`` of each row, a chunk of positions at a
-    time: each position's log-softmax is its own, so a chunk's are the whole row's bits. It
-    keeps the logits as they came, not their float32 log-softmax, and its backward takes each
-    chunk's gradient through the same ops again, cast to the logits' dtype as the float copy's
-    backward casts it. A row of T positions held 3 float32 [T, vocab] buffers at once (2,048
-    positions at a 248K vocab: 5.7 GiB); now the logits' gradient, in their dtype, and a
-    chunk's float32 ones."""
+    time: each position's log-softmax is its own, and on CUDA and the CPU, as tested, a chunk's are
+    the whole row's bits. On Metal they are not, forward or backward (up to 2e-6 in a log
+    probability), and the certified Mac adapters stand on the whole row's: there the log-softmax is
+    a whole row's (``_logprob_chunks``) and only its gradient goes in chunks
+    (``_metal_row_grad``). It keeps the logits as they came, not their float32 log-softmax, and
+    its backward takes each chunk's gradient through the same ops again, cast to the logits' dtype
+    as the float copy's backward casts it. A row of T positions held 3 float32 [T, vocab] buffers
+    at once (2,048 positions at a 248K vocab: 5.7 GiB); now the logits' gradient, in their dtype,
+    and a chunk's float32 ones."""
 
     @staticmethod
     def forward(ctx, logits, target):
@@ -113,6 +137,10 @@ class _TokenLogprobs(torch.autograd.Function):
         rows = logits.shape[0]
         # several rows: each row's gradient was added to the others' zeros (a -0.0 became 0.0)
         grad = torch.zeros_like(logits) if rows > 1 else torch.empty_like(logits)
+        if logits.device.type == "mps":
+            for i in range(rows):
+                _metal_row_grad(logits[i], target[i], g[i], grad[i])
+            return grad, None
         for i, c in _logprob_chunks(logits):
             with torch.enable_grad():
                 x = logits[i, c].detach().requires_grad_()
@@ -264,6 +292,7 @@ class _Head:
                  loss_args: Dict[str, Any], parts: List[Any]) -> None:
         self.engine, self.sub, self.rows, self.share = engine, sub, rows, share
         self.fn, self.loss_args, self.parts = fn, loss_args, parts
+        self.own_loss = getattr(fn, "__module__", "") == "poros.losses"  # draws nothing random
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
         return self._finish(token_logprobs(logits, self.sub))
@@ -284,8 +313,48 @@ class _Head:
 #: of that construction only (Run._loaded reads it); never kept on a config.
 _OPEN_START: ContextVar = ContextVar("poros_run_open_attention_start", default=None)
 
+def _guarded(made: Callable) -> Callable:
+    """A pass of a Mac's run that trains nothing (held-out rows, a reference): under the memory
+    guard before ``steps`` too, which takes that guard's start and peak on. A stop in it drops the
+    update in progress, whose gradients it cleared, and keeps the updates before it."""
+    @wraps(made)
+    def under(self: "Run", *args: Any, **kwargs: Any) -> Any:
+        engine = self._engine
+        whole = self._next > 0 and not self._micro  # no update half made
+        dog = engine._watchdog
+        own = not self._stepped and not (dog is not None and dog.live)
+        if own:
+            engine._start_watchdog(self._guard)
+        if engine._watchdog is None:  # not a Mac
+            return made(self, *args, **kwargs)
+        try:
+            out = made(self, *args, **kwargs)
+            if own:
+                engine._scoring_boundary()
+            return out
+        except PorosOOMError:
+            self._discard()
+            if engine._watchdog is not None and engine._watchdog.live:
+                try:
+                    engine._stop_if_out_of_memory(save=whole)
+                finally:  # told: a notebook, whose error keeps ``steps`` suspended, lives on
+                    if engine._watchdog.fired.is_set():
+                        engine._stop_watchdog()
+            raise
+        finally:
+            if own:
+                engine._stop_watchdog()
+                dog = engine._watchdog  # one that fired hands on nothing: its error said to free
+                self._guard = None if dog.fired.is_set() else dog  # memory and go on
+
+    return under
+
+
 class Run:
     """A run you drive: ``forward_backward``, ``optim_step``, ``save``, ``steps``."""
+
+    _guard: Any = None  # on a Mac: the memory guard of its last pass before ``steps``
+    _stepped = False
 
     def __init__(self, engine: PorosTrainer, tokenizer: Any = None) -> None:
         self._engine = engine
@@ -345,6 +414,7 @@ class Run:
         """
         from poros.preflight.resume import SAME_SETTINGS, start_from
 
+        _refuse_unread(settings)
         if config is None:
             config = PorosConfig(
                 model_name_or_path=model,
@@ -379,9 +449,15 @@ class Run:
                                    remediation=f"{fix[0].upper()}{fix[1:]}.")
         if start.checkpoint:
             config.init_adapter = start.checkpoint  # a run's folder named its newest
+        from poros.preflight.start import named_tables, tables_refusal
+
+        if not config.init_adapter and named_tables(config):
+            raise tables_refusal(named_tables(config))
         run = cls._loaded(model, config, tokenizer, check_fit, check_host_ram)
         if config.init_adapter:  # its weights; the optimizer and schedule are this run's, fresh
             run._engine.start_from_adapter()
+        elif getattr(run._engine, "block_manager", None) is not None:
+            run._engine.refuse_table_adapters()
         return run
 
     @classmethod
@@ -605,6 +681,7 @@ class Run:
             raise
         return result
 
+    @_guarded
     def forward(
         self, batch: Batch, loss: LossArg = "cross_entropy", **loss_args: Any
     ) -> Output:
@@ -642,6 +719,7 @@ class Run:
             slices = self._slices(batch)
             _first_pass(engine, slices)
             for sub, rows in slices:
+                engine._scoring_boundary()
                 logits, lp = scored_logprobs(engine, sub, look=look is not None)
                 if look is not None and logits is not None:
                     look(logits, lp, sub)
@@ -649,8 +727,9 @@ class Run:
                 out = fn(lp, sub, **loss_args)
                 parts.append((len(rows) / len(batch), rows, float(out.value), out.metrics, lp))
         except BaseException as exc:
-            if _kernel_failed(exc):  # the run cannot go on: nor can the update pending
-                self._discard()
+            if _kernel_failed(exc) or (isinstance(exc, PorosOOMError)
+                                       and engine.device.type == "mps"):
+                self._discard()  # the run cannot go on, or a Mac's stop cleared the gradients
             raise
         finally:
             if was_training:
@@ -782,6 +861,8 @@ class Run:
     def load(self, checkpoint: Union[str, Path]) -> None:
         """Restore a checkpoint into this run; the next step follows it."""
         engine = self._engine
+        if self._pending or self._broken:  # the update in progress is not the checkpoint's
+            self._discard()
         engine.load_checkpoint(str(checkpoint))
         engine._held_start = read_start(checkpoint)  # the start it had, not a score on the way
         engine._held_changed = False
@@ -814,8 +895,8 @@ class Run:
         self._declare_data()
         self._ensure_counters()
         engine._report("on_start", engine, n, self._next)
-        engine._start_watchdog()
-        self._first = self._next
+        engine._start_watchdog(self._guard)
+        self._guard, self._stepped, self._first = None, True, self._next
         try:
             for step in range(self._next, n):
                 yield step
@@ -843,6 +924,7 @@ class Run:
 
     # ── Built on the verbs ─────────────────────────────────────────────
 
+    @_guarded
     def evaluate(
         self, data: Any, loss: LossArg = "cross_entropy", *, ends: Any = None, **loss_args: Any
     ) -> Dict[str, float]:
@@ -913,6 +995,7 @@ class Run:
             settle_start(engine, rows, held)
         return result
 
+    @_guarded
     def reference(self, data: Any) -> torch.Tensor:
         """``[N, 2]`` sequence logprobs of each pair's (chosen, rejected)
         under the adapter as it is now: the reference DPO compares against.
@@ -1034,6 +1117,30 @@ def _mean_metrics(outputs: List[Output]) -> Dict[str, float]:
     return out
 
 
+
+
+# A config's name for what Run.create takes by its own.
+_CREATES = {"model_name_or_path": "model", "lora_rank": "rank", "max_seq_length": "length",
+            "learning_rate": "lr"}
+
+
+def _refuse_unread(settings: dict) -> None:
+    """A setting ``Run.create`` does not take, by that name or at all, with the one meant."""
+    import difflib
+
+    from poros.core.config import FIXED_FIELDS
+
+    known = [*PorosConfig.model_fields, *FIXED_FIELDS]
+    for name in settings:
+        use = _CREATES.get(name)
+        if use is None and name in known:
+            continue
+        near = [use] if use else difflib.get_close_matches(name, [*_CREATES.values(), *known], n=1)
+        near = [_CREATES.get(n, n) for n in near]
+        raise PorosConfigError(
+            f"Run.create has no setting {name}.",
+            remediation=f"{'Use' if use else 'Did you mean'} {near[0]}={'.' if use else '?'}"
+            if near else "`poros schema config` lists every setting.")
 
 
 # What a run's folder does not say for whoever opens it (``Run.open``). A folder can come from

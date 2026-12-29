@@ -42,6 +42,7 @@ from tests.conftest import (
 )
 
 M4 = table.plan_gpu("apple-m4-10gpu-16gb")
+GLIMMER = "meta-models/Muse-Glimmer-1.5-30B"
 BASE7, INSTRUCT7, BASE72 = "Qwen/Qwen2.5-7B", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-72B"
 TOOLS = {
     ("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"): "Apple M4",
@@ -206,8 +207,8 @@ def test_machine_is_ready_and_checks_the_mac(ctx, capsys):
     assert checks["GPU"] == M4.name and checks["macOS"] == "27.2 (26B123)"
     assert checks["Unified memory"] == "17.2 GB, 12.7 GB of it for the GPU"
     assert checks["Disk Ext"] == "283.1 GB free" and checks["Models"] == (
-        "DeepSeek, Gemma3, Gemma4, Inkling, OLMoE, Qwen1.5, Qwen2.5, Qwen3, Qwen3.5, Qwen3.6, "
-        "Qwen3.8, Qwen4")
+        "DeepSeek, Gemma3, Gemma4, Glimmer, Inkling, OLMoE, Qwen1.5, Qwen2.5, Qwen3, Qwen3.5, "
+        "Qwen3.6, Qwen3.8, Qwen4")
     assert "CUDA" not in checks and "bitsandbytes" not in checks
 
 
@@ -305,7 +306,7 @@ def test_models_lists_all_in_json_and_only_what_trains_for_a_person(ctx, capsys,
 
     monkeypatch.setattr(mac_table, "_config", no_fetch)  # the list reads no model's config
     code, obj = as_json(["models"], ctx, capsys)
-    assert len(obj["models"]) == 26 and code == 0
+    assert len(obj["models"]) == 27 and code == 0
     by_id = {m["id"]: m for m in obj["models"]}
     assert by_id[BASE7]["evidence"] != "absent" and "here" not in by_id[BASE72]
     assert by_id["Qwen/Qwen2.5-72B-Instruct"]["certified_here"] == ["mac-72b"]
@@ -314,7 +315,7 @@ def test_models_lists_all_in_json_and_only_what_trains_for_a_person(ctx, capsys,
     # its checked row on this Mac: listed, trained and fetched as any model the table trains
     assert by_id["thinkingmachines/Inkling-2-Mini"]["evidence"] == "checked"
     code, text = as_person(["models"], ctx, capsys)
-    assert "Qwen2.5-72B" in text and "Qwen3-32B" in text and "25 train here" in text
+    assert "Qwen2.5-72B" in text and "Qwen3-32B" in text and "26 train here" in text
     assert "A3B" in text and "R1-Distill" not in text and "1 more do not" in text
     (line,) = [x for x in text.splitlines() if "Inkling-2-Mini" in x]
     assert ON_ASSERTION_WORDS not in line
@@ -446,6 +447,22 @@ def test_the_data_picks_the_length_and_the_screen_says_what_is_cut(ctx, capsys, 
     assert "95% of rows are no longer than 128 tokens; the rest are cut to it" in text
     assert "weights read from disk" in text and "no certified run of these settings" in text
     assert not BANNED.search(text)
+
+
+def test_short_chats_train_at_a_length_that_holds_an_answer(ctx, mac, tmp_path):
+    """Muse Glimmer's chat template alone fills 128 tokens: every row would be dropped."""
+    from poros.cli.verbs import train as verb
+    from poros.cli.words.grammar import parse
+
+    ask, say = {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."}
+    rows = {"chats": {"messages": [ask, say]}, "text": {"text": "Hello."},
+            "pairs": {"prompt": "Hi", "chosen": "Hello.", "rejected": "No."}}
+    seen = {}
+    for shape, row in rows.items():
+        (tmp_path / f"{shape}.jsonl").write_text((json.dumps(row) + "\n") * 20)
+        s = parse(["train", GLIMMER, "--data", f"{shape}.jsonl", "--store", str(mac / "poros")])
+        seen[shape] = verb.inspect(verb.resolve(s, ctx).action, ctx).seq_len
+    assert seen == {"chats": 256, "pairs": 256, "text": 128}
 
 
 @needs_ml
@@ -936,6 +953,22 @@ def test_a_mac_too_small_for_a_model_says_so_in_numbers(tmp_path, capsys, mac, t
     assert "even reading its weights from the SSD" in obj["error"]["message"]
 
 
+@needs_ml
+def test_a_mac_no_run_measured_says_its_models_are_estimated(tmp_path, capsys, mac, monkeypatch):
+    small = table.plan_gpu("apple-m1-7gpu-8gb")
+    here = Context(cwd=tmp_path, fixed_gpu=small, fixed_cached=frozenset(), fixed_interactive=False)
+    from poros.cli.sheets.listings import models_listing
+
+    rows = [i.cells[-1][0].strip() for i in models_listing(here).items]
+    assert rows and set(rows) == {"estimated, not measured"}
+    code, obj = as_json(["models"], here, capsys)
+    assert {m["evidence"] for m in obj["models"] if "here" not in m} >= {"derived"}
+    monkeypatch.setattr("poros.preflight.arch.resolve_model_type", lambda m: ("qwen2", ""))
+    assert "estimated" not in _check(BASE7)[3]
+    monkeypatch.setattr("poros.core.card.detect_gpu", lambda: small)
+    assert "Trains on this Mac estimated, not measured" in _check(BASE7)[3]
+
+
 def test_train_on_this_mac_is_not_another_card(ctx, capsys, trained):
     code, obj = as_json(
         ["train", BASE72, "--data", "notes.jsonl", "--gpu", "RTX 4090", "--download"], ctx, capsys
@@ -1026,9 +1059,9 @@ def test_a_mac_offers_only_recipes_it_would_run(ctx):
 def test_lists_are_what_this_mac_trains_and_a_first_run_is_the_small_one(ctx):
     from poros.cli import sheets
 
-    # 24 with a row (Qwen4-35B-A3B's two among them), and Inkling 2 Mini on its user's
+    # 25 with a row (Qwen4's two and Muse Glimmer among them), and Inkling 2 Mini on its user's
     # assertion (a row derived when asserted)
-    assert len(sheets.listings.models_listing(ctx).items) == 25
+    assert len(sheets.listings.models_listing(ctx).items) == 26
     assert sheets.fit.recommended(ctx)[0] == "Qwen2.5-0.5B-Instruct"
 
 

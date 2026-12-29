@@ -21,6 +21,7 @@ from transformers import AutoConfig
 from poros.cli.words.models import by_id
 from poros.core.hub_files import HUB_FILES, SMALL_FILES
 from poros.metal.head import ChunkedHead, EmbedRows, FileRows
+from poros.metal.longrow import ONE_READ
 from poros.metal.nf4 import Nf4Linear
 from poros.metal.pack import EMBED_BLOCK, HEAD_BLOCK, finished, pack, parts_of, skeleton
 from poros.metal.source import FileLayers, RamLayers
@@ -89,13 +90,14 @@ def build(pack_path: Path, cfg: Any, *, file_rows: bool = False,
 
     embed = rows(EMBED_BLOCK)
     scale = getattr(model.get_input_embeddings(), "embed_scale", None)
-    # A looped decoder's embedding norms its rows (poros.moe.inkling2's NormedEmbedding): its
-    # weights came with the small tensors. Any other family's embedding is taken as it was.
-    norm = (getattr(model.get_input_embeddings(), "embed_norm", None)
-            if getattr(model, "poros_visits", False) else None)
+    # An embedding that norms its rows: Inkling 2 Mini's (its weights came with the small tensors)
+    # and Muse Glimmer's (no weights). Any other family's embedding has none.
+    norm = getattr(model.get_input_embeddings(), "embed_norm", None)
     model.set_input_embeddings(EmbedRows(embed, scale=None if scale is None else float(scale),
                                          **({} if norm is None else {"embed_norm": norm})))
-    model.set_output_embeddings(ChunkedHead(rows(HEAD_BLOCK) if parts.head else embed))
+    model.set_output_embeddings(ChunkedHead(
+        rows(HEAD_BLOCK) if parts.head else embed,
+        one_read=cfg.get_text_config().model_type in ONE_READ))
     if parts.moe:  # it computes in bf16, as on CUDA
         model.get_input_embeddings().to(torch.bfloat16)
         model.get_output_embeddings().to(torch.bfloat16)

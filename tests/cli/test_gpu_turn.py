@@ -128,10 +128,55 @@ def test_a_merged_export_holds_the_card_until_it_is_written(home, capsys, monkey
     assert seen == [True] and jobs.hold_machine() is not None
 
 
+@pytest.mark.cuda_host(reason="as above: a Mac's merge checks the base's recorded revision")
+@pytest.mark.parametrize("scale, native, says", [
+    (1.0, True, None), (1e-4, True, "poros agents chat"),
+    (1e-4, False, "NF4 (4-bit) base it trained on, prepared with prepare_model_for_kbit_training")])
+def test_a_merges_result_says_what_it_kept_and_what_to_do_under_90_percent(
+        home, capsys, monkeypatch, scale, native, says):
+    torch = pytest.importorskip("torch")
+    from poros.train import export as merges
+
+    def merge(*a, **k):
+        g = torch.Generator().manual_seed(0)
+        w, x, y = (torch.randn(64, 64, generator=g) for _ in range(3))
+        with merges.staged_output(home / "out"):
+            merges.merge_weight(w.bfloat16(), x, y * scale / 8, 1.0, torch.bfloat16)
+
+    r = _finished()
+    torch.save({}, Path(r.output_dir) / "adapter_weights.pt")
+    if native:
+        (Path(r.output_dir) / "adapter_model.safetensors").unlink()
+    if says:  # the safety net: a merge that lost it all the same
+        monkeypatch.setattr(merges, "_round_at_random", lambda *a: None)
+    monkeypatch.setattr(preflight_arch, "resolve_model_type", lambda name: ("olmoe", ""))
+    monkeypatch.setattr("poros.moe.export.export_merged", merge)
+    monkeypatch.setenv("POROS_AGENT", "1")
+    code, out = _say(["export", r.id, "--format", "merged"], home, capsys)
+    assert code == 0 and (out["kept"] < 0.9) == bool(says), out
+    assert says in out["warning"] if says else out["warning"] is None
+    assert out["random_rounding"] == bool(says)
+
+
+@needs_ml
+def test_the_warning_of_a_small_adapter_is_true_on_both_sides_and_on_a_mac(tmp_path, monkeypatch):
+    from poros.cli.commands.export import _small_adapter
+
+    assert [_small_adapter(k, tmp_path) for k in (None, 0.9, 1.1)] == [None] * 3
+    assert "keeps 9% of" in _small_adapter(0.09, tmp_path)
+    over = _small_adapter(4.46, tmp_path)  # fp16 weights midway between two bf16 values
+    assert "4.5 times" in over and "keeps" not in over and "4-bit" in over
+    monkeypatch.setattr(sys, "platform", "darwin")  # no 4-bit base there for PEFT to prepare
+    mac = _small_adapter(0.09, tmp_path)
+    assert "poros chat" in mac and "prepare_model" not in mac
+
+
 def test_an_adapter_copy_takes_no_turn(home, capsys):
     held = _turn_taken(home)
     code, out = _say(["export", _finished().id, "--format", "adapter"], home, capsys)
     assert code == 0 and out["format"] == "adapter", out
+    assert out["kept"] is None and out["warning"] is None  # nothing was merged
+    assert out["random_rounding"] is None
     held.close()
 
 

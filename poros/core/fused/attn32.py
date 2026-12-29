@@ -8,6 +8,8 @@ Two precision modes selected via `attention(..., products=3 | 1)`:
   for 2x throughput on sm_89, followed by hi @ hi in fp32 on top of the scaled
   cross terms). Softmax, online rescaling, log-sum-exp, delta, and cross-tile
   accumulations remain in fp32.
+- A sliding window (`window=`, D in {64, 128}) is a compile-time constant of the same kernels:
+  the tiles outside it are not visited, those its edge crosses are masked.
 - Forward: D = 256 uses fused Q/K/V pre-split into 4x64 chunks + _fwd_kernel_4c;
   D in {64, 128} uses K/V pre-split + _fwd_kernel_1h.
 - Backward: unified _bwd_prep_all_kernel + per-(batch, qhead, tile) dK/dV with
@@ -391,6 +393,8 @@ def _fwd_step_1h(
     BN: tl.constexpr,
     D_CHUNK: tl.constexpr,
     MASK_CAUSAL: tl.constexpr,
+    MASK_LOWER: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     offs_n = start_n + tl.arange(0, BN)
     tile_k = start_n // 64
@@ -404,14 +408,24 @@ def _fwd_step_1h(
 
     if MASK_CAUSAL:
         causal_mask = offs_m[:, None] >= offs_n[None, :]
+        if MASK_LOWER:
+            causal_mask = causal_mask & (offs_n[None, :] > offs_m[:, None] - WINDOW)
+        s = tl.where(causal_mask, s, float("-inf"))
+    elif MASK_LOWER:
+        causal_mask = offs_n[None, :] > offs_m[:, None] - WINDOW
         s = tl.where(causal_mask, s, float("-inf"))
 
     m_ij = tl.max(s, axis=1)
     m_new = tl.maximum(m_i, m_ij)
-    alpha = tl.exp2(m_i - m_new)
-    p = tl.exp2(s - m_new[:, None])
-    if MASK_CAUSAL:
-        p = tl.where(causal_mask, p, 0.0)
+    if MASK_LOWER:  # a row may have no key yet: -inf - -inf is no number, and it adds nothing
+        m_ref = tl.where(m_new > float("-inf"), m_new, 0.0)
+        alpha = tl.exp2(m_i - m_ref)
+        p = tl.where(causal_mask, tl.exp2(s - m_ref[:, None]), 0.0)
+    else:
+        alpha = tl.exp2(m_i - m_new)
+        p = tl.exp2(s - m_new[:, None])
+        if MASK_CAUSAL:
+            p = tl.where(causal_mask, p, 0.0)
 
     l_i = l_i * alpha + tl.sum(p, axis=1)
     m_i = m_new
@@ -453,6 +467,7 @@ def _fwd_kernel_1h(
     BM: tl.constexpr,
     BN: tl.constexpr,
     D_CHUNK: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     pid_bhq = tl.program_id(0)
     b = pid_bhq // Hq
@@ -485,7 +500,38 @@ def _fwd_kernel_1h(
     unmasked_end = (start_m // BN) * BN
     end_n = tl.minimum(start_m + BM, S)
 
-    for start_n in range(0, unmasked_end, BN):
+    first_n = 0
+    if WINDOW > 0:  # the tiles before the lower edge of the last row, from the first row's
+        edge_n = tl.maximum(start_m - WINDOW + 1, 0) // BN * BN
+        first_n = tl.minimum((tl.maximum(end_n - WINDOW, 0) + BN - 1) // BN * BN, unmasked_end)
+        for start_n in range(edge_n, first_n, BN):
+            m_i, l_i, acc0 = _fwd_step_1h(
+                q0_hi,
+                q0_lo,
+                q0_out,
+                K_hi_ptr,
+                K_lo_ptr,
+                K_sc_ptr,
+                V_hi_ptr,
+                V_lo_ptr,
+                V_sc_ptr,
+                kv_base0,
+                sc_base0,
+                offs_m,
+                offs_d,
+                start_n,
+                sm_scale_log2,
+                m_i,
+                l_i,
+                acc0,
+                BN,
+                D_CHUNK,
+                False,
+                True,
+                WINDOW,
+            )
+
+    for start_n in range(first_n, unmasked_end, BN):
         m_i, l_i, acc0 = _fwd_step_1h(
             q0_hi,
             q0_lo,
@@ -508,6 +554,8 @@ def _fwd_kernel_1h(
             BN,
             D_CHUNK,
             False,
+            False,
+            WINDOW,
         )
 
     for start_n in range(unmasked_end, end_n, BN):
@@ -533,6 +581,8 @@ def _fwd_kernel_1h(
             BN,
             D_CHUNK,
             True,
+            WINDOW > 0,
+            WINDOW,
         )
 
     inv_l = 1.0 / l_i
@@ -1091,6 +1141,8 @@ def _bwd_dkdv_step_1h(
     D: tl.constexpr,
     MASK_CAUSAL: tl.constexpr,
     MASK_M: tl.constexpr,
+    MASK_LOWER: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     offs_m = start_m + tl.arange(0, BM)
     tile_q = start_m // 64
@@ -1112,9 +1164,13 @@ def _bwd_dkdv_step_1h(
     s_log2 = s * sm_scale_log2 - lse[:, None]
     if MASK_CAUSAL:
         valid = (offs_m[:, None] >= offs_n[None, :]) & (offs_m[:, None] < S)
+        if MASK_LOWER:
+            valid = valid & (offs_n[None, :] > offs_m[:, None] - WINDOW)
         p = tl.where(valid, tl.exp2(tl.where(valid, s_log2, float("-inf"))), 0.0)
     elif MASK_M:
         valid = offs_m[:, None] < S
+        if MASK_LOWER:
+            valid = valid & (offs_n[None, :] > offs_m[:, None] - WINDOW)
         p = tl.where(valid, tl.exp2(tl.where(valid, s_log2, float("-inf"))), 0.0)
     else:
         p = tl.exp2(s_log2)
@@ -1173,6 +1229,7 @@ def _bwd_dkdv_kernel_1h(
     BM: tl.constexpr,
     BN: tl.constexpr,
     D: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     pid_bhq = tl.program_id(0)
     b = pid_bhq // Hq
@@ -1208,6 +1265,8 @@ def _bwd_dkdv_kernel_1h(
     first_m = (start_n // BM) * BM
     full_start = first_m + BM
     full_end = (S // BM) * BM
+    if WINDOW > 0:  # past the first key's window a tile is masked, and past the last's not visited
+        full_end = tl.minimum(start_n + WINDOW, S) // BM * BM
     full_hi = tl.maximum(full_start, full_end)
 
     dk0, dv0 = _bwd_dkdv_step_1h(
@@ -1239,6 +1298,8 @@ def _bwd_dkdv_kernel_1h(
         D,
         True,
         True,
+        WINDOW > 0,
+        WINDOW,
     )
 
     for start_m in range(full_start, full_hi, BM):
@@ -1271,9 +1332,46 @@ def _bwd_dkdv_kernel_1h(
             D,
             False,
             False,
+            False,
+            WINDOW,
         )
 
-    if full_end < S:
+    if WINDOW > 0:
+        end_m = tl.minimum(start_n + BN + WINDOW - 1, S)
+        for start_m in range(full_hi, end_m, BM):
+            dk0, dv0 = _bwd_dkdv_step_1h(
+                k0_hi_t,
+                k0_lo_t,
+                k0_out,
+                v0_hi_t,
+                v0_lo_t,
+                v0_out,
+                Q_hi_ptr,
+                Q_lo_ptr,
+                Q_sc_ptr,
+                dO_hi_ptr,
+                dO_lo_ptr,
+                dO_sc_ptr,
+                Lse_ptr,
+                Delta_ptr,
+                q_base,
+                qsc_base,
+                lse_base,
+                offs_n,
+                offs_d,
+                start_m,
+                S,
+                sm_scale_log2,
+                dk0,
+                dv0,
+                BM,
+                D,
+                False,
+                True,
+                True,
+                WINDOW,
+            )
+    elif full_end < S:
         if full_end > first_m:
             dk0, dv0 = _bwd_dkdv_step_1h(
                 k0_hi_t,
@@ -1304,6 +1402,8 @@ def _bwd_dkdv_kernel_1h(
                 D,
                 False,
                 True,
+                False,
+                WINDOW,
             )
 
     dk0 = dk0 * scale
@@ -1652,6 +1752,8 @@ def _bwd_dq_step_1h(
     BN: tl.constexpr,
     D: tl.constexpr,
     MASK_CAUSAL: tl.constexpr,
+    MASK_LOWER: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     offs_n = start_n + tl.arange(0, BN)
     tile_k = start_n // 64
@@ -1665,6 +1767,11 @@ def _bwd_dq_step_1h(
     s_log2 = s * sm_scale_log2 - lse[:, None]
     if MASK_CAUSAL:
         valid = (offs_m[:, None] >= offs_n[None, :]) & (offs_m[:, None] < S)
+        if MASK_LOWER:
+            valid = valid & (offs_n[None, :] > offs_m[:, None] - WINDOW)
+        p = tl.where(valid, tl.exp2(tl.where(valid, s_log2, float("-inf"))), 0.0)
+    elif MASK_LOWER:
+        valid = (offs_n[None, :] > offs_m[:, None] - WINDOW) & (offs_m[:, None] < S)
         p = tl.where(valid, tl.exp2(tl.where(valid, s_log2, float("-inf"))), 0.0)
     else:
         p = tl.exp2(s_log2)
@@ -1679,6 +1786,8 @@ def _bwd_dq_step_1h(
     ds = p * (dp - delta[:, None])
     if MASK_CAUSAL:
         ds = tl.where(valid & (offs_m[:, None] > 0), ds, 0.0)
+    elif MASK_LOWER:
+        ds = tl.where(valid, ds, 0.0)
 
     ds_hi, ds_lo, ds_out = _split_fp32_row(ds)
     dq0 = dq0 + _split_dot(ds_hi, ds_lo, k0_hi, k0_lo) * (ds_out * k0_out)[:, None]
@@ -1715,6 +1824,7 @@ def _bwd_dq_kernel_1h(
     BM: tl.constexpr,
     BN: tl.constexpr,
     D: tl.constexpr,
+    WINDOW: tl.constexpr,
 ):
     pid_bhq = tl.program_id(0)
     b = pid_bhq // Hq
@@ -1751,7 +1861,42 @@ def _bwd_dq_kernel_1h(
     unmasked_end = (start_m // BN) * BN
     end_n = tl.minimum(start_m + BM, S)
 
-    for start_n in range(0, unmasked_end, BN):
+    first_n = 0
+    if WINDOW > 0:  # the tiles before the lower edge of the last row, from the first row's
+        edge_n = tl.maximum(start_m - WINDOW + 1, 0) // BN * BN
+        first_n = tl.minimum((tl.maximum(end_n - WINDOW, 0) + BN - 1) // BN * BN, unmasked_end)
+        for start_n in range(edge_n, first_n, BN):
+            dq0 = _bwd_dq_step_1h(
+                q0_hi,
+                q0_lo,
+                q0_out,
+                do0_hi,
+                do0_lo,
+                do0_out,
+                lse,
+                delta,
+                K_hi_ptr,
+                K_lo_ptr,
+                K_sc_ptr,
+                V_hi_ptr,
+                V_lo_ptr,
+                V_sc_ptr,
+                kv_base,
+                kvsc_base,
+                offs_m,
+                offs_d,
+                start_n,
+                S,
+                sm_scale_log2,
+                dq0,
+                BN,
+                D,
+                False,
+                True,
+                WINDOW,
+            )
+
+    for start_n in range(first_n, unmasked_end, BN):
         dq0 = _bwd_dq_step_1h(
             q0_hi,
             q0_lo,
@@ -1778,6 +1923,8 @@ def _bwd_dq_kernel_1h(
             BN,
             D,
             False,
+            False,
+            WINDOW,
         )
 
     for start_n in range(unmasked_end, end_n, BN):
@@ -1807,6 +1954,8 @@ def _bwd_dq_kernel_1h(
             BN,
             D,
             True,
+            WINDOW > 0,
+            WINDOW,
         )
 
     dq0 = dq0 * scale
@@ -3024,9 +3173,7 @@ def _bwd_dkdv_config_p1(D: int, B: int, Hq: int, S: int) -> tuple[int, int, int,
     if D == 256:
         return (32, 32, 8, 2)
     ctas_64 = B * Hq * triton.cdiv(S, 64)
-    if D == 128:
-        if ctas_64 >= 192:
-            return (64, 64, 8, 2)
+    if D == 128:  # 64 x 64 tiles asked 107,028 bytes of shared memory (RTX 4090: 101,376)
         return (32, 32, 4, 2)
     # D == 64
     if ctas_64 >= 192:
@@ -3496,6 +3643,7 @@ def _attn_fwd(
     v: torch.Tensor,
     scale: float,
     products: int = 3,
+    window: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if products == 1:
         out, lse, _, _, _, _ = _attn_fwd_p1(q, k, v, scale)
@@ -3592,6 +3740,7 @@ def _attn_fwd(
                 BM=bm,
                 BN=bn,
                 D_CHUNK=D,
+                WINDOW=window,
                 num_warps=num_warps,
                 num_stages=num_stages,
             )
@@ -3615,6 +3764,7 @@ def _attn_bwd(
     k_sc: torch.Tensor | None = None,
     v_hi: torch.Tensor | None = None,
     v_sc: torch.Tensor | None = None,
+    window: int = 0,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     if products == 1:
         return _attn_bwd_p1(
@@ -3793,6 +3943,7 @@ def _attn_bwd(
                     BM=bm,
                     BN=bn,
                     D=D,
+                    WINDOW=window,
                     num_warps=num_warps,
                     num_stages=num_stages,
                 )
@@ -3888,6 +4039,7 @@ def _attn_bwd(
                     BM=bm,
                     BN=bn,
                     D=D,
+                    WINDOW=window,
                     num_warps=num_warps,
                     num_stages=num_stages,
                 )
@@ -3910,22 +4062,25 @@ class _Attn32Fn(torch.autograd.Function):
         v: torch.Tensor,
         scale: float,
         products: int = 3,
+        window: int = 0,
+        kept: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if products == 1:
             out, lse, k_hi, k_sc, v_hi, v_sc = _attn_fwd_p1(q, k, v, scale)
             ctx.save_for_backward(q, k, v, out, lse, k_hi, k_sc, v_hi, v_sc)
         else:
-            out, lse = _attn_fwd(q, k, v, scale, products=products)
+            out, lse = kept or _attn_fwd(q, k, v, scale, products=products, window=window)
             ctx.save_for_backward(q, k, v, out, lse)
         ctx.scale = scale
         ctx.products = products
+        ctx.window = window
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         need_dq, need_dk, need_dv = ctx.needs_input_grad[:3]
         if not (need_dq or need_dk or need_dv):
-            return None, None, None, None, None
+            return None, None, None, None, None, None, None
         if ctx.products == 1:
             q, k, v, out, lse, k_hi, k_sc, v_hi, v_sc = ctx.saved_tensors
             dq, dk, dv = _attn_bwd(
@@ -3959,8 +4114,9 @@ class _Attn32Fn(torch.autograd.Function):
                 need_dk,
                 need_dv,
                 products=ctx.products,
+                window=ctx.window,
             )
-        return dq, dk, dv, None, None
+        return dq, dk, dv, None, None, None, None
 
 
 #: The products a call through ``fused_products`` takes: 3 (precision "full", the default:
@@ -4020,6 +4176,9 @@ def attention(
     v: torch.Tensor,
     scale: float,
     products: int = 3,
+    window: int | None = None,
+    kept: tuple[torch.Tensor, torch.Tensor] | None = None,
+    lse: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Causal GQA on Tensor Cores in fp32-accurate (products=3) or fast
     single-product (products=1) mode.
@@ -4031,6 +4190,12 @@ def attention(
         scale: Attention logit scale (e.g. D ** -0.5).
         products: Number of fp16 Tensor Core dots per GEMM (3 = fp32-accurate
             default; 1 = single hi-only fp16 dot fast path).
+        window: A sliding window: position i attends i - window < j <= i, and nothing sized
+            S x S is held or visited. None, or one no row reaches, is the plain causal call.
+            products=3 and D in {64, 128} only.
+        kept: ``out`` and the [B, Hq, S] log-sum-exps of an earlier call on these inputs
+            (products=3), used instead of the forward kernel.
+        lse: A list that gets a call without gradients' log-sum-exps.
 
     Returns:
         out: Contiguous [B, S, Hq, D] fp32 tensor.
@@ -4041,10 +4206,18 @@ def attention(
         f"attn32 unsupported inputs: q={tuple(q.shape)} {q.dtype} {q.device}, "
         f"k={tuple(k.shape)} {k.dtype} {k.device}, v={tuple(v.shape)} {v.dtype} {v.device}"
     )
+    w = 0
+    if window is not None and window < q.shape[2]:
+        if window < 1 or products != 3 or q.shape[3] not in (64, 128):
+            raise ValueError(f"attn32 takes no window of {window} at products={products}, "
+                             f"head_dim {q.shape[3]}")
+        w = int(window)
     s = float(scale)
     if not torch.is_grad_enabled() or not (
         q.requires_grad or k.requires_grad or v.requires_grad
     ):
-        out, _ = _attn_fwd(q, k, v, s, products=products)
+        out, found = _attn_fwd(q, k, v, s, products=products, window=w)
+        if lse is not None:
+            lse.append(found)
         return out
-    return _Attn32Fn.apply(q, k, v, s, products)
+    return _Attn32Fn.apply(q, k, v, s, products, w, kept)

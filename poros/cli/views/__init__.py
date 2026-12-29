@@ -32,6 +32,7 @@ from poros.cli.views.parts import (
     table,
 )
 from poros.cli.views.run_screens import (
+    AT_RANDOM,
     arch,
     data,
     evaluated,
@@ -51,7 +52,7 @@ from poros.cli.views.run_screens import (
 # The screens (this module's, and machine_screens' and run_screens'). Their parts are
 # poros.cli.views.parts; a private name is imported from the module that defines it.
 __all__ = [
-    "arch", "bench_compare", "bench_results", "bench_start", "data", "eval_done",
+    "AT_RANDOM", "arch", "bench_compare", "bench_results", "bench_start", "data", "eval_done",
     "eval_start", "evaluated", "export_done", "export_start", "exported", "header",
     "help_screen", "job", "job_submitted", "jobs", "json_brief", "leaderboard", "lr_text",
     "machine", "machine_card", "machine_drawn", "machine_head", "machine_show", "machine_side",

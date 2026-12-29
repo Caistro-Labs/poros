@@ -38,13 +38,15 @@ from tests.metal import nf4_tiny as tiny  # noqa: E402
 arms = tiny.arms
 GEMMA = ("gemma3_text", "gemma3", "gemma4_text", "gemma4")
 QWEN3_5 = ("qwen3_5_text", "qwen3_5", "qwen3_8")
-FAMILIES = ("qwen3", *QWEN3_5, *GEMMA)
+GLIMMER = "muse_glimmer"
+FAMILIES = ("qwen3", *QWEN3_5, *GEMMA, GLIMMER)
 ATTENTION = {"q_proj", "k_proj", "v_proj", "o_proj"}
 MLP = {"gate_proj", "up_proj", "down_proj"}
 LINEAR_ATTENTION = {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"}
 CASES = [dict(family=f, tied=tied) for tied in (True, False) for f in FAMILIES]
 # Gemma 3's wrapper has no softcap in its forward, and no real Gemma 3 sets one.
 CASES += [dict(family=f, tied=True, softcap=3.0) for f in GEMMA if f != "gemma3"]
+CASES += [dict(family=GLIMMER, tied=False, softcap=3.0)]
 
 
 def _case_id(case: dict) -> str:
@@ -79,11 +81,14 @@ def one_per_family(request, tmp_path_factory):
 
 
 def _trainer(checkpoint, out, **over):
+    if checkpoint.family == GLIMMER:  # its loss runs a chunk at a time unset: rounds differently
+        over.setdefault("mac_long_rows", False)
     config = PorosConfig(
         model_name_or_path=str(checkpoint.source), store="ram", max_seq_length=16,
         store_path=str(checkpoint.root / "store"), gradient_accumulation_steps=1, max_steps=2,
         lora_dropout=over.pop("dropout", 0.0), learning_rate=1e-2, warmup_steps=0, save_steps=0,
-        eval_steps=0, output_dir=str(out), progress=False, lora_rank=4, lora_alpha=8, **over,
+        eval_steps=0, output_dir=str(out), progress=False, lora_rank=4, lora_alpha=8,
+        **over,
     )
     # A Mac plans a local checkpoint of a family its table has as that family's smallest model
     # (poros.metal.table._as_catalog): this tiny Gemma 4 as the 26B, 22 GiB, which a Mac with
@@ -232,6 +237,7 @@ def test_no_weight_is_left_empty_and_the_rest_of_a_wrapper_is_gone(checkpoint, t
     ("gemma3", ATTENTION | MLP),
     ("gemma4_text", ATTENTION | MLP),
     ("gemma4", ATTENTION | MLP),
+    (GLIMMER, ATTENTION | MLP),
 ])
 def test_lora_targets_exactly_the_linears_in_the_decoder_layers(tmp_path, family, targets):
     trainer = _trainer(_checkpoint(tmp_path, family), tmp_path / "run")

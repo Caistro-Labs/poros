@@ -20,7 +20,7 @@ from tests.metal import families as fam  # noqa: E402
 
 VOCAB = 64
 FAMILIES = ["qwen2", "qwen3", "qwen3_5", "qwen3_5_text", "gemma3", "gemma3_text", "gemma4",
-            "gemma4_text"]
+            "gemma4_text", "muse_glimmer"]
 TEXT_LORA = r".*(language_model|model\.layers).*\.(q_proj|v_proj)"
 
 

@@ -156,10 +156,18 @@ def base_on_chats(model_id: str) -> str:
 
 
 def by_name(name: str) -> Optional[Entry]:
-    """A catalog entry by its Hub id or its short name (`Qwen2.5-7B-Instruct`),
-    any case. Exact only: `qwen 7b` names nothing."""
+    """A catalog entry by its Hub id, its short name (`Qwen2.5-7B-Instruct`) or an alias
+    that is its alone (`glimmer`), any case. Exact only: `qwen 7b` names nothing."""
     low = name.lower()
-    return by_id(name) or next((e for e in catalog() if e.short.lower() == low), None)
+    exact = by_id(name) or next((e for e in catalog() if e.short.lower() == low), None)
+    aka = [] if exact else [e for e in catalog() if low in e.aliases]
+    return exact or (aka[0] if len(aka) == 1 else None)
+
+
+def named(said: str) -> Optional[Entry]:
+    """``by_name``'s entry, else the one catalog name ``said`` is part of (`glimmer 30b`)."""
+    hits = [] if by_name(said) or "/" in said else matching(said)
+    return by_name(said) or (hits[0] if len(hits) == 1 else None)
 
 
 def matching(said: str) -> list:

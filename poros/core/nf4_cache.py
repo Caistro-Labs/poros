@@ -245,17 +245,42 @@ class _CachedMatMul4Bit(torch.autograd.Function):
         return grad_A, None, grad_bias, None, None, None
 
 
-def dequantized_weight(weight: torch.Tensor, qs: Any, dtype: torch.dtype) -> torch.Tensor:
-    """``MatMul4Bit.backward``'s weight for a 4-bit ``weight``: ``dequantize_4bit(B, state)
-    .to(dtype)`` ([N, K]), taken from the open block visit's cache when there is one (the same
-    bytes, shared with the forward's dequantization as ``_weight`` decides)."""
+def dequantized_weight(weight: torch.Tensor, qs: Any, dtype: torch.dtype,
+                       kind: str = "bwd") -> torch.Tensor:
+    """``MatMul4Bit.backward``'s weight for a 4-bit ``weight`` (``kind`` "fwd": the forward's):
+    ``dequantize_4bit(B, state).to(dtype)`` ([N, K]), taken from the open block visit's cache when
+    there is one (the same bytes, shared between the passes as ``_weight`` decides)."""
     B = weight.view(-1, 1)
     cache = _ACTIVE
     if cache is not None and cache._active:
-        return cache._weight(B, qs, dtype, "bwd")
+        return cache._weight(B, qs, dtype, kind)
     import bitsandbytes.functional as bnbF
 
     return bnbF.dequantize_4bit(B, qs).to(dtype)
+
+
+def own_kernel(base: Any, rows: int) -> bool:
+    """Whether bitsandbytes multiplies ``rows`` rows by ``base`` (a ``Linear4bit``) on its own 4-bit
+    kernel, whose bits are not those of the dequantized weight's GEMM (0.50's; before it, none)."""
+    from bitsandbytes.backends.cuda import ops
+
+    if not hasattr(ops, "_gemm_4bit_use_custom_fn"):
+        return False
+    n, k = base.weight.quant_state.shape
+    return (rows <= ops._gemm_4bit_custom_max_m and k % base.weight.quant_state.blocksize == 0
+            and bool(ops._gemm_4bit_use_custom_fn(base.weight.quant_state.absmax.device.index,
+                                                  base.compute_dtype, rows, n, k)))
+
+
+def linear_into(base: Any, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """``out`` with ``base(x)``'s bytes (a ``Linear4bit``, ``x`` [M, K] in its compute dtype): the
+    open block visit's own GEMM into it, or a copy."""
+    cache, weight = _ACTIVE, base.weight
+    qs = weight.quant_state
+    if (cache is None or base.bias is not None or not cache._mirrored(x, qs, None)
+            or cache._use_custom(x, qs)):
+        return out.copy_(base(x))
+    return torch.mm(x, cache._weight(weight.view(-1, 1), qs, x.dtype, "fwd").t(), out=out)
 
 
 def _fused(A: torch.Tensor, B: torch.Tensor, qs: Any, bias: Optional[torch.Tensor]) -> torch.Tensor:

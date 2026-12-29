@@ -47,6 +47,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import torch
 from torch.autograd.function import once_differentiable
 
+from poros.core import graph_key
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["ENV", "active", "clear", "held_back", "scope", "stats"]
@@ -199,9 +201,12 @@ def _kind_key(layer: torch.nn.Module) -> Optional[tuple]:
     if key is not None:
         return key
     mods = _subs(layer)
-    parts: list = [layer.layer_type]
+    # what a call reads beside its tensors (poros.core.graph_key), the kernels' switches with it
+    parts: list = [layer.layer_type, graph_key.process(),
+                   *(os.environ.get(f"POROS_QWEN4_{part}") for part in ("GDN", "ATTENTION", "HC"))]
     for name, m in mods.items():
         parts.append(name)
+        parts.append(graph_key.settings(m))
         parts.append(tuple((n, tuple(p.shape), p.dtype, p.requires_grad)
                            for n, p in m.named_parameters() if _own(name, n)))
         parts.append(tuple((n, tuple(b.shape), b.dtype) for n, b in m.named_buffers()

@@ -1059,11 +1059,14 @@ def test_scoring_out_of_memory_names_the_reference_for_fused_loops_only(monkeypa
 class _OOMRun:
     """A poros.Run stand-in whose forward runs out of CUDA memory."""
 
+    _next, _micro, _guard, _stepped = 0, 0, None, False  # as a new Run, off a Mac
+
     def __init__(self, tmp_path, looped, compute):
         self.dir = tmp_path
         self._engine = SimpleNamespace(
             model=SimpleNamespace(poros_visits=looped), config=SimpleNamespace(block_size=4),
-            compute=SimpleNamespace(ran={"moe_expert_compute": compute}))
+            compute=SimpleNamespace(ran={"moe_expert_compute": compute}),
+            _watchdog=None, _start_watchdog=lambda since=None: None)
 
     def forward(self, batch):
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
@@ -1103,9 +1106,8 @@ def test_a_run_s_forward_out_of_memory_names_the_reference_for_fused_loops(loope
     def scored(batch, fn, loss_args):
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
 
-    run = SimpleNamespace(_scored_pass=scored, _engine=SimpleNamespace(
-        model=SimpleNamespace(poros_visits=looped), config=SimpleNamespace(block_size=4),
-        compute=SimpleNamespace(ran={"moe_expert_compute": compute})))
+    run = SimpleNamespace(_scored_pass=scored, _engine=_oom_engine(looped, compute),
+                          _next=0, _micro=0, _guard=None, _stepped=False)  # as a new Run
     batch = SimpleNamespace(length=512)
     if looped and compute == "fused":
         with pytest.raises(PorosOOMError) as err:
@@ -1123,7 +1125,8 @@ def _oom_engine(looped, compute):
         compute=SimpleNamespace(ran={"moe_expert_compute": compute}),
         config=SimpleNamespace(block_size=4, max_seq_length=64, per_device_batch_size=1),
         device=torch.device("cpu"), _raise_if_mps_oom=lambda exc: None,
-        _release_retained_forward_blocks=lambda: None, _start_watchdog=lambda: None,
+        _release_retained_forward_blocks=lambda: None,
+        _start_watchdog=lambda since=None: None,
         _stop_watchdog=lambda: None, _watchdog=None)
 
 
@@ -1170,6 +1173,7 @@ def test_run_evaluate_ends_with_the_scoring_error_not_the_training_one():
         raise torch.cuda.OutOfMemoryError("CUDA out of memory")
 
     run = SimpleNamespace(_engine=engine, device=engine.device, _scored_pass=scored,
+                          _next=0, _micro=0, _guard=None, _stepped=False,
                           forward=lambda *a, **k: pytest.fail("evaluate went through forward"))
     class Batch:  # one row of 64 tokens
         length = 64

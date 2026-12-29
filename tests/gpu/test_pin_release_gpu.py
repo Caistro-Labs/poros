@@ -58,3 +58,35 @@ def test_a_boundary_pool_returns_its_slabs(budget):
     del pool
     gc.collect()
     assert pinning._state["granted"] == 0
+
+
+@pytest.mark.parametrize("huge", [True, False])
+def test_a_slab_is_page_locked_until_it_goes(monkeypatch, huge):
+    """In 2 MiB pages where the system gives them, in torch's own page-locked memory elsewhere:
+    the copies are asynchronous either way, and right."""
+    if not huge:
+        monkeypatch.setattr(pinning, "_huge_slab", lambda n: None)
+    unlocked, unlock = [], pinning._unlock
+    monkeypatch.setattr(pinning, "_unlock", lambda at: unlocked.append(at) or unlock(at))
+    slab = pinning.slab(8 << 20)
+    at = slab.data_ptr()
+    assert slab.is_pinned() and slab.numel() == 8 << 20
+    x = torch.randint(0, 255, (3 << 20,), dtype=torch.uint8)
+    slab[1 << 20:4 << 20].copy_(x)
+    assert torch.equal(slab[1 << 20:4 << 20].to("cuda", non_blocking=True).cpu(), x)
+    if huge and pinning._huge_slab(4 << 20) is not None:
+        assert at % pinning._HUGE == 0
+        del slab
+        gc.collect()
+        assert at in unlocked
+    x[:4].to("cuda").cpu()  # no CUDA error left behind
+
+
+def test_a_refused_registration_leaves_no_error_for_the_next_kernel():
+    slab = torch.zeros(4 << 20, dtype=torch.uint8)
+    assert pinning._register(slab.data_ptr(), 4 << 20)
+    try:
+        assert not pinning._register(slab.data_ptr(), 4 << 20)  # it is locked already
+        assert float((torch.ones(8, device="cuda") * 2).sum()) == 16
+    finally:
+        torch.cuda.cudart().cudaHostUnregister(slab.data_ptr())

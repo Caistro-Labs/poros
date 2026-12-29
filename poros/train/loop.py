@@ -20,6 +20,7 @@ from poros.core.config import train_path
 from poros.core.errors import (
     PorosCancelledError,
     PorosConfigError,
+    PorosOOMError,
     PorosStepCheckError,
 )
 from poros.core.events import PorosEvent
@@ -131,12 +132,13 @@ class _Loop(_TrainerState):
                 return
             print(msg, flush=True)
 
-        if eval_dataloader is not None and start_step == 0:  # the model it starts from; a
-            # resume scored it when it began
-            self._score_held_out(eval_dataloader, 0)
-        self._report("on_start", self, num_optimizer_steps, start_step)
-        self._start_watchdog()
+        self._start_watchdog()  # before the first pass, which is the held-out rows'
         try:
+            if eval_dataloader is not None and start_step == 0:  # the model it starts from; a
+                # resume scored it when it began
+                self._score_held_out(eval_dataloader, 0)
+                self._stop_if_out_of_memory()
+            self._report("on_start", self, num_optimizer_steps, start_step)
             for self.global_step in range(start_step, num_optimizer_steps):
                 step_start = time.perf_counter()
                 accumulated_loss = 0.0
@@ -227,6 +229,8 @@ class _Loop(_TrainerState):
                     self._log_step(avg_loss, step_time)
 
                 last = self.global_step + 1 >= num_optimizer_steps
+                if last:  # trained whole: no memory stop takes the finished run from here
+                    self._stop_watchdog()
                 # Scored before the save, so the checkpoint keeps the score of its own weights;
                 # once a step (poros.train.evals.scores_at), and after the last step always.
                 if eval_dataloader is not None and (
@@ -274,23 +278,33 @@ class _Loop(_TrainerState):
 
         return metrics
 
-    def _start_watchdog(self) -> None:
+    def _start_watchdog(self, since: Any = None) -> None:
+        """``since``: the guard of the run's pass before this one."""
         if self.device.type == "mps":
-            from poros.metal.watchdog import Watchdog
+            from poros.metal.watchdog import Watchdog, has_checkpoint
 
-            self._watchdog = Watchdog(guard=self.config.memory_guard)
+            self._watchdog = Watchdog(guard=self.config.memory_guard, since=since,
+                                      saved=lambda: has_checkpoint(self))
 
     def _stop_watchdog(self) -> None:
         if self._watchdog is not None:
             self._watchdog.stop()
 
-    def _stop_if_out_of_memory(self) -> None:
-        """A step boundary on a Mac under critical pressure: keep the run, and stop it."""
+    def _stop_if_out_of_memory(self, save: bool = True) -> None:
+        """A step boundary on a Mac under critical pressure: keep the run, where it trained, and
+        stop it. ``save`` false inside a held-out pass, whose random state is not the run's."""
         if self._watchdog is not None and self._watchdog.fired.is_set():
             from poros.metal.watchdog import checkpoint_first, oom_error
 
-            checkpoint_first(self)
+            if save and self.history.losses:
+                checkpoint_first(self)
             raise oom_error(self, self._watchdog.why)
+
+    def _scoring_boundary(self) -> None:
+        """Between the rows (or, block-major, the blocks) of a pass that trains nothing, which may
+        last longer than the guard waits for a step: a live guard's stop is raised here."""
+        if self._watchdog is not None and self._watchdog.fired.is_set() and self._watchdog.live:
+            self._stop_if_out_of_memory(save=False)
 
     def _raise_if_mps_oom(self, exc: BaseException) -> None:
         if self.device.type == "mps":
@@ -538,6 +552,7 @@ class _Loop(_TrainerState):
             param for param in self.model.parameters() if param.requires_grad
         ]
         if not self.trainable_parameters:
+            self.refuse_table_adapters()  # where that is why
             raise RuntimeError(
                 "No trainable parameters found after adapter setup"
             )
@@ -778,7 +793,11 @@ class _Loop(_TrainerState):
         the training's alone."""
         start = time.perf_counter()
         seen = hashlib.sha256()  # which rows it scored, as it read them
-        said, rows = self._eval_pass(dataloader, caller="train", seen=seen)
+        try:
+            said, rows = self._eval_pass(dataloader, caller="train", seen=seen)
+        except PorosOOMError:
+            self._stop_if_out_of_memory()  # the guard's stop: what is trained is kept first
+            raise
         score = {**said, "rows": rows}
         self.history.evals.append({"step": step, **score,
                                    "eval_seconds": time.perf_counter() - start})
@@ -818,6 +837,7 @@ class _Loop(_TrainerState):
                     scoring.enter_context(self._block_major_scoring(
                         self._move_batch_to_device(b) for b in dataloader))
                 for batch in dataloader:
+                    self._scoring_boundary()
                     if seen is not None:  # each batch's tokens and labels, in order
                         for key in ("input_ids", "labels"):
                             if isinstance(batch.get(key), torch.Tensor):
@@ -832,8 +852,9 @@ class _Loop(_TrainerState):
                                 # training's head holds a chunk of rows' logits, never all of
                                 # them: so does its score, equal to the whole logits' to fp32
                                 # rounding (a GEMM of fewer rows may round a logit otherwise)
-                                loss, each = self._eval_loss_in_chunks(
-                                    hidden, labels, rows=row_losses is not None)
+                                score = (self._eval_loss_in_chunks if self.head.softcap_loss
+                                         == self.head.classic_cap() else self._eval_as_trained)
+                                loss, each = score(hidden, labels, rows=row_losses is not None)
                             else:
                                 logits = self._logits_from_hidden(hidden)
                                 loss = self._compute_loss(logits, labels)
@@ -887,6 +908,14 @@ class _Loop(_TrainerState):
             each = [float(self.head.loss(hidden[i:i + 1], labels[i:i + 1], normed=True))
                     for i in range(hidden.shape[0])]
         return loss, each
+
+    def _eval_as_trained(self, hidden: torch.Tensor, labels: torch.Tensor, *,
+                         rows: bool = False) -> Tuple[torch.Tensor, List[float]]:
+        """The held-out loss through training's own chunked head (Muse Glimmer's, bf16: no fp32
+        copy of it), ``rows``: each row's own mean loss too."""
+        each = [float(self.head.fused_dense_loss(hidden[b:b + 1], labels[b:b + 1]))
+                for b in range(labels.shape[0])] if rows else []
+        return self.head.fused_dense_loss(hidden, labels), each
 
     def _eval_loss_in_chunks(self, hidden: torch.Tensor, labels: torch.Tensor, *,
                              rows: bool = False) -> Tuple[torch.Tensor, List[float]]:

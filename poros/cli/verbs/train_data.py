@@ -23,7 +23,7 @@ from poros.core.dataset_spec import folder_files
 from poros.core.env import under_agent
 from poros.core.errors import PorosDataError
 from poros.core.refusal import Refusal
-from poros.data import AGENT_CAP, lines
+from poros.data import AGENT_CAP, decoded, lines
 from poros.preflight import data as preflight_data  # the row rules: MAX_ROWS, CHARS_PER_TOKEN
 
 if TYPE_CHECKING:
@@ -41,6 +41,7 @@ class Scan:
     seq_len: Optional[int]  # the 95th-percentile row, as a power of two in [256, 4096]
     p95_tokens: Optional[int] = None  # the same row, in tokens: what a Mac's table is read by
     chars: Sequence[int] = ()  # every row's length (``_weight``: characters, ASCII's), sorted
+    sides: Sequence[int] = ()  # the same for what one sequence of it holds (``_sizes``), sorted
 
     def kept(self, seq: int) -> float:
         """The share of rows that fit in ``seq`` tokens."""
@@ -50,6 +51,13 @@ class Scan:
     def longest_tokens(self) -> Optional[int]:
         """The longest row, in tokens (the same estimate as ``p95_tokens``); None with no rows."""
         return max(1, self.chars[-1] // preflight_data.CHARS_PER_TOKEN) if self.chars else None
+
+    @property
+    def longest_rows(self) -> Optional[tuple]:
+        """The longest rows, in tokens (as ``longest_tokens``; a pair's: its longer side), longest
+        first: as many as an update may take (gradient_accumulation_steps' ceiling)."""
+        rows = self.sides[-1024:]
+        return tuple(max(1, n // preflight_data.CHARS_PER_TOKEN) for n in reversed(rows)) or None
 
     @property
     def whole_len(self) -> Optional[int]:
@@ -90,16 +98,24 @@ def _text(row) -> int:
     return 0
 
 
-def _rows(path: Path) -> Iterator[int]:
+def _sizes(row) -> tuple[int, int]:
+    """A row's ``_text``, and that of the longest sequence it trains: all of it, but a pair's two
+    answers, each after the prompt, are two sequences."""
+    whole, pair = _text(row), isinstance(row, dict) and {"chosen", "rejected"} <= set(row)
+    return whole, whole - (min(_text(row["chosen"]), _text(row["rejected"])) if pair else 0)
+
+
+def _rows(path: Path) -> Iterator[tuple[int, int]]:
+    """Each row's ``_sizes``."""
     suffix = path.suffix.lower()
     if suffix == ".jsonl":
         with open(path, encoding="utf-8-sig", errors="replace") as f:
             for line in lines(f):
                 if line.strip():
                     try:
-                        yield _text(json.loads(line))
+                        yield _sizes(json.loads(line))
                     except ValueError:
-                        yield _weight(line)
+                        yield (_weight(line),) * 2
     elif suffix == ".json":
         cap = AGENT_CAP if under_agent() else MAX_JSON_BYTES
         with open(path, encoding="utf-8-sig", errors="replace") as f:
@@ -111,18 +127,33 @@ def _rows(path: Path) -> Iterator[int]:
         except ValueError:  # JSON Lines saved as .json
             for line in text.splitlines():
                 if line.strip():
-                    yield _text(json.loads(line))
+                    yield _sizes(json.loads(line))
             return
         if isinstance(data, dict):
             data = data.get("data", [data])
         if not isinstance(data, list):
             raise ValueError("not a list of rows")
         for row in data:
-            yield _text(row)
+            yield _sizes(row)
     elif suffix == ".csv":
         with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
             for row in csv.DictReader(lines(f)):  # the header names the columns: not a row
-                yield sum(_weight(str(cell or "")) for cell in row.values())
+                yield sum(_weight(str(cell or "")) for cell in row.values()), _sizes(row)[1]
+    elif suffix == ".txt":  # the engine's loop: each line a row
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for line in lines(f):
+                if line.strip():
+                    yield (_weight(line),) * 2
+    else:
+        raise ValueError("not counted here")
+
+
+def _parquet_rows(path: Path) -> int:
+    """The rows a .parquet holds, by its footer (what is in them is the trainer's to read). Raises
+    OSError or ValueError for a file that is cut or no .parquet."""
+    from pyarrow import parquet
+
+    return parquet.read_metadata(path).num_rows
 
 
 #: How many rows poros train tokenizes, at most, to prove a length: the first that reaches it
@@ -216,10 +247,14 @@ def scan(data: str, cwd: Path) -> Scan:
     if not files:
         return Scan(rows=None, seq_len=None)  # a Hub dataset: nothing to read here
     lengths: list[int] = []
+    sides: list[int] = []
     try:
+        if path.suffix.lower() == ".parquet":
+            return Scan(rows=_parquet_rows(path), seq_len=None)
         for f in files:
-            for n in _rows(f):
+            for n, side in _rows(f):
                 lengths.append(n)
+                sides.append(side)
                 if len(lengths) >= preflight_data.MAX_ROWS:
                     break
     except (OSError, ValueError, csv.Error):  # unreadable: rows unknown, never a partial count
@@ -229,7 +264,8 @@ def scan(data: str, cwd: Path) -> Scan:
     lengths.sort()
     p95 = lengths[min(len(lengths) - 1, math.ceil(0.95 * len(lengths)) - 1)]
     tokens = max(1, p95 // preflight_data.CHARS_PER_TOKEN)
-    return Scan(rows=len(lengths), seq_len=length_for(tokens), p95_tokens=tokens, chars=lengths)
+    return Scan(rows=len(lengths), seq_len=length_for(tokens), p95_tokens=tokens, chars=lengths,
+                sides=sorted(sides))
 
 
 def before_the_device(draft: "Draft", ctx: "Context") -> bool:
@@ -254,6 +290,25 @@ def refuse_stops(path: str) -> None:
     from poros.cli.verbs import data as data_verb
     from poros.preflight import data as preflight_data
 
+    if Path(path).suffix.lower() == ".parquet":  # the trainer's to read, but for tool calls
+        from pyarrow import parquet
+
+        try:
+            file = parquet.ParquetFile(path)
+            chats = [c.name for c in file.schema_arrow if c.name in (
+                "messages", "conversations", "conversation")
+                and re.search("tool_calls|json", str(c.type))]  # json: as datasets writes a chat
+            batches = file.iter_batches(1000, columns=chats) if chats else ()
+            for n, row in enumerate((row for b in batches for row in b.to_pylist()), 1):
+                turns = [decoded(t) for c in chats for t in decoded(row[c]) or ()]
+                if any(isinstance(t, dict) and decoded(t.get("tool_calls")) for t in turns):
+                    raise Refusal("E_DATASET", "Rows that stop a run", f"row {n} has tool_calls, "
+                                  "which do not train yet: write each call into its message's "
+                                  "content")
+        except (OSError, ValueError):
+            raise Refusal("E_DATASET", "Can't read it",
+                          f"{Path(path).name} is cut short, or is not a .parquet file") from None
+        return
     stops = preflight_data.stops(Path(path))
     if stops:
         more = f"; and {len(stops) - 3} more" if len(stops) > 3 else ""

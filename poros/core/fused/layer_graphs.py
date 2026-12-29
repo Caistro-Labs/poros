@@ -1,4 +1,5 @@
-"""Whole-layer CUDA graphs of a dense Qwen3.5 decoder layer under the fused compute.
+"""Whole-layer CUDA graphs of a dense Qwen3.5 or Muse Glimmer decoder layer under the fused
+compute.
 
 At rows of a few hundred tokens a Qwen3.5 decoder layer's forward and backward are short GPU work
 behind a long host: about 360 kernels for 8.8 ms of GPU time a forward and backward at one row
@@ -46,10 +47,17 @@ import torch.nn.functional as F
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from poros.core import graph_key
+from poros.core.fused import down_keep, frozen_keep
+
 logger = logging.getLogger(__name__)
 
 ENV = "POROS_LAYER_GRAPHS"
-LAYERS = ("Qwen3_5DecoderLayer",)
+LAYERS = ("Qwen3_5DecoderLayer", "MuseGlimmerTextDecoderLayer")
+#: Layers whose right-padded micro-batches run row by row through the graphs (``tag_rows``,
+#: ``_by_rows``). Muse Glimmer's run masked and eager: its rows through the graphs met an illegal
+#: memory access on an RTX 4090 (4 x 1 rows, blocks streamed), not yet found.
+ROW_LAYERS = ("Qwen3_5DecoderLayer",)
 CHUNK = 64
 #: rows x padded length above which a layer runs eagerly (its kernels, not their launches, set
 #: its time there: 4 rows of 285 tokens already run at the GPU's pace)
@@ -57,6 +65,7 @@ MAX_TOKENS = 1024
 #: forward instances a kind and shape may hold awaiting their backwards (a block's layers)
 INSTANCES = 4
 _ORIG = "_poros_lg_orig_forward"
+_NOPE = 1  # the width of a NoPE layer's stand-in rotary inputs
 _KWARGS = frozenset(("use_cache", "output_attentions", "cache_position", "position_ids"))
 
 
@@ -74,10 +83,25 @@ class _St:
     holds: Dict[Any, tuple] = {}  # device -> the linears whose weights the slab holds now
     side: Dict[Any, Any] = {}  # device -> (the graphs' one memory pool, capture stream)
     used: Dict[Any, int] = {}  # device -> bytes the captures and copies reserved
+    limit: Dict[int, int] = {}  # device index -> the most a run found room for (``limit``)
+    visit = 0  # the block visit under way (``visiting``); 0: none
+    visits = 0  # so far
     seq = 0  # captures so far: a graph's place in the pool's history
     pending: List["_Inst"] = []  # forwards replayed with grad, awaiting their backwards
     off: Optional[str] = None
     stats: Dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def visiting() -> Iterator[None]:
+    """A block's calls for an update's micro-batches, between which no parameter changes: a layer's
+    are copied for the first of them alone."""
+    _St.visits += 1
+    was, _St.visit = _St.visit, _St.visits
+    try:
+        yield
+    finally:
+        _St.visit = was
 
 
 def _count(key: str) -> None:
@@ -120,6 +144,13 @@ class _Kind:
         self.shapes: Dict[tuple, List["_Inst"]] = {}
         self.nograd: Dict[tuple, "_Inst"] = {}
         self.whole: Dict[tuple, "_Inst"] = {}  # forward and backward in one graph (_Whole)
+        # frozen_keep: what the layer may keep, and the buffers its no-grad graphs write it to and
+        # its whole graphs read it from (every shape's at their front)
+        self.marks = [frozen_keep.mark_of(o) for o in _owners(layer)]
+        self.buffers: List[torch.Tensor] = []
+        self.inputs: Dict[Tuple[str, int], torch.Tensor] = {}  # a no-grad or whole graph's
+        self.shaped: Dict[Tuple[int, int], List[torch.Tensor]] = {}  # ``statics``' by shape
+        self.visit: Any = None  # the block visit that filled ``copies`` (``_St.visit``)
 
     def views(self) -> List[torch.Tensor]:
         slab, out, at = self.slab, [], 0
@@ -129,20 +160,44 @@ class _Kind:
             at += n * k
         return out
 
+    def input(self, name: str, t: torch.Tensor) -> torch.Tensor:
+        """The static input ``name`` of a graph nothing of which outlives its replay (a no-grad
+        forward, a whole layer), like ``t`` ([rows, length, width]) and holding its values: every
+        such graph's is the front of one buffer."""
+        key = (name, t.shape[2])
+        buf = self.inputs.get(key)
+        if buf is None or buf.numel() < t.numel():
+            buf = self.inputs[key] = t.new_empty(max(t.numel(), MAX_TOKENS * t.shape[2]))
+        return buf[:t.numel()].view(t.shape).copy_(t.detach())
+
+    def statics(self, rows: int, length: int) -> List[torch.Tensor]:
+        """The kept values' static tensors ([rows, length, width] each)."""
+        if not self.buffers:
+            self.buffers = [torch.empty(MAX_TOKENS, m.width, dtype=m.dtype, device=self.slab.device)
+                            for m in self.marks]
+        found = self.shaped.get((rows, length))
+        if found is None:
+            found = self.shaped[(rows, length)] = [t[:rows * length].view(rows, length, -1)
+                                                  for t in self.buffers]
+        return found
+
     def load(self, params: List[torch.Tensor], lins: List[nn.Module],
              device: torch.device) -> None:
         """Copy a layer's tensors into the copies and dequantize its weights into the slab,
         unless the slab holds them already (the same layer's last load: its NF4 weights are
         frozen, so the same bytes; a block of one layer replays it G times in a row)."""
-        torch._foreach_copy_(self.copies, [p.detach() for p in params])
         key = tuple(id(m) for m in lins)
+        if not _St.visit or self.visit != (_St.visit, key):  # else its last call was this layer
+            torch._foreach_copy_(self.copies, [p.detach() for p in params])
+            self.visit = (_St.visit, key)
         if _St.holds.get(device) == key and self.slab is _St.slab.get(device):
             _count("slab kept")
             return
         _St.holds.pop(device, None)
         for m, out in zip(lins, self.views()):
             _dequant_into(m.base_layer.weight, out)
-        _St.holds[device] = key
+        if self.slab is _St.slab.get(device):  # not an older one, which a backward that waited
+            _St.holds[device] = key  # through ``clear`` still reads: the next slab holds nothing
 
 
 def _dequant_into(weight: torch.Tensor, out: torch.Tensor) -> None:
@@ -174,6 +229,7 @@ class _Inst:
 
     def __init__(self) -> None:
         self.token: Optional[weakref.ref] = None
+        self.down = self.down_in = self.reads = None  # down_keep: kept, static input, to read
         _St.seq += 1
         self.seq = _St.seq
 
@@ -187,8 +243,26 @@ def _last_pending() -> int:
     return max((i.seq for i in _St.pending), default=0)
 
 
-def budget(device: torch.device) -> int:
+def budget_share(device: torch.device) -> int:
     return int(BUDGET_SHARE * torch.cuda.get_device_properties(device).total_memory)
+
+
+def budget(device: torch.device) -> int:
+    share = budget_share(device)
+    return min(share, _St.limit.get(torch.device(device).index or 0, share))
+
+
+def limit(device: Any, nbytes: int) -> None:
+    """The graphs' budget on ``device`` is at most ``nbytes``: what a run has beside what it needs
+    (poros.train.compute). A layer without a graph computes the replay's values bit for bit
+    (``_padded_eager``), so how many there are changes the time an update takes, never a value."""
+    _St.limit[torch.device(device).index or 0] = int(nbytes)
+
+
+def left(device: Any) -> int:
+    """Bytes of the budget no capture or copy has taken yet (0 where the graphs are off)."""
+    at = torch.device(device).index or 0
+    return max(0, held_back(device) - sum(n for d, n in _St.used.items() if (d.index or 0) == at))
 
 
 def held_back(device: Any) -> int:
@@ -241,18 +315,25 @@ def _side(device: torch.device) -> Tuple[Any, Any]:
 def _unused(layer: nn.Module) -> bool:
     """Whether ``layer`` runs inside ``fused.output_unused`` (its output only roots a gradient)."""
     mlp = getattr(layer, "mlp", None)
-    return mlp is not None and bool(mlp.__dict__.get("_poros_output_unused", False))
+    return any(m is not None and m.__dict__.get("_poros_output_unused", False)
+               for m in (layer, mlp))
+
+
+def _pe(cos: torch.Tensor, sin: torch.Tensor) -> Any:
+    """What the layer is handed for a graph's ``cos`` and ``sin``: a NoPE layer (``_NOPE`` wide
+    stand-ins) takes none."""
+    return None if cos.shape[2] == _NOPE else (cos, sin)
 
 
 def _call(layer: nn.Module, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     # a graph serves every call of its shape: captured with the MLP's down GEMM even inside
     # ``fused.output_unused`` (which changes only an output no gradient reads)
     mlp = getattr(layer, "mlp", None)
-    unused = _unused(layer)
+    unused = _unused(mlp) if mlp is not None else False
     if unused:
         mlp._poros_output_unused = False
     try:
-        out = getattr(layer, _ORIG)(x, position_embeddings=(cos, sin), attention_mask=None)
+        out = getattr(layer, _ORIG)(x, position_embeddings=_pe(cos, sin), attention_mask=None)
     finally:
         if unused:
             mlp._poros_output_unused = True
@@ -277,31 +358,52 @@ def _stale_streams_ok() -> Iterator[None]:
         put(was)
 
 
+def _unowned(t: torch.Tensor) -> torch.Tensor:
+    """``t``, a graph's output, without its hold on the graphs' pool: a later capture may work in
+    its memory, since a replay's caller copies the output before anything else replays."""
+    make = getattr(torch._C, "_construct_storage_from_data_pointer", None)
+    if make is None:  # this torch has none: each length keeps its outputs
+        return t
+    storage = t.untyped_storage()
+    alias = make(storage.data_ptr(), t.device, storage.nbytes())
+    return torch.empty(0, dtype=t.dtype, device=t.device).set_(
+        alias, t.storage_offset(), t.shape, t.stride())
+
+
 def _capture(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ...],
-             grad: bool) -> _Inst:
+             grad: bool, down: Optional[torch.Tensor] = None) -> _Inst:
     """A graph of ``layer``'s forward (and backward, ``grad``) on padded ``inputs``
-    (x, cos, sin), warmed up first as torch's capture asks."""
+    (x, cos, sin), warmed up first as torch's capture asks. Without ``grad`` it writes what may
+    be kept (``frozen_keep``) to the kind's statics, and its MLP's down output, where that alone
+    is kept (``down_keep``), is the graph's ``down``; with ``down`` (a kept one, for its shape) the
+    MLP reads a static copy of it (``down_in``) instead of its GEMM."""
     device = inputs[0].device
     pool, side = _side(device)
     r0, a0 = torch.cuda.memory_reserved(device), torch.cuda.memory_allocated(device)
     inst = _Inst()
+    _count("capture")
     kind.load(layer._poros_lg_params, kind.lins_of(layer), device)  # warm up on real values
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side), _swapped(layer, kind, device), _stale_streams_ok():
-        x, cos, sin = (t.detach().clone() for t in inputs)
+        x, cos, sin = (t.detach().clone() if grad else kind.input(name, t)
+                       for name, t in zip(("x", "cos", "sin"), inputs))
         inst.x, inst.cos, inst.sin = x, cos, sin
+        inst.down_in = None if down is None else torch.empty_like(down)
         params = [p for _, p in layer.named_parameters() if not _is_4bit(p)]
         train = [params[i] for i in kind.train]
         if grad:
             x.requires_grad_(True)
+            reads = [inst.down_in] if down is not None else []
             with torch.enable_grad():
                 for _ in range(2):
-                    out = _call(layer, x, cos, sin)
+                    with down_keep.capturing(list(reads)):
+                        out = _call(layer, x, cos, sin)
                     torch.autograd.grad(out, [x, *train], torch.ones_like(out))
                 del out
                 inst.fwd = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(inst.fwd, pool=pool, stream=side,
-                                      capture_error_mode="thread_local"):
+                                      capture_error_mode="thread_local"), \
+                        down_keep.capturing(list(reads)):
                     inst.out = _call(layer, x, cos, sin)
                 inst.gout = torch.zeros_like(inst.out)
                 inst.bwd = torch.cuda.CUDAGraph()
@@ -310,13 +412,18 @@ def _capture(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ...],
                     inst.grads = torch.autograd.grad(inst.out, [x, *train], inst.gout,
                                                      retain_graph=True)
         else:
-            with torch.no_grad():
+            with torch.no_grad(), frozen_keep.capturing(True, _owners(layer),
+                                                           _static_of(kind, x)):
                 for _ in range(2):
-                    _call(layer, x, cos, sin)
+                    with down_keep.capturing([]):
+                        _call(layer, x, cos, sin)
                 inst.fwd = torch.cuda.CUDAGraph()
+                rec: List[torch.Tensor] = []
                 with torch.cuda.graph(inst.fwd, pool=pool, stream=side,
-                                      capture_error_mode="thread_local"):
+                                      capture_error_mode="thread_local"), \
+                        down_keep.capturing(rec):
                     inst.out = _call(layer, x, cos, sin)
+                inst.out, inst.down = _unowned(inst.out), rec[0] if rec else None
     torch.cuda.current_stream().wait_stream(side)
     # what stays: the pool's growth, or what the graphs hold from the general cache (their
     # inputs and outputs, saved state), whichever is more
@@ -325,29 +432,43 @@ def _capture(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ...],
     return inst
 
 
-def _capture_whole(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ...]) -> _Inst:
+def _static_of(kind: _Kind, x: torch.Tensor, has: Optional[Tuple[bool, ...]] = None
+               ) -> List[Optional[torch.Tensor]]:
+    """``frozen_keep.capturing``'s tensors for a graph on ``x``: the kind's statics, zeroed (a
+    warm-up reads finite values), all of them or those ``has`` names."""
+    if not kind.marks or (has is not None and not any(has)):
+        return []
+    return [t.zero_().view(-1, t.shape[2]) if has is None or has[j] else None
+            for j, t in enumerate(kind.statics(*x.shape[:2]))]
+
+
+def _capture_whole(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ...],
+                   has: Tuple[bool, ...] = ()) -> _Inst:
     """One graph of ``layer``'s forward and backward on padded ``inputs`` (x, cos, sin) with the
     grad of its output a static input, inside ``fused.output_unused`` (the MLP's down GEMM
     skipped: no gradient reads the output). Nothing it computes outlives a replay but its
-    gradients, so its working memory is the shared pool's for every graph captured later."""
+    gradients, so its working memory is the shared pool's for every graph captured later. The
+    kept values ``has`` names it reads from the kind's statics (``frozen_keep``)."""
     device = inputs[0].device
     pool, side = _side(device)
     r0, a0 = torch.cuda.memory_reserved(device), torch.cuda.memory_allocated(device)
     inst = _Inst()
+    _count("capture")
     kind.load(layer._poros_lg_params, kind.lins_of(layer), device)
     side.wait_stream(torch.cuda.current_stream())
     orig = getattr(layer, _ORIG)
     with torch.cuda.stream(side), _swapped(layer, kind, device), torch.enable_grad(), \
-            _stale_streams_ok():
-        x, cos, sin = (t.detach().clone() for t in inputs)
+            _stale_streams_ok(), \
+            frozen_keep.capturing(False, _owners(layer), _static_of(kind, inputs[0], has)):
+        x, cos, sin = (kind.input(name, t) for name, t in zip(("x", "cos", "sin"), inputs))
         inst.x, inst.cos, inst.sin = x, cos, sin
         x.requires_grad_(True)
         params = [p for _, p in layer.named_parameters() if not _is_4bit(p)]
         train = [params[i] for i in kind.train]
-        inst.gout = torch.zeros_like(x)
+        inst.gout = kind.input("gout", torch.zeros_like(x))
 
         def run() -> Tuple[torch.Tensor, ...]:
-            out = orig(x, position_embeddings=(cos, sin), attention_mask=None)
+            out = orig(x, position_embeddings=_pe(cos, sin), attention_mask=None)
             out = out[0] if isinstance(out, tuple) else out
             return torch.autograd.grad(out, [x, *train], inst.gout)
 
@@ -356,6 +477,7 @@ def _capture_whole(layer: nn.Module, kind: _Kind, inputs: Tuple[torch.Tensor, ..
         inst.fwd = torch.cuda.CUDAGraph()
         with torch.cuda.graph(inst.fwd, pool=pool, stream=side, capture_error_mode="thread_local"):
             inst.grads = run()
+        inst.grads = tuple(_unowned(g) for g in inst.grads)
     torch.cuda.current_stream().wait_stream(side)
     _St.used[device] = _St.used.get(device, 0) + max(
         torch.cuda.memory_reserved(device) - r0, torch.cuda.memory_allocated(device) - a0, 0)
@@ -366,13 +488,15 @@ class _Whole(torch.autograd.Function):
     """A recomputed layer whose output only roots the gradient (``fused.output_unused``): the
     forward returns zeros and the backward replays the layer's forward and backward at once
     (``_capture_whole``), or, where it may not replay (a forward captured after it awaits its
-    backward), runs them eagerly on the padded input: the same values bit for bit."""
+    backward), runs them eagerly (``_padded_eager``): the same values bit for bit."""
 
     @staticmethod
-    def forward(ctx: Any, inst: _Inst, layer: nn.Module, kind: _Kind, n: int,
+    def forward(ctx: Any, inst: _Inst, layer: nn.Module, kind: _Kind,
+                kept: List[Optional[torch.Tensor]],
                 x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 *params: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         ctx.inst, ctx.layer, ctx.kind, ctx.params = inst, layer, kind, params
+        ctx.kept = kept  # the forward pass's values (frozen_keep)
         ctx.save_for_backward(x, cos, sin)
         return x.new_zeros(x.shape)
 
@@ -385,25 +509,22 @@ class _Whole(torch.autograd.Function):
         train = [ctx.params[i] for i in kind.train]
         if _last_pending() > inst.seq:
             _count("eager:whole after a later forward")
-            L = inst.x.shape[1]
-            xp, cp, sp = _padded(x, cos, sin, L)
-            xp = xp.detach().requires_grad_(True)
+            ctx.kept = []  # a graph's (frozen_keep): this route computes its own
+            x = x.detach().requires_grad_(True)
             with torch.enable_grad():
-                out = getattr(layer, _ORIG)(xp, position_embeddings=(cp, sp), attention_mask=None)
-                out = out[0] if isinstance(out, tuple) else out
-                gout = torch.zeros_like(out)
-                gout[:, :S].copy_(grad)
-                got = torch.autograd.grad(out, [xp, *train], gout, allow_unused=True)
-            gx, gts = got[0][:, :S], list(got[1:])
+                out = _padded_eager(layer, x, _pe(cos, sin), {})
+                got = torch.autograd.grad(out[0] if isinstance(out, tuple) else out, [x, *train],
+                                          grad, allow_unused=True)
+            gx, gts = got[0], list(got[1:])
         else:
             kind.load(list(ctx.params), kind.lins_of(layer), grad.device)
-            _fill(inst, x, cos, sin)
-            inst.gout[:, :S].copy_(grad)
-            if inst.gout.shape[1] > S:
-                inst.gout[:, S:].zero_()
+            kept = [(static, t.view(x.shape[0], -1, t.shape[1])) for static, t in zip(
+                kind.statics(*inst.x.shape[:2]) if any(t is not None for t in ctx.kept) else (),
+                ctx.kept) if t is not None]
+            _fill(inst, x, cos, sin, (inst.gout, grad), *kept)
+            ctx.kept = kept = []
             inst.fwd.replay()
-            gx = inst.grads[0][:, :S].clone()
-            gts = [g.clone() for g in inst.grads[1:]]
+            gx, *gts = _copies([inst.grads[0][:, :S], *inst.grads[1:]])
         gp: List[Optional[torch.Tensor]] = [None] * len(ctx.params)
         for j, i in enumerate(kind.train):
             if ctx.needs_input_grad[7 + i]:
@@ -411,12 +532,23 @@ class _Whole(torch.autograd.Function):
         return (None, None, None, None, gx if ctx.needs_input_grad[4] else None, None, None, *gp)
 
 
-def _fill(inst: _Inst, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
-    S = x.shape[1]
-    for static, t in ((inst.x, x), (inst.cos, cos), (inst.sin, sin)):
-        static[:, :S].copy_(t)
-        if static.shape[1] > S:
-            static[:, S:].zero_()
+def _fill(inst: _Inst, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+          *more: Tuple[torch.Tensor, torch.Tensor]) -> None:
+    """A replay's inputs (and ``more``, (static, tensor) pairs): each [rows, S, ...] into its
+    static, zeros after it."""
+    rotary = () if cos.shape[2] == _NOPE else ((inst.cos, cos), (inst.sin, sin))
+    pairs = ((inst.x, x), *rotary, *more)
+    frozen_keep.copy_all([(static[:, :t.shape[1]], t) for static, t in pairs])
+    tails = [static[:, t.shape[1]:] for static, t in pairs if static.shape[1] > t.shape[1]]
+    if tails:
+        torch._foreach_zero_(tails)
+
+
+def _copies(tensors: List[torch.Tensor]) -> List[torch.Tensor]:
+    """Copies of a replay's outputs, which the next replay writes over."""
+    out = [torch.empty_like(t, memory_format=torch.contiguous_format) for t in tensors]
+    frozen_keep.copy_all(list(zip(out, tensors)))
+    return out
 
 
 class _Replay(torch.autograd.Function):
@@ -426,6 +558,9 @@ class _Replay(torch.autograd.Function):
                 *params: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         kind.load(list(params), lins, x.device)
         _fill(inst, x, cos, sin)
+        if inst.down_in is not None:
+            inst.down_in.copy_(inst.reads)
+        inst.reads = None
         inst.fwd.replay()
         ctx.inst, ctx.kind, ctx.lins, ctx.params, ctx.S = inst, kind, lins, params, x.shape[1]
         ctx.token = token = _Token()
@@ -484,13 +619,34 @@ def _why_not(layer: nn.Module, x: torch.Tensor, pe: Any, mask: Any, past: Any,
     return None
 
 
+def _arithmetic(layer: nn.Module) -> tuple:
+    """What chooses the kernels of ``layer``'s call and may change after its model is built, or
+    between two runs of a process (``poros.core.graph_key``): torch's switches, attn32's products
+    (precision), pinned frozen GEMMs, the full attention's implementation, and the linear
+    attention's rule with its own products."""
+    from poros.core.fused import attn32
+
+    mods = layer._modules
+    attn, gdn = mods.get("self_attn"), mods.get("linear_attn")
+    rule = None if gdn is None else gdn.__dict__.get("_poros_linear_attn")
+    if rule is not None:  # installed: its module is loaded (the reference's run never loads it)
+        from poros.core import linear_attention
+
+        rule = (*rule, linear_attention._ONE[0])
+    return (*graph_key.process(), attn32.PRODUCTS[0], layer.__dict__.get("_poros_fixed", False),
+            layer.__dict__.get("_poros_two_passes", False),
+            getattr(getattr(attn, "config", None), "_attn_implementation", None), rule)
+
+
 def _kind(layer: nn.Module, device: torch.device, make: bool = True) -> Any:
     """The kind whose graphs serve ``layer`` (None: none may). ``make=False``: whether one may,
     nothing allocated (its key where none exists yet)."""
     from poros.core import fused
 
-    kind = layer.__dict__.get("_poros_lg_kind")
-    if kind is not None and kind.alive:
+    arithmetic = _arithmetic(layer)
+    ref = layer.__dict__.get("_poros_lg_kind")  # weak: clear() then frees the kind and its slab
+    kind = ref() if ref is not None else None  # once no forward awaits its backward
+    if kind is not None and kind.alive and kind.arithmetic == arithmetic:
         return kind
     lins = [m for m in layer.modules() if fused._static_ok(m)]
     if not lins or any(fused._adapter(m) is None or m.base_layer.compute_dtype != torch.bfloat16
@@ -501,9 +657,10 @@ def _kind(layer: nn.Module, device: torch.device, make: bool = True) -> Any:
     ls = [Lin(m, m.active_adapters[0]) for m in lins]
     if any(lin.p > 0.0 for lin in ls):
         return None
-    key = (type(layer).__name__, getattr(layer, "block_type", None), device,
+    key = (type(layer).__name__, getattr(layer, "block_type", None), device, arithmetic,
            tuple((n, tuple(p.shape), p.dtype, p.requires_grad)
                  for n, p in layer.named_parameters() if not _is_4bit(p)),
+           graph_key.settings(layer),
            tuple((tuple(m.base_layer.weight.quant_state.shape), lin.s, lin.r)
                  for m, lin in zip(lins, ls)))
     kind = _St.kinds.get(key)
@@ -511,19 +668,42 @@ def _kind(layer: nn.Module, device: torch.device, make: bool = True) -> Any:
         if not make:
             return key
         kind = _St.kinds[key] = _Kind(layer, device)
-    layer._poros_lg_kind = kind
+        kind.arithmetic = arithmetic
+    layer._poros_lg_kind = weakref.ref(kind)
     layer._poros_lg_params = [p for _, p in layer.named_parameters() if not _is_4bit(p)]
     return kind
 
 
 #: a mask's attribute ``tag_rows`` sets: its micro-batch's row lengths (right padding)
 _ROWS = "_poros_lg_rows"
+#: a 2-D padding mask's (and so its layer masks') attribute: its rows are one-row micro-batches
+#: run as one (``poros.train.block_major._pack``)
+MICRO_BATCHES = "_poros_lg_micro_batches"
+
+
+def one_row_length(layer: nn.Module, n: int) -> int:
+    """The tokens a one-row micro-batch of ``n`` tokens runs ``layer`` at: whole 64-token chunks
+    where its graphs serve it (or ``_padded_eager``, their values; a NoPE layer's too), else
+    ``n``."""
+    L = -(-n // CHUNK) * CHUNK
+    return L if (_ORIG in vars(layer) and L <= MAX_TOKENS and _kind(
+        layer, next(layer.parameters()).device, make=False) is not None) else n
 
 
 def installed_in(module: nn.Module) -> bool:
     """Whether ``module``'s decoder layers run through the graphs (``install``)."""
     layers = getattr(module, "layers", None)
     return bool(layers) and _ORIG in vars(layers[0])
+
+
+def takes_rows(backbone: nn.Module) -> bool:
+    """Whether ``backbone``'s layers get their micro-batches' row lengths (``tag_rows``): through
+    the graphs, and causal where SDPA takes no mask as causal (eager would not)."""
+    from poros.core.fused import attention
+
+    return (enabled() and installed_in(backbone)
+            and getattr(getattr(backbone, "config", None), "_attn_implementation", None)
+            in ("sdpa", attention.LONG_NAME))
 
 
 def tag_rows(masks: Any, attention_mask: Optional[torch.Tensor]) -> None:
@@ -542,8 +722,30 @@ def tag_rows(masks: Any, attention_mask: Optional[torch.Tensor]) -> None:
     if int(n.min()) < 1 or not torch.equal(m, torch.arange(m.shape[1])[None, :] < n[:, None]):
         return
     rows = tuple(int(v) for v in n)
+    one = bool(getattr(attention_mask, MICRO_BATCHES, False))
     for t in tensors:
         setattr(t, _ROWS, rows)
+        setattr(t, MICRO_BATCHES, one)
+
+
+def tag_whole(mask: Any, rows: int, length: int) -> None:
+    """Mark a layer mask as one over ``rows`` whole rows of ``length`` (no padding)."""
+    if isinstance(mask, torch.Tensor):
+        setattr(mask, _ROWS, (length,) * rows)
+
+
+def tokens(shape: Any, masks: Any) -> Tuple[int, int]:
+    """The rows a layer runs a micro-batch of ``shape`` (rows, length, ...) at, its ``masks`` as the
+    layer receives them (None: not known, or none): its tokens (a right-padded one's rows' own,
+    ``tag_rows``), and those with the graphs' padding."""
+    B, S = shape[:2]
+    for mask in masks.values() if isinstance(masks, dict) else (masks,):
+        rows = getattr(mask, _ROWS, None)
+        if rows:  # run packed
+            return sum(rows), sum(rows)
+    L = -(-S // CHUNK) * CHUNK
+    padded = B * L if B * L <= MAX_TOKENS else B * S
+    return (S if B == 1 else padded), padded
 
 
 def _by_rows(layer: nn.Module, x: torch.Tensor, pe: Any, rows: Tuple[int, ...],
@@ -576,14 +778,28 @@ def _forward(self: nn.Module, hidden_states: torch.Tensor,
              position_embeddings: Any = None, attention_mask: Any = None,
              past_key_values: Any = None, **kwargs: Any) -> torch.Tensor:
     rows = getattr(attention_mask, _ROWS, None) if attention_mask is not None else None
-    if (rows is not None and past_key_values is None and hidden_states.dim() == 3
+    if (rows is not None and type(self).__name__ in ROW_LAYERS and past_key_values is None
+            and hidden_states.dim() == 3
             and len(rows) == hidden_states.shape[0] and max(rows) <= hidden_states.shape[1]
             and isinstance(position_embeddings, tuple) and len(position_embeddings) == 2
             and not _drops(self)):
         return _by_rows(self, hidden_states, position_embeddings, rows, kwargs)
     why = _why_not(self, hidden_states, position_embeddings, attention_mask, past_key_values,
                    kwargs)
-    if why is None and _kind(self, hidden_states.device, make=False) is None:
+    rotary = position_embeddings
+    if why == "rotary" and position_embeddings is None and _nope_padded(self, hidden_states,
+                                                                        attention_mask, kwargs):
+        # a NoPE layer (no rotary: Muse Glimmer's full-attention layers): graphed with stand-ins
+        # where its two passes are its own (fused.two_passes), but for the few rows bitsandbytes'
+        # own kernel multiplies on every path; else it runs padded as a graphed one does, so every
+        # layer's calls are whole chunks of rows
+        L = -(-hidden_states.shape[1] // CHUNK) * CHUNK
+        if not self.__dict__.get("_poros_two_passes") or _own_kernel(
+                self, hidden_states.shape[0] * L):
+            return _padded_eager(self, hidden_states, None, kwargs)
+        rotary, why = (hidden_states[:1, :, :_NOPE].detach(),) * 2, None
+    found = _kind(self, hidden_states.device, make=False) if why is None else None
+    if why is None and found is None:
         why = "layer"
     if why is not None:
         _eager(why)
@@ -599,10 +815,13 @@ def _forward(self: nn.Module, hidden_states: torch.Tensor,
         if _St.off is None:
             _eager("saved-tensor hooks")
         return _padded_eager(self, hidden_states, position_embeddings, kwargs)
+    if not isinstance(found, _Kind) and not _room(hidden_states.device):
+        _eager("budget")  # no room for a first graph: none of its slab or copies either
+        return _padded_eager(self, hidden_states, position_embeddings, kwargs)
     kind = _kind(self, hidden_states.device)
     assert kind is not None
     x = hidden_states
-    cos, sin = position_embeddings
+    cos, sin = rotary
     B, S = int(x.shape[0]), int(x.shape[1])
     L = -(-S // CHUNK) * CHUNK
     shape = (B, L, int(cos.shape[0]), int(cos.shape[2]), self.training)
@@ -622,24 +841,33 @@ def _forward(self: nn.Module, hidden_states: torch.Tensor,
             _fill(inst, x, cos, sin)
             inst.fwd.replay()
             _count("replay")
+            if kind.marks:
+                frozen_keep.offer(_owners(self), lambda: kind.statics(B, L), S)
+            if inst.down is not None:
+                down_keep.offer(self.mlp, inst.down)
             return inst.out[:, :S].clone()
         if _unused(self):  # the output only roots the gradient: one graph for both passes
-            inst = kind.whole.get(shape)
+            kept = frozen_keep.replays(_owners(self))
+            has = tuple(t is not None for t in kept)
+            inst = kind.whole.get((*shape, has))
             if inst is None:
                 if not _room(x.device):
                     _eager("budget")
                     return _padded_eager(self, x, position_embeddings, kwargs)
-                inst = kind.whole[shape] = _capture_whole(self, kind, _padded(x, cos, sin, L))
+                inst = kind.whole[(*shape, has)] = _capture_whole(
+                    self, kind, _padded(x, cos, sin, L), has)
             _count("whole")
-            return _Whole.apply(inst, self, kind, len(params), x, cos, sin, *params)
-        insts = kind.shapes.setdefault(shape, [])
+            return _Whole.apply(inst, self, kind, kept, x, cos, sin, *params)
+        down = down_keep.taking(self.mlp, B * L) if hasattr(self, "mlp") else None
+        insts = kind.shapes.setdefault((*shape, down is not None), [])
         # a free instance captured after every forward awaiting its backward
         inst = next((i for i in insts if not i.busy() and i.seq > last), None)
         if inst is None:
             if sum(i.busy() for i in insts) >= INSTANCES or not _room(x.device):
                 _eager("instances" if sum(i.busy() for i in insts) >= INSTANCES else "budget")
-                return _padded_eager(self, x, position_embeddings, kwargs)
-            inst = _capture(self, kind, _padded(x, cos, sin, L), True)
+                with down_keep.capturing([down] if down is not None else []):
+                    return _padded_eager(self, x, position_embeddings, kwargs)
+            inst = _capture(self, kind, _padded(x, cos, sin, L), True, down)
             insts[:] = [i for i in insts if i.busy()] + [inst]  # the stale free ones dropped
     except torch.OutOfMemoryError:
         _St.off = "capture out of memory"
@@ -652,6 +880,7 @@ def _forward(self: nn.Module, hidden_states: torch.Tensor,
         logger.info("layer graphs off: %s", exc)
         return _padded_eager(self, x, position_embeddings, kwargs)
     _count("replay")
+    inst.reads = down
     return _Replay.apply(inst, kind, kind.lins_of(self), len(params), x, cos, sin, *params)
 
 
@@ -659,15 +888,48 @@ def _padded_eager(layer: nn.Module, x: torch.Tensor, pe: Any, kwargs: Dict[str, 
                   ) -> torch.Tensor:
     """A call a graph would serve, run eagerly on its input padded as a graph's (zeros to whole
     64-token chunks): a replay's values bit for bit, so whether a call replays (the budget, the
-    instances free, a capture's memory: all placement-dependent) never changes a value."""
-    cos, sin = pe
+    instances free, a capture's memory: all placement-dependent) never changes a value. ``pe``
+    None: a NoPE layer's call (``_nope_padded``), which no graph serves and runs as it is."""
+    from poros.core.fused.lora import like_a_graph
+
     S = x.shape[1]
     L = -(-S // CHUNK) * CHUNK
+    if L > S:
+        pad = (0, 0, 0, L - S)
+        x, pe = F.pad(x, pad), None if pe is None else (F.pad(pe[0], pad), F.pad(pe[1], pad))
+    with contextlib.nullcontext() if pe is None else like_a_graph():
+        out = getattr(layer, _ORIG)(x, position_embeddings=pe, attention_mask=None, **kwargs)
     if L == S:
-        return getattr(layer, _ORIG)(x, position_embeddings=pe, attention_mask=None, **kwargs)
-    xp, cp, sp = (F.pad(t, (0, 0, 0, L - S)) for t in (x, cos, sin))
-    out = getattr(layer, _ORIG)(xp, position_embeddings=(cp, sp), attention_mask=None, **kwargs)
+        return out
     return (out[0] if isinstance(out, tuple) else out)[:, :S]
+
+
+def _nope_padded(layer: nn.Module, x: torch.Tensor, mask: Any, kwargs: Dict[str, Any]) -> bool:
+    """Whether a call with no rotary runs padded (``_padded_eager``): a Muse Glimmer NoPE layer
+    whose call passes every other check a graphed call does."""
+    return (type(layer).__name__ == "MuseGlimmerTextDecoderLayer"
+            and _why_not(layer, x, (x[:1, :, :1], x[:1, :, :1]), mask, None, kwargs) is None
+            and _kind(layer, x.device, make=False) is not None)
+
+
+def _own_kernel(layer: nn.Module, rows: int) -> bool:
+    """Whether a linear of ``layer`` takes bitsandbytes' 4-bit kernel at ``rows`` rows, asked once
+    a count (``nf4_cache.own_kernel``)."""
+    from poros.core.nf4_cache import own_kernel
+
+    known = layer.__dict__.setdefault("_poros_lg_own", {})
+    if rows not in known:
+        known[rows] = any(own_kernel(m.base_layer, rows) for m in _lins_of(None, layer))
+    return known[rows]
+
+
+def _owners(layer: nn.Module) -> List[frozen_keep.Owner]:
+    """The values ``layer`` may keep (``frozen_keep.owners``), found once."""
+    found = layer.__dict__.get("_poros_lg_owners")
+    if found is None:
+        found = layer._poros_lg_owners = (frozen_keep.owners(layer) if frozen_keep.enabled()
+                                          else [])
+    return found
 
 
 def _room(device: torch.device) -> bool:
@@ -719,8 +981,16 @@ def uninstall(model: nn.Module) -> None:
                 del mod.forward
             else:  # the forward it replaced (the fused compute's layer forward)
                 mod.forward = orig
-        for attr in ("_poros_lg_kind", "_poros_lg_params", "_poros_lg_lins"):
+        for attr in ("_poros_lg_kind", "_poros_lg_params", "_poros_lg_lins",
+                     "_poros_lg_owners", "_poros_lg_own"):
             mod.__dict__.pop(attr, None)
+
+
+def clear_held_out() -> None:
+    """``clear`` where only passes without gradients (a held-out score) captured any: once after
+    such a pass, and never the graphs an update trained from."""
+    if _St.kinds and not any(any(k.shapes.values()) or k.whole for k in _St.kinds.values()):
+        clear()
 
 
 def clear() -> None:

@@ -9,8 +9,8 @@ poros train qwen2.5-0.5b-instruct --data chats.jsonl
 ## How it works
 
 Poros trains LoRA adapters on a frozen 4-bit (NF4) base, streamed to the GPU a block of layers at
-a time. `block_size` defaults to 4 layers, or 1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models
-with rows up to 2,048 tokens on an NVIDIA GPU. The backward pass recomputes each block; Poros
+a time. `block_size` defaults to 4 layers, or 1 on a Mac and, on an NVIDIA GPU, on Muse Glimmer and
+on dense Qwen3.5, 3.6, and 3.8 models with rows up to 2,048 tokens. The backward pass recomputes each block; Poros
 restores the random state saved before it, so dropout draws the same masks both times.
 [Streaming and memory](streaming.md) explains where the base waits and which settings to pick.
 
@@ -28,8 +28,8 @@ restores the random state saved before it, so dropout draws the same masks both 
 | SimPO | pairs; no reference model | 5e-6 | 1 | 2.0 |
 
 Under `poros train` every objective also trains at NF4, rank 16, alpha 32, no dropout, and 8
-micro-batches of one row a step. Block size is 4, or 1 on dense Qwen3.5, 3.6, and 3.8 models at
-up to 2,048 tokens on an NVIDIA GPU. A flag or `key=value` you give wins, such as `dpo_beta=0.2` or
+micro-batches of one row a step. Block size is 4, or, on an NVIDIA GPU, 1 on Muse Glimmer and on
+dense Qwen3.5, 3.6, and 3.8 models at up to 2,048 tokens. A flag or `key=value` you give wins, such as `dpo_beta=0.2` or
 `learning_rate=1e-4`. On a Mac every objective trains one row a step at block 1, and SFT at lr
 2e-5. In Python each objective is a loop, `poros.recipes.<name>.main`, at the settings you create
 the run with ([Python API](api.md#porosrecipes)).
@@ -63,6 +63,9 @@ a file of held-out rows you give it (`--eval FILE`, `eval_dataset`), at the same
 `eval_steps`. For held-out rows of a text file, train it with `--recipe sft`. On a Mac, a model read from the drive holds none out unless you set
 `eval_split=0.05`.
 
+A chat template that writes today's date into its prompt gets the date the run starts, and a resume
+or an eval of the run uses that date again; `template_date=2026-12-21` sets another.
+
 ## Training paths
 
 Poros trades GPU memory for speed across three execution modes: `fast`, `efficient` (the default),
@@ -77,9 +80,9 @@ detailed in [Linear attention](#linear-attention).
 
 Set a path with `path=fast` on the command line, `path: fast` in a config, or `path="fast"` in
 `Run.create`. `fast+cache` is a command-line name; elsewhere write `path: fast` with
-`store_options: {cache: 4G}`. `block_size: 1` holds one layer instead of four. On dense Qwen3.5,
-3.6, and 3.8 models with rows up to 2,048 tokens on an NVIDIA GPU, 1 is the default and runs faster
-with CUDA graphs. Where 4 is the default, `block_size: 1` lowers peak GPU memory at the cost of
+`store_options: {cache: 4G}`. `block_size: 1` holds one layer instead of four. On an NVIDIA GPU, 1 is
+the default on Muse Glimmer and on dense Qwen3.5, 3.6, and 3.8 models with rows up to 2,048 tokens,
+which run faster with CUDA graphs. Where 4 is the default, `block_size: 1` lowers peak GPU memory at the cost of
 slower steps.
 
 A run that leaves `path` unset takes `efficient`. If the check finds its block inputs past the
@@ -87,7 +90,8 @@ host RAM available, it takes `fast`, else `sequential`: the first the check does
 host RAM or the GPU. If the GPU is short, it tries `sequential`, then `fast`. It takes
 `sequential` where the other paths cannot train the same update:
 
-- LoRA on the embedding table or LM head.
+- LoRA on the embedding table or LM head: a run an earlier release started, which goes on that way.
+  A new run is refused it.
 - `lora_dropout` with `preserve_rng_state: false`.
 - A model whose config turns on its own dropout or router noise.
 - A MoE model's router aux loss.
@@ -250,6 +254,8 @@ Set it with `precision=fast` on the command line, `precision: fast` in a config,
   folder at another path resumes; another is refused. A Hub base is pinned by its revision.
 - With nothing to compare (no `inputs.json`, rows passed in memory, a `poros.Run` loop that names
   no data), the resume warns once, also in the `resume` event's `data.unverified`.
+- A Mac resumes only a run from a Mac with the same chip, GPU cores and memory (`E_CONFIG`
+  otherwise); the adapter exports anywhere.
 
 ### The newest checkpoint
 
@@ -283,12 +289,14 @@ is `E_CONFIG`) and trains on the rows you give it alone.
 Poros gives you the same result however it moves the weights. Change the path or the block size,
 and the trained adapter comes out the same, bit for bit: every step's loss, the gradients, the
 adapter weights and the optimizer state are equal under `torch.equal`. For a model the GPU can hold
-whole, it is also the same as training with the whole model there. Stop a run and resume it, and it
-ends exactly where it would have.
+whole, it is also the same as training with the whole model there. Stop a run and resume it on the
+same machine, and it ends exactly where it would have.
 
 This is at NF4, on a supported model family, with `deterministic: true` (the default), the same
-settings, one GPU and one software stack. With the default linear-attention kernel (dense Qwen3.5,
-3.6, and 3.8 models on an NVIDIA GPU), `efficient` and `fast` match, while `sequential` can differ.
+settings, one GPU and one software stack. On a Mac it is also one machine: the 4-bit copy depends on
+how many CPU threads made it, by default one for each performance core. With the default
+linear-attention kernel (dense Qwen3.5, 3.6, and 3.8 models on an NVIDIA GPU), `efficient` and
+`fast` match, while `sequential` can differ.
 Set `linear_attention: reference` to keep every path equal. The whole-GPU comparison is for dense
 models. `deterministic: false` lets torch pick faster kernels that don't repeat bit for bit.
 

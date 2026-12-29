@@ -14,7 +14,7 @@ import shutil
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 from poros import metal
 from poros.core.errors import EXIT_CODES, PorosDiskError, PorosOOMError
@@ -66,14 +66,19 @@ def _boot_free() -> int:
 
 
 class Watchdog:
-    def __init__(self, guard: bool = True):
+    def __init__(self, guard: bool = True, since: Optional["Watchdog"] = None,
+                 saved: Callable[[], bool] = lambda: True):
+        """``since``: the guard of the run's pass before this one, whose start and peak are this
+        one's. ``saved``: whether the run has a checkpoint to go on from."""
         self.fired = threading.Event()
         self.why = ""  # what fired it, as the start of a sentence
-        self._guard = guard
+        self._guard, self._saved = guard, saved
         self._stopped = threading.Event()
         memory = this_memory()
         self.swap_stop, self.boot_stop = swap_stop_bytes(memory), boot_stop_bytes(memory)
-        self._swap_start = self._swap_peak = machine.swap_used()
+        now = machine.swap_used()
+        self._swap_start = now if since is None else since._swap_start
+        self._swap_peak = now if since is None else max(since._swap_peak, now)
         threading.Thread(target=self._watch, name="poros-watchdog", daemon=True).start()
 
     @property
@@ -81,7 +86,12 @@ class Watchdog:
         """Bytes swap grew by in this run. At ``spill_bytes``, its memory figures read low."""
         return self._swap_peak - self._swap_start
 
+    @property
+    def live(self) -> bool:
+        return not self._stopped.is_set()
+
     def stop(self) -> None:
+        self._swap_peak = max(self._swap_peak, machine.swap_used())
         self._stopped.set()
 
     def _over(self) -> str:
@@ -101,7 +111,8 @@ class Watchdog:
                 self.fired.set()
                 if not self._stopped.wait(STEP_WAIT_S):
                     print(
-                        f"{self.why}, and the step did not finish. {_next_steps(self.why)}",
+                        f"{self.why}, and the step did not finish. "
+                        f"{_next_steps(self.why, self._saved())}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -109,13 +120,24 @@ class Watchdog:
                 return
 
 
-def _next_steps(why: str) -> str:
+def _next_steps(why: str, saved: bool = True) -> str:
     first = "Free some space on it" if why.startswith("The boot disk") else "Close other apps"
+    if not saved:  # nothing for `runs continue` to go on from
+        return (f"{first}, then start the run again. If it stops again, use a shorter --seq-len or "
+                "a lower --rank. memory_guard=false turns this check off.")
     return (
         f"{first}, then `poros runs continue`. If it stops again, start a new run with a shorter "
         "--seq-len or a lower --rank, since a run keeps its settings. memory_guard=false turns "
         "this check off."
     )
+
+
+def has_checkpoint(trainer: Any) -> bool:
+    """Whether the run has a checkpoint `poros runs continue` goes on from."""
+    try:
+        return bool(trainer._own_checkpoints())
+    except Exception:  # noqa: BLE001 -- the advice never hides the stop
+        return False
 
 
 def checkpoint_first(trainer: Any) -> None:
@@ -195,4 +217,5 @@ def oom_error(trainer: Any, why: str = "This Mac ran out of memory",
     if exc is not None and is_cap_oom(exc):
         return PorosOOMError(f"{CAP_WHY} at step {trainer.global_step}.",
                              remediation=_cap_remedy(trainer))
-    return PorosOOMError(f"{why} at step {trainer.global_step}.", remediation=_next_steps(why))
+    return PorosOOMError(f"{why} at step {trainer.global_step}.",
+                         remediation=_next_steps(why, has_checkpoint(trainer)))

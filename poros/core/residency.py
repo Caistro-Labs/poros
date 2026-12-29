@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from poros.sss.pinning import PinnedArena
+from poros.sss.pinning import PinnedArena, pinned_size
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,7 @@ class BlockManager:
         self.blocks = self._partition_blocks()
         self.num_blocks = len(self.blocks)
         self.active_block_id: Optional[int] = None
+        self._block_params: Dict[int, List[tuple]] = {}  # get_block_named_parameters' walks
 
         # Maps block_id -> full parameter name -> CPU tensor.
         self._cpu_weight_store: Dict[int, Dict[str, torch.Tensor]] = {}
@@ -253,9 +254,18 @@ class BlockManager:
     def get_block_named_parameters(
         self, block_id: int
     ) -> Iterator[Tuple[str, nn.Parameter]]:
-        """Yield fully qualified parameter names for a block."""
-        for layer_name, layer in self._block_layer_items(block_id):
-            yield from self._managed_named_parameters(layer_name, layer)
+        """The block's managed parameters by fully qualified name. Its modules are walked once and
+        again when a parameter found then is no longer its module's (a walk is some 170 modules,
+        several times a block a pass)."""
+        found = self._block_params.get(block_id)
+        if found is None or any(owner.get(key) is not p for owner, key, _, p in found):
+            owners = {id(p): (module._parameters, key)
+                      for _, layer in self._block_layer_items(block_id)
+                      for module in layer.modules() for key, p in module._parameters.items()}
+            found = self._block_params[block_id] = [
+                (*owners[id(p)], name, p) for layer_name, layer in self._block_layer_items(block_id)
+                for name, p in self._managed_named_parameters(layer_name, layer)]
+        return iter([(name, p) for _, _, name, p in found])
 
     def get_block_parameters(self, block_id: int) -> Iterator[nn.Parameter]:
         for _, param in self.get_block_named_parameters(block_id):
@@ -536,10 +546,9 @@ class BlockManager:
         already there (no copy) and ``release_block`` skips them, so only the
         H2D traffic and where the bytes live change, never a value. A block a
         loader left on the device stays as it is; one still in host RAM moves
-        up, and its host copy is dropped (memory carved from a shared slab
-        returns only once the slab's other tensors go too). A block whose copy
-        runs out of device memory stays streamed, as it was, and so do the ones
-        after it. Returns the blocks kept.
+        up, and its host copy is dropped (``_repack_host`` gives its RAM back).
+        A block whose copy runs out of device memory stays streamed, as it was,
+        and so do the ones after it. Returns the blocks kept.
         """
         resident = getattr(self, "resident_block_ids", set())
         kept = 0
@@ -567,7 +576,43 @@ class BlockManager:
         self.resident_block_ids = resident
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+            src = store = None  # the last block's host copies: their slab goes too
+            self._repack_host()
         return kept
+
+    def _repack_host(self) -> None:
+        """Give back the page-locked slabs ``keep_resident`` left part empty: a slab is freed only
+        once nothing lies in it, so what streamed blocks still keep in one moves to new slabs. A
+        slab at a time, and the old one freed before a new one is locked: host RAM holds one
+        slab's moved bytes twice, never a slab more. The same bytes, in their order."""
+        held: Dict[int, List[Any]] = {}  # storage -> (address, a block's store, name)
+        size: Dict[int, int] = {}
+        for store in self._cpu_weight_store.values():
+            for name, t in store.items():
+                if t.is_pinned():
+                    at = t.untyped_storage().data_ptr()
+                    held.setdefault(at, []).append((t.data_ptr(), store, name))
+                    size[at] = t.untyped_storage().nbytes()
+        t = None  # the last one's slab is freed with the others
+        for p in self.model.parameters():  # a tower's weights may lie in a slab too: it stays
+            if p.device.type == "cpu" and p.numel() > 0:
+                held.pop(p.data.untyped_storage().data_ptr(), None)
+        used = {at: sum(store[n].numel() * store[n].element_size() for _, store, n in items)
+                for at, items in held.items()}
+        sparse = sorted((at for at in held if used[at] < size[at] * 7 // 8),
+                        key=lambda at: (-size[at], at))  # each new slab in the room of an old one
+        total = sum(used[at] for at in sparse)
+        slabs, tail = divmod(total, PinnedArena.SLAB)
+        locked = slabs * PinnedArena.SLAB + (pinned_size(tail) if tail else 0)
+        if sum(size[at] for at in sparse) - locked < PinnedArena.SLAB // 4:
+            return  # too little to gain
+        arena = PinnedArena(total, release_on_free=True)
+        for at in sparse:
+            moving = sorted(held.pop(at), key=lambda it: it[0])
+            for _, store, name in moving:
+                store[name] = store[name].clone()
+            for _, store, name in moving:
+                store[name] = arena.pin(store[name])
 
     def stream_again(self, block_ids: List[int]) -> int:
         """Blocks ``keep_resident`` kept are streamed again: each gets its host copy back and
@@ -584,6 +629,29 @@ class BlockManager:
             resident.discard(block_id)
             self._offload_block(block_id, copy_back=True)
         return freed
+
+    def block_bytes(self) -> int:
+        """The most device bytes a streamed block's copy takes (``PinnedArena``'s gaps too)."""
+        return max((sum(-(-t.numel() * t.element_size() // PinnedArena.ALIGN) * PinnedArena.ALIGN
+                        for t in store.values()) for store in self._cpu_weight_store.values()),
+                   default=0)
+
+    def hold_block(self, block_id: int, place: torch.Tensor) -> None:
+        """Move a loaded block's device bytes into ``place`` (uint8, ``block_bytes`` of it), on the
+        current stream: left loaded there for the next pass."""
+        moved: Dict[int, torch.Tensor] = {}
+        at = 0
+        for _, param in self.get_block_named_parameters(block_id):
+            data = param.data
+            key = data.untyped_storage().data_ptr()
+            if key not in moved:
+                old = torch.empty(0, dtype=torch.uint8, device=data.device).set_(
+                    data.untyped_storage())
+                moved[key] = place[at:at + old.numel()].copy_(old)
+                at += -(-old.numel() // PinnedArena.ALIGN) * PinnedArena.ALIGN
+            start = data.storage_offset() * data.element_size()
+            param.data = moved[key][start:start + data.numel() * data.element_size()].view(
+                data.dtype).view(data.shape)
 
     def release_block(self, block_id: int) -> None:
         """Release a frozen block from device memory without copying back."""

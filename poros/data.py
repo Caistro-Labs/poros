@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 from poros.core.env import outside_words_out, under_agent
 from poros.core.errors import KEY
-from poros.core.template_guard import template_bound
+from poros.core.template_guard import run_clock, template_bound
 from poros.train.batch import Batch, Datum
 
 LINE_CAP = 64 * 2**20  # characters in one row of a text file
@@ -355,17 +355,41 @@ def _render_chat(tok: Any, turns: Turns, train_on: TrainOn) -> Rendered:
         return full, [1.0] * len(full)
     weights = [0.0] * len(full)
     answers = [i for i, t in enumerate(turns) if t["role"] == "assistant"]
-    if train_on == "last":
-        answers = answers[-1:]
+    if train_on == "last" and answers:  # only what the last question got: the rest is not read
+        question = max((i for i in range(answers[-1]) if turns[i]["role"] == "user"), default=-1)
+        answers = [i for i in answers if i > question]
+    before: List[int] = []  # the chat cut after the answer before, which ends at done of full
+    done = 0
     for i in answers:
-        start = _common(full, _chat_ids(tok, turns[:i], generation=True))
+        prompt = _chat_ids(tok, turns[:i], generation=True)
+        start = _common(full, prompt)
+        if before and start <= done:  # an earlier answer parts them: go on from what follows it
+            cut = _chat_ids(tok, turns[:i], generation=False)
+            asked = _tail_end(full, done, cut, _common(cut, before)) or done
+            start = asked + _common(full[asked:], prompt[len(cut):])
         if i == len(turns) - 1:
             end = len(full)
         else:
-            end = _common(full, _chat_ids(tok, turns[: i + 1], generation=False))
-        for p in range(start, max(start, end)):
-            weights[p] = 1.0
+            before = _chat_ids(tok, turns[: i + 1], generation=False)
+            end = _common(full, before)
+            if end < len(before):
+                end = max(end, _tail_end(full, start, before, _common(before, prompt)))
+        if train_on == "answers" or i == answers[-1]:
+            for p in range(start, max(start, end)):
+                weights[p] = 1.0
+        done = max(start, end)
     return full, weights
+
+
+def _tail_end(full: List[int], start: int, cut: List[int], first: int) -> int:
+    """Where the last turns of ``cut``, a shorter render of the same chat, end in ``full``, if they
+    begin at ``start`` there: the longest tail of ``cut`` from ``first`` on that stands at
+    ``start``. Some templates write an answer differently while it is the last (Qwen3: an empty
+    think block before it), so the two renders part before those turns. 0 where no tail does."""
+    for k in range(max(first, len(cut) - (len(full) - start)), len(cut)):
+        if cut[k] == full[start] and cut[k:] == full[start:start + len(cut) - k]:
+            return start + len(cut) - k
+    return 0
 
 
 def _render_answer(tok: Any, prompt: Turns, answer: Turns) -> Rendered:
@@ -412,7 +436,7 @@ def _common(a: Sequence[int], b: Sequence[int]) -> int:
 def _chat_ids(tok: Any, turns: List[Dict[str, str]], *, generation: bool) -> List[int]:
     if not turns:
         return _bos(tok) if generation else []
-    with template_bound():
+    with template_bound(), run_clock():
         out = tok.apply_chat_template(
             turns, tokenize=True, add_generation_prompt=generation, return_dict=False
         )
@@ -484,6 +508,14 @@ def as_chat(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"messages": turns}
 
 
+def decoded(x: Any) -> Any:
+    """What a table holds as JSON text (a chat, a message, its calls), read; anything else as is."""
+    try:
+        return json.loads(x) if isinstance(x, str) else x
+    except ValueError:
+        return x
+
+
 def _as_turns(value: Any, role: str, n: int) -> List[Dict[str, str]]:
     """A string, one message, or a list of messages, as role/content dicts
     (ShareGPT's from/value is accepted)."""
@@ -497,6 +529,9 @@ def _as_turns(value: Any, role: str, n: int) -> List[Dict[str, str]]:
     for t in value:
         if not isinstance(t, dict):
             raise ValueError(f"row {n}: a message must be an object with role and content")
+        if decoded(t.get("tool_calls")):  # never trained without them
+            raise ValueError(f"row {n} has tool_calls, which do not train yet: write each call "
+                             "into its message's content")
         said = t.get("role") or t.get("from")  # ShareGPT's human and gpt, as role or from
         r = {"human": "user", "gpt": "assistant"}.get(said, said)
         c = t.get("content", t.get("value"))

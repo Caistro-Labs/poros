@@ -131,6 +131,7 @@ def plan_for(
     loop: Optional[str] = None,
     released: bool = False,
     shape: Optional[str] = None,
+    longest: Optional[tuple] = None,
 ) -> PlanOutput:
     """The plan for one model on this machine, at the default rank and length unless given.
 
@@ -190,6 +191,7 @@ def plan_for(
         cfg.tell_loop(loop)
     if shape:  # the data's shape as the recipe resolved it: a pair file passes two rows
         cfg._data_shape = shape
+    cfg._longest_rows = longest  # the data's, as the scan estimates them
     if released:
         from poros.plan.make import released as _released
 
@@ -461,20 +463,22 @@ def model_choices(ctx: "Context", entries=None, **plan: Any) -> list[Choice]:
     ]
 
 
-def refuse_planted(name: str) -> None:
-    """A Hub name that is a folder here is refused, by every verb that takes a base."""
+def refuse_planted(name: str, here: bool = False) -> None:
+    """A Hub name that is a folder here is refused, by every verb that takes a base (``here``: any
+    name, known to be one)."""
     from poros.core.config import planted_base
 
-    if planted_base(name):
+    if here or planted_base(name):
         raise Refusal("E_USAGE", "Which one", f"a folder here is named {name}",
                       context=[f"./{name} takes that folder", "or work in another folder"])
 
 
 def resolve_model(words: list[str], ctx: "Context", *, verb: str):
     """(model id, how it was named, None), or (None, words, a Question) when
-    the words are part of some catalog names (``72b``, ``qwen 7b``): the
-    picker of just those, never a guess. One word otherwise: a catalog name,
-    a Hub id or a local path; anything else is refused with the closest names."""
+    the words are part of several catalog names (``72b``, ``qwen 7b``): the
+    picker of just those, never a guess. Part of one name alone is that model.
+    One word otherwise: a catalog name, a Hub id or a local path; anything else
+    is refused with the closest names."""
     from pathlib import Path
 
     said = " ".join(words)
@@ -483,8 +487,15 @@ def resolve_model(words: list[str], ctx: "Context", *, verb: str):
     hits = model_words.matching(said) if words and not hub and not model_words.looks_local(
         said) else []
     hits = trainable(ctx, hits) or hits  # a Mac asks only among what it trains
-    if hits and (len(words) != 1 or model_words.by_name(words[0]) is None):
+    entry = model_words.by_name(said) or (hits[0] if len(hits) == 1 else None)
+    if hits and entry is None:
         return None, said, _model_choice(hits, said, ctx)
+    if entry is not None:
+        refuse_planted(entry.id)
+        if said.lower() not in (entry.id.lower(), entry.short.lower()) and \
+                model_words.is_model_dir(said):  # part of a name, and all of a folder's
+            refuse_planted(said, here=True)
+        return entry.id, said, None
     if len(words) != 1:
         raise Refusal(
             "E_USAGE",
@@ -505,10 +516,7 @@ def resolve_model(words: list[str], ctx: "Context", *, verb: str):
                 context=["a path is read from disk, never looked up on the Hub"],
             )
         return os.path.abspath(path), word, None  # a folder stays one, in every run's record of it
-    entry = model_words.by_name(word)
-    refuse_planted(entry.id if entry is not None else word)
-    if entry is not None:
-        return entry.id, word, None
+    refuse_planted(word)
     if model_words.looks_like_hub_id(word):
         return word, word, None
     if model_words.is_model_dir(word):

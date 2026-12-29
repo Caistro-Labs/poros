@@ -165,7 +165,7 @@ def read_model_config(model: str, revision: Optional[str] = None) -> Optional[di
         return None
 
 
-def cached_model_config(model: str) -> Optional[dict]:
+def cached_model_config(model: str, revision: Optional[str] = None) -> Optional[dict]:
     """config.json of a model directory, or of a Hub id from the Hugging Face cache alone: no
     network, so a list of every catalog model costs nothing for the ones not downloaded. A Hub id
     the cache has no config.json of: the facts Poros ships for it (``shipped_config``), if any."""
@@ -175,7 +175,7 @@ def cached_model_config(model: str) -> Optional[dict]:
             return read_config(path / "config.json")
         from huggingface_hub import try_to_load_from_cache
 
-        hit = try_to_load_from_cache(model, "config.json")
+        hit = try_to_load_from_cache(model, "config.json", revision=revision)
         return read_config(Path(hit)) if isinstance(hit, str) else shipped_config(model)
     except Exception:
         return None

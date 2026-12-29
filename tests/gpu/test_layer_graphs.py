@@ -27,13 +27,14 @@ DEV = torch.device("cuda")
 H = 256
 
 
-def _model(layer_types=("linear_attention", "full_attention"), dtype=torch.bfloat16):
+def _model(layer_types=("linear_attention", "full_attention"), dtype=torch.bfloat16, hidden=H,
+           mlp=512):
     from transformers.models.qwen3_5 import configuration_qwen3_5 as C
     from transformers.models.qwen3_5 import modeling_qwen3_5 as Q
 
     torch.manual_seed(0)
     cfg = C.Qwen3_5TextConfig(
-        vocab_size=64, hidden_size=H, intermediate_size=512, num_hidden_layers=2,
+        vocab_size=64, hidden_size=hidden, intermediate_size=mlp, num_hidden_layers=2,
         num_attention_heads=4, num_key_value_heads=2, head_dim=64, linear_key_head_dim=32,
         linear_value_head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4,
         layer_types=list(layer_types), attn_output_gate=True,
@@ -87,7 +88,7 @@ def model():
 
 def _inputs(base, S, B=1, seed=0):
     torch.manual_seed(seed)
-    x = torch.randn(B, S, H, device=DEV)
+    x = torch.randn(B, S, base.config.hidden_size, device=DEV)
     pos = torch.arange(S, device=DEV)[None].expand(B, S)
     return x, base.rotary_emb(x, pos)
 
@@ -209,6 +210,37 @@ def test_a_call_past_the_budget_runs_on_the_padded_input(model, monkeypatch):
     assert LG.stats()["eager:budget"] > before
 
 
+@pytest.fixture(scope="module")
+def wide():
+    """Qwen3.5-0.8B's widths: bitsandbytes 0.50 runs its MLP's few-row products through a 4-bit
+    kernel of its own (on an RTX 4090 up to 192 rows), whose bits are not a graph's."""
+    pm, base = _model(hidden=1024, mlp=3584)
+    yield pm, base
+    fused.uninstall(pm)
+
+
+@pytest.mark.parametrize("every_card", [False, True])
+@pytest.mark.parametrize("S", [40, 64, 128, 192, 256])
+def test_a_short_row_without_a_graph_computes_the_replay(wide, monkeypatch, S, every_card):
+    """A replay's weights are dequantized, then ``F.linear``: a layer with no room for its graph
+    takes the same route where bitsandbytes would run its own kernel. ``every_card``: that kernel
+    chosen for every product, more than any card's rule does (an RTX 4060's: up to 256 rows)."""
+    if every_card:
+        from bitsandbytes.backends.cuda import ops
+
+        monkeypatch.setattr(ops, "_gemm_4bit_use_custom_fn", lambda *shape: True)
+    _, base = wide
+    x, pe = _inputs(base, S, seed=S)
+    LG.clear()
+    want = [_run(layer, x, pe, True, grad) for layer in base.layers for grad in (True, False)]
+    monkeypatch.setattr(LG, "budget", lambda device: 0)
+    LG.clear()
+    before = LG.stats().get("replay", 0)
+    got = [_run(layer, x, pe, True, grad) for layer in base.layers for grad in (True, False)]
+    assert LG.stats().get("replay", 0) == before
+    assert all(_equal(g, w) for g, w in zip(got, want))
+
+
 def test_the_sequential_paths_checkpointed_call_computes_the_replay(model):
     """Under a non-reentrant checkpoint (saved-tensor hooks: the sequential path) a layer runs
     eagerly on the padded input: the replay's output and gradients, bit for bit."""
@@ -288,6 +320,49 @@ def test_a_block_whose_last_layer_takes_both_passes_at_once(model):
         got = chain(True)
         assert len(got) == len(want) and all(
             (a is None and b is None) or torch.equal(a, b) for a, b in zip(got, want))
+
+
+
+def test_a_whole_pass_that_may_not_replay_computes_the_graphs_bits(wide, monkeypatch):
+    """Rows of two shapes in a block whose last layer takes both passes at once: in one order its
+    backward finds a forward captured after its graph, so it runs eagerly. The bits do not depend
+    on the order the shapes came in, whatever kernel bitsandbytes picks (``every_card``)."""
+    from bitsandbytes.backends.cuda import ops
+
+    monkeypatch.setattr(ops, "_gemm_4bit_use_custom_fn", lambda *shape: True)
+    pm, base = wide
+    lp = [p for p in pm.parameters() if p.requires_grad]
+    rows = {S: _inputs(base, S, seed=S) for S in (50, 120)}
+
+    def block(S):
+        x, pe = rows[S]
+        h = h0 = x.detach().requires_grad_(True)
+        for i, layer in enumerate(base.layers):
+            with fused.output_unused([layer]) if i else contextlib.nullcontext():
+                h = layer(h, position_embeddings=pe, attention_mask=None)
+        gy = torch.linspace(-1, 1, h.numel(), device=DEV).view_as(h)
+        return [g for g in torch.autograd.grad(h, [h0, *lp], gy, allow_unused=True)
+                if g is not None]
+
+    with monkeypatch.context() as no_graphs:
+        no_graphs.setattr(LG, "budget", lambda device: 0)
+        LG.clear()
+        want = {S: block(S) for S in rows}
+    late = "eager:whole after a later forward"
+    before = LG.stats().get(late, 0)
+    for order in ((50, 120), (120, 50)):
+        LG.clear()
+        for S in (*order, *order, *reversed(order)):
+            assert _equal(block(S), want[S]), (order, S)
+    # and with the later shape's first layer awaiting its backward when the whole pass runs
+    LG.clear()
+    block(50)
+    x, pe = rows[120]
+    waits = base.layers[0](x.detach().requires_grad_(True), position_embeddings=pe,
+                           attention_mask=None)
+    assert _equal(block(50), want[50])
+    assert LG.stats().get(late, 0) > before
+    del waits
 
 
 def test_a_layer_replayed_again_keeps_its_dequantized_weights(model):
@@ -454,3 +529,186 @@ def test_a_block_of_kernel_gated_deltanets_replays_the_eager_bits():
         la.uninstall(pm)
         fused.uninstall(pm)
         LG.clear()
+
+
+def test_a_change_of_precision_never_replays_the_other_precisions_graphs():
+    """precision is read as a graph is captured: a second run in the process (or a resume) at the
+    other one gets its own graphs, the eager layer's bits at that precision."""
+    from poros.core.fused import attn32
+
+    pm, base = _model()
+    try:
+        x, pe = _inputs(base, 64)
+        layer = base.layers[1]  # full attention: attn32
+        got = {}
+        for precision in ("fast", "full", "fast"):
+            attn32.set_precision(precision)
+            now = _run(layer, x, pe, True)
+            assert _equal(now, _run(layer, x, pe, False)), precision
+            assert precision not in got or _equal(now, got[precision])
+            got[precision] = now
+        assert not _equal(got["fast"], got["full"])
+    finally:
+        attn32.set_precision("full")
+        fused.uninstall(pm)
+
+
+def test_a_cleared_layer_gives_its_slab_back_and_captures_again(model):
+    """clear() frees every graph and the slab of dequantized weights: no layer keeps them."""
+    import gc
+
+    _, base = model
+    x, pe = _inputs(base, 50, seed=4)
+    LG.clear()
+    gc.collect()
+    before = torch.cuda.memory_allocated(DEV)
+    want = [_run(layer, x, pe, True) for layer in base.layers]
+    slab = sum(t.numel() * t.element_size() for t in LG._St.slab.values())
+    assert slab
+    held = [t.cpu() for w in want for t in w]
+    del want
+    assert torch.cuda.memory_allocated(DEV) - before >= slab
+    LG.clear()
+    gc.collect()
+    assert torch.cuda.memory_allocated(DEV) - before < slab
+    assert not LG._St.slab and all(layer._poros_lg_kind() is None for layer in base.layers)
+    again = [t.cpu() for layer in base.layers for t in _run(layer, x, pe, True)]
+    assert _equal(again, held)
+
+
+def test_a_closed_trainer_leaves_no_graph_and_no_bit_changed(model):
+    """PorosTrainer.close(): the graphs, their slab and the linears they name go; a backward still
+    waiting has its gradients, and a trainer still here captures again, to the same bits."""
+    from poros.train.trainer import PorosTrainer
+
+    _, base = model
+    layer = base.layers[0]
+    LG.clear()
+    x, pe = _inputs(base, 50, seed=8)
+    want = _run(layer, x, pe, True)
+    lp = [p for p in layer.parameters() if p.requires_grad]
+    h = x.detach().requires_grad_(True)
+    y = layer(h, position_embeddings=pe, attention_mask=None)
+    assert LG._St.kinds and LG._St.slab
+    object.__new__(PorosTrainer).close()
+    assert not (LG._St.kinds or LG._St.slab or LG._St.holds or LG._St.used)
+    gy = torch.linspace(-1, 1, y.numel(), device=DEV).view_as(y)
+    assert _equal([y.detach(), *torch.autograd.grad(y, [h, *lp], gy)], want)
+    before = LG.stats().get("capture", 0), LG.stats().get("replay", 0)
+    assert _equal(_run(layer, x, pe, True), want)
+    assert (LG.stats().get("capture", 0), LG.stats().get("replay", 0)) != before
+
+
+def test_a_capture_out_of_memory_leaves_the_forwards_before_it_their_backwards(model, monkeypatch):
+    """Two layers a block, the second's capture out of memory while the first's forward awaits its
+    backward: the first still takes its backward from its graph, the second runs eagerly, and the
+    output and every gradient are the ones both graphs give."""
+    pm, base = model
+    x, pe = _inputs(base, 50, seed=5)
+    lp = [p for p in pm.parameters() if p.requires_grad]
+
+    def chain():
+        h0 = x.detach().requires_grad_(True)
+        h = h0
+        for layer in base.layers:
+            h = layer(h, position_embeddings=pe, attention_mask=None)
+        gy = torch.linspace(-1, 1, h.numel(), device=DEV).view_as(h)
+        return [h.detach(), *torch.autograd.grad(h, [h0, *lp], gy)]
+
+    LG.clear()
+    want = chain()
+    LG.clear()
+    capture, calls = LG._capture, []
+
+    def short(layer, *args, **kwargs):
+        calls.append(layer)
+        if len(calls) == 2:
+            raise torch.OutOfMemoryError("injected")
+        return capture(layer, *args, **kwargs)
+
+    monkeypatch.setattr(LG, "_capture", short)
+    monkeypatch.setattr(LG._St, "off", None)  # restored after: the path turns the graphs off
+    got = chain()
+    assert calls == list(base.layers) and LG._St.off == "capture out of memory"
+    assert _equal(got, want)
+    assert all(layer._poros_lg_kind() is None for layer in base.layers)  # freed with the backward
+
+
+def test_with_no_room_no_graph_no_slab_and_the_replays_values(model, monkeypatch):
+    """A run with no room for the graphs (``limit``) takes none of their memory, and every layer
+    computes what its replay does."""
+    import gc
+
+    _, base = model
+    x, pe = _inputs(base, 50, seed=6)
+    LG.clear()
+    want = [t.cpu() for layer in base.layers for t in _run(layer, x, pe, True)]
+    LG.clear()
+    gc.collect()
+    monkeypatch.setattr(LG._St, "limit", {})
+    LG.limit(DEV, 0)
+    got = [t.cpu() for layer in base.layers for t in _run(layer, x, pe, True)]
+    assert _equal(got, want) and not LG._St.slab and not LG._St.kinds
+    LG.limit(DEV, 1 << 40)
+    assert LG.budget(DEV) == LG.budget_share(DEV)  # never past its share of the card
+
+
+def test_a_change_of_linear_attention_never_replays_the_other_rules_graphs():
+    """The rule is patched into the layer (linear_attention.install), which no class, shape or
+    LoRA scale shows: a second run in the process at another mode gets its own graphs."""
+    from poros.core import linear_attention
+
+    got = {}
+    for mode in ("kernel", "off", "windowed", "kernel", "off"):
+        pm, base = _model()  # another run's model: the same seed, the same weights
+        try:
+            assert linear_attention.install(base, mode, device=DEV)["mode"] == mode
+            x, pe = _inputs(base, 64)
+            before = LG.stats().get("replay", 0)
+            now = _run(base.layers[0], x, pe, True)
+            assert LG.stats()["replay"] == before + 1
+            assert _equal(now, _run(base.layers[0], x, pe, False)), mode
+            assert mode not in got or _equal(now, got[mode])
+            got[mode] = now
+        finally:
+            linear_attention.uninstall(base)
+            fused.uninstall(pm)
+    assert not _equal(got["kernel"], got["off"])
+
+
+def test_whatever_a_capture_reads_is_in_its_key(model, monkeypatch):
+    """poros.core.graph_key's list: each of them changed alone gives the layer other graphs."""
+    from poros.core import linear_attention
+    from poros.core.fused import attn32
+
+    pm, base = _model()
+    try:
+        linear_attention.install(base, "kernel", device=DEV)
+        gdn, full = base.layers
+
+        def key(layer):
+            layer.__dict__.pop("_poros_lg_kind", None)
+            LG.clear()
+            return LG._kind(layer, DEV, make=False)
+
+        was = {0: key(gdn), 1: key(full)}
+        assert was == {0: key(gdn), 1: key(full)}
+        for layer, name, target, attr, value in (
+                (0, "determinism", torch, "are_deterministic_algorithms_enabled",
+                 lambda now=torch.are_deterministic_algorithms_enabled(): not now),
+                (1, "attn32's precision", attn32, "PRODUCTS", [1]),
+                (0, "the rule's precision", linear_attention, "_ONE", [True]),
+                (1, "attention", full.self_attn.config, "_attn_implementation", "eager"),
+                (0, "epsilon", gdn.input_layernorm, "eps", 1e-3),
+                (0, "heads", gdn.linear_attn, "num_v_heads", 2),
+                (1, "scale", full.self_attn, "scaling", 0.5)):
+            with monkeypatch.context() as m:
+                m.setattr(target, attr, value)
+                assert key(base.layers[layer]) != was[layer], name
+        assert was == {0: key(gdn), 1: key(full)}
+        for mode in ("windowed", "off"):
+            linear_attention.install(base, mode, device=DEV)
+            assert key(gdn) != was[0] and key(full) == was[1], mode
+    finally:
+        linear_attention.uninstall(base)
+        fused.uninstall(pm)

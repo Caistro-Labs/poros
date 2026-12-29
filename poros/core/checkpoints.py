@@ -132,6 +132,16 @@ def checkpoint_step(d: Path) -> Optional[int]:
     return int(suffix) if _STEP.fullmatch(suffix) else None
 
 
+def users_readme(folder: Path) -> Optional[bytes]:
+    """``folder``'s README.md where neither Poros nor PEFT wrote it: a run leaves it as it is."""
+    try:
+        text = (folder / "README.md").read_bytes()
+    except OSError:
+        return None
+    ours = (b", trained with Poros.", b"# Model Card for Model ID")
+    return None if any(mark in text for mark in ours) else text
+
+
 def has_weights(d: Path) -> bool:
     """True if ``d`` holds adapter weights that can be LOADED.
 

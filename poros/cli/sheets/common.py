@@ -82,7 +82,12 @@ def _resolved(verb: str, values: Dict[str, Value], ctx: Context):
     try:
         draft = mod.resolve(s, ctx)
         if draft.action is None:
-            return None, "", []
+            ask, why = draft.questions[0], ""
+            if values.get("subject") and ask.id == "model":  # part of several names
+                n = len(ask.choices)
+                why = f"{ask.prompt} " + (", ".join(c.label for c in ask.choices) if n < 5 else
+                                          f"{n} models: pick one on the model row")
+            return None, why, []
         action = mod.inspect(draft.action, ctx) if hasattr(mod, "inspect") else draft.action
         asks = [q for q in mod.confirmations(action, ctx) if q.confirm]
         return action, "", asks

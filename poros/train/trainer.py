@@ -39,6 +39,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset
 
 from poros import metal
+from poros.core import template_guard
 from poros.core.arch_registry import (
     blockwise_arch_check,
     registry_type,
@@ -154,6 +155,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
     def __init__(self, config: PorosConfig) -> None:
         self.config = config
+        template_guard.run_date(config)  # the run's text renders at its start, for good
         configure_torch_threads()
         self.device = torch.device(
             "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -196,6 +198,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         self.epoch = 0
         self._total_optimizer_steps = 0  # run length, for the progress display
         self._resume_step = 0  # first step index to run (>0 when resuming)
+        self._adapter_loaded = False  # load_checkpoint ran: a run that goes on, not a new one
         # the run its checkpoints are stamped with (poros.core.checkpoints.RUN_MARKER); a resume
         # adopts its checkpoint's, so pruning and "newest" read this run's alone
         import uuid
@@ -593,6 +596,21 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
         return trainer
 
+    def table_adapters(self) -> list:
+        """The embedding table or LM head a LoRA was placed on, however it was named: nothing
+        trains it (``poros.preflight.start.tables_refusal``)."""
+        tables = {id(self._get_input_embeddings()), id(self._get_lm_head())}
+        return [name.removeprefix("base_model.model.") for name, m in self.model.named_modules()
+                if id(m) in tables and any("lora_" in n for n, _ in m.named_parameters())]
+
+    def refuse_table_adapters(self) -> None:
+        """Refuse ``table_adapters``, for a new run: an earlier release's run holds such an
+        adapter at its starting values, and goes on."""
+        if placed := self.table_adapters():
+            from poros.preflight.start import tables_refusal
+
+            raise tables_refusal(placed)
+
     def _load_on_metal(self, check: Optional[Callable[[Any], None]] = None) -> nn.Module:
         """``check``: called with the resolved snapshot's folder (its small files), after its
         revision is pinned and before the pack (the Mac MoE setup's: a looped decoder's bound)."""
@@ -669,6 +687,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         outside = [n for n, p in self.static_trainable_params
                    if not any(p is q for _, q in self._unreached_params)]
         if trains_block_major(config) and outside:
+            self.refuse_table_adapters()
             # block-major trains the blocks' adapters; sequential_reason names the usual cases
             raise PorosConfigError(
                 f"path: {config.path} trains block-major, which trains the decoder blocks' "
@@ -678,6 +697,8 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
 
         # Initialize optimizer
         self._initialize_optimizer()
+        if placed := self.table_adapters():  # whatever loop trains it (a new run's is refused)
+            logger.warning("%s: its adapter does not train; it stays as it is", ", ".join(placed))
 
         # Set up prefetch stream
         if config.enable_prefetch and self.device.type == "cuda":
@@ -690,6 +711,12 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         self._event_writer = EventWriter(config.output_dir)
 
         if self._metal:
+            from poros.metal import glimmer, keep, table
+
+            if (self.model.config.model_type in table.KEEPING and self.device.type == "mps"):
+                glimmer.install(layer for _, layer in self.block_manager.transformer_layers)
+                keep.install(self)
+
             from poros.metal.witness import RematWitness
 
             self._witness = RematWitness(
@@ -716,7 +743,7 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
     _CLOSE_NONE = ("_boundary_offload", "block_manager", "optimizer", "_lr_scheduler", "model",
                    "_peft_model", "_poros_model", "_sss_source", "_sss_probe", "keyed_rng",
                    "_witness", "_prefetch_stream", "head", "compute", "_watchdog",
-                   "_visit_runner")
+                   "_visit_runner", "_frozen_keep", "_down_keep")
     _CLOSE_LISTS = ("trainable_parameters", "static_trainable_params", "trainable_parameter_names",
                     "_retained_forward_blocks", "_uncast_tables", "_unreached_params",
                     "_sss_pass_shapes", "_remat_event_log")
@@ -765,6 +792,9 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             if hasattr(self, name):
                 setattr(self, name, {})
         self._is_setup = False
+        graphs = sys.modules.get("poros.core.fused.layer_graphs")
+        if graphs is not None:  # and their slab: another trainer's calls capture again, and a
+            graphs.clear()  # backward still waiting keeps its own
         del model, sources, head, bm, compute
         gc.collect()
         if torch.cuda.is_available():
@@ -1382,6 +1412,10 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             config.max_steps = steps
         if seq_len is not None:
             config.max_seq_length = seq_len
+            if self._metal:
+                from poros.metal import keep
+
+                keep.resize(self)
         # What this run trains on is ``dataset``, whatever the config named: a name goes into the
         # config its checkpoints save, and what it is (a file's contents, as it is read now) into
         # their record, which a resume compares before anything is restored.
@@ -1421,6 +1455,19 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
         # config's max_steps, or its epochs. An epoch-based run (no max_steps): its length is
         # the data's, ceil(batches x num_epochs / gradient_accumulation_steps) optimizer steps,
         # known once the data is (a run with max_steps set prepares its data where it did).
+        if (resume_from is None and not config.init_adapter and self.block_manager is not None
+                and not self._adapter_loaded):  # a new run
+            self.refuse_table_adapters()
+        if resume_from is not None:
+            from pathlib import Path as _Path
+
+            from poros.core import template_guard
+            from poros.core.checkpoints import recover_checkpoint_dirs
+
+            # a save a kill left at checkpoint-N.tmp / .old is adopted or dropped first, then the
+            # rows render at the run's own date: before any is built, below or after the load
+            recover_checkpoint_dirs(_Path(resume_from).absolute().parent)
+            template_guard.run_date(config, resume_from)
         dataloader = None
         epoch_steps = None
         if config.max_steps <= 0:
@@ -1453,12 +1500,6 @@ class PorosTrainer(_Checkpointing, _Loop, _Forward, _Head, _Progress):
             if clash is not None:
                 raise clash
         if resume_from is not None:
-            from pathlib import Path as _Path
-
-            from poros.core.checkpoints import recover_checkpoint_dirs
-
-            # a save a kill left at checkpoint-N.tmp / .old is adopted or dropped before the load
-            recover_checkpoint_dirs(_Path(resume_from).absolute().parent)
             self.load_checkpoint(resume_from)
             from poros.train.evals import read_start
 

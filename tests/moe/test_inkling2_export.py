@@ -60,6 +60,9 @@ def test_the_merged_model_is_the_trained_one(tmp_path):
         expert_codec="released",
     )
 
+    from poros.train.export import kept_share
+
+    assert kept_share() == pytest.approx(1.0, abs=1e-3)  # written in fp32: nothing rounds away
     config = json.loads((out / "config.json").read_text())
     assert config["model_type"] == "inkling2_loop" and "quantization_config" not in config
     merged, before = _read(out), _read(base)

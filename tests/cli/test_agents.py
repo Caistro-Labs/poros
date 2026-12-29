@@ -646,6 +646,7 @@ def test_an_eval_event_says_how_many_rows_it_scored(monkeypatch):
     run = Run.__new__(Run)
     run._next, run._engine = 0, Bag(history=Bag(evals=[]), _event_writer=Bag(emit=events.append),
                                     _report=lambda *a: None, device=Bag(type="cpu"),
+                                    _watchdog=None, _start_watchdog=lambda *a: None,
                                     config=Bag(per_device_batch_size=1))
     monkeypatch.setattr(Run, "_scored_pass", lambda self, batch, fn, args, look: Bag(loss=0.5))
     out = run.evaluate(Bag(ordered=lambda: [Rows([1]), Rows([2])], rows=10, pairs=False))
@@ -1080,6 +1081,7 @@ def test_an_exports_files_follow_the_umask_and_only_its_own(home):
 
 
 def test_a_merged_exports_files_follow_it_too(home):
+    pytest.importorskip("torch")  # a merge has it: what it kept is asked there
     import time
 
     from poros.cli.commands.export import _export_done

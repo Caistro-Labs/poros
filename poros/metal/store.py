@@ -177,7 +177,9 @@ def holds(store: Union[str, Path], model_id: str) -> bool:
 def built(store: Path, model_id: str) -> bool:
     """A finished pack: its index is what a pack commits last."""
     slug = Path(model_id).name if Path(model_id).is_dir() else model_id.replace("/", "--")
-    return any(store.glob(f"{slug}-*/model.sss.idx"))
+    # a revision follows, not the rest of another model's name (Qwen2.5-7B-Instruct's)
+    return any("-" not in index.parent.name[len(slug) + 1:]
+               for index in store.glob(f"{slug}-*/model.sss.idx"))
 
 
 def missing_gb(store: Path, model_id: str) -> float:

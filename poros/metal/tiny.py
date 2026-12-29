@@ -63,6 +63,8 @@ def shrink(raw: dict, *, hidden: int = 64, vocab: int = 2000, **text: Any) -> An
                 max_position_embeddings=64, attn_implementation="eager", **text)
     if types:
         real["layer_types"] = types[:layers]
+    if isinstance(real.get("layer_rope_theta"), list):  # Muse Glimmer's per-layer theta (0: NoPE)
+        real["layer_rope_theta"] = real["layer_rope_theta"][:layers]
     if "intermediate_size" in real:
         real["intermediate_size"] = 2 * hidden
     if "linear_num_value_heads" in real:  # Gated DeltaNet
@@ -71,6 +73,11 @@ def shrink(raw: dict, *, hidden: int = 64, vocab: int = 2000, **text: Any) -> An
         if vision:
             vision.update(depth=1, hidden_size=16, intermediate_size=16, num_heads=2,
                           out_hidden_size=hidden)
+    elif vision.get("model_type") == "muse_glimmer_vision":
+        real["sliding_window"] = 4
+        vision.update(hidden_size=16, intermediate_size=16, num_hidden_layers=1,
+                      num_attention_heads=2, layer_types=None)
+        raw.update(out_hidden_size=16 * vision.get("merge_size", 2) ** 2, projector_hidden_size=16)
     elif vision:  # Gemma 4
         real.update(global_head_dim=8, sliding_window=4)
         vision.update(hidden_size=16, intermediate_size=16, num_hidden_layers=1,
@@ -337,6 +344,7 @@ def prove(raw: dict, root: Path) -> dict[str, Any]:
         store_path=str(root / "store"), gradient_accumulation_steps=1, max_steps=2,
         lora_dropout=0.0, learning_rate=1e-2, warmup_steps=0, save_steps=0, eval_steps=0,
         output_dir=str(root / "run"), progress=False, lora_rank=4, lora_alpha=8,
+        mac_long_rows=False,  # attention and the loss whole: a chunk at a time rounds differently
     )
     threads = torch.get_num_threads()
     try:

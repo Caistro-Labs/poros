@@ -2,7 +2,8 @@
 
 A tiny random Qwen2 checkpoint (bf16 safetensors). The streamed load carves pinned weights from
 shared slabs and keeps resident blocks on the GPU, byte-identical to the plain streamed load; the
-frozen tables stay bf16, on the GPU or in host RAM (computed in fp32, PEFT's values); and every
+frozen tables stay bf16, the head on the GPU or in host RAM, an untied embedding the checkpoint's
+own mapped tensor (computed in fp32, PEFT's values); and every
 placement trains to the same losses and adapters, bit for bit, on both block-major paths and the
 sequential loop.
 """
@@ -97,7 +98,9 @@ def test_every_placement_trains_the_same_bits(checkpoint, tmp_path, monkeypatch)
     # model resident: off, so each arm's own resident_blocks is what stays
     monkeypatch.setenv("POROS_KEEP_BLOCKS", "0")
     ref_loss, ref_ad, tables, _, _ = _train(checkpoint, tmp_path / "ref", path="sequential")
-    assert set(tables.values()) == {("cuda", torch.bfloat16)}  # compact on the GPU
+    # compact: the head on the GPU, the untied embedding the checkpoint's mapped table
+    assert {n.split(".")[-2]: at for n, at in tables.items()} == {
+        "embed_tokens": ("cpu", torch.bfloat16), "lm_head": ("cuda", torch.bfloat16)}
     off = dict(offload_embeddings_and_head=True)
     arms = {
         "fast": dict(path="fast"),
@@ -141,3 +144,38 @@ def test_an_offloaded_head_crosses_from_page_locked_chunks(checkpoint, tmp_path)
     assert all(torch.equal(c, head.data[r0:r1]) for r0, r1, c in chunks)
     del tr
     torch.cuda.empty_cache()
+
+
+def test_kept_blocks_give_their_host_slabs_back(monkeypatch):
+    """Blocks kept on the GPU leave host RAM: the slabs they shared with streamed blocks are
+    repacked and freed. Every block's bytes stay the same, a block given back among them."""
+    from poros.core.residency import BlockManager
+    from poros.sss.pinning import PinnedArena
+
+    monkeypatch.setattr(PinnedArena, "SLAB", 1 << 20)
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList(
+        torch.nn.Linear(256, 256, bias=False) for _ in range(16))  # 256 KiB each, 4 MiB in all
+    model.cuda()
+    ref = [layer.weight.detach().clone() for layer in model.model.layers]
+    bm = BlockManager(model, block_size=1)
+    bm.offload_all_to_cpu()
+
+    def locked():
+        slabs = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+                 for store in bm._cpu_weight_store.values() for t in store.values()
+                 if t.is_pinned()}
+        return sum(slabs.values())
+
+    if locked() != 4 << 20:
+        pytest.skip("this host would not page-lock 4 MiB")
+    dev = torch.device("cuda:0")
+    assert bm.keep_resident([1, 3, 5, 7, 9, 11, 13, 15], dev) == 8
+    assert locked() == 2 << 20
+    assert bm.stream_again([5]) == 256 << 10 and 5 in bm._cpu_weight_store
+    for i, want in enumerate(ref):
+        bm.load_block_for_inference(i, dev)
+        assert torch.equal(model.model.layers[i].weight, want), i
+        bm.release_block(i)

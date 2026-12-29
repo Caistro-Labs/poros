@@ -88,6 +88,16 @@ def test_ram_against_ssd_in_separate_processes_is_identical_with_a_receipt(mac):
 
 
 @needs_metal_on_a_mac
+def test_a_model_whose_loss_runs_chunked_is_proven_on_whole_logits(mac, tmp_path):
+    from tests.metal import families as fam
+
+    base = tmp_path / "tiny-glimmer"
+    fam.write_checkpoint(base, "muse_glimmer", fam.config("muse_glimmer"))
+    out = mac_prove.run(mac.model_copy(update={"model": str(base)}), CTX)
+    assert out.identical and out.exit_code == 0, out.differs
+
+
+@needs_metal_on_a_mac
 def test_a_rerun_of_a_receipt_reproduces_it_and_names_a_changed_pin(mac):
     first = mac_prove.run(mac, CTX)
     stored = json.loads(Path(first.receipt).read_text())

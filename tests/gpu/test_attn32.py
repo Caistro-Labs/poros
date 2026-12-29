@@ -60,6 +60,23 @@ def test_fp64_accuracy_and_bitwise_reruns(B, S, H, HK, D):
         assert rel < 2e-6 and worst < 1e-5, (name, rel, worst)
 
 
+@pytest.mark.parametrize("B,S", [(1, 300), (1, 321), (4, 743), (1, 2048), (1, 4096)])
+@pytest.mark.parametrize("H,HK,D", [(24, 4, 256), (32, 2, 128)])
+def test_the_fast_mode_runs_at_every_length(B, S, H, HK, D):
+    """precision: fast at a dense Qwen3.5's head shape and at Muse Glimmer's (32/2 x 128), whose
+    backward once asked more shared memory than an RTX 4090 has where a kernel sums several query
+    heads (one row above 896 tokens)."""
+    q, k, v, go = _inputs(B, S, H, HK, D, seed=S)
+
+    def fast(*a):
+        return attn32.attention(*a, products=1)
+
+    got, want = _run(fast, q, k, v, go, D ** -0.5), _run(attn32.attention, q, k, v, go, D ** -0.5)
+    assert all(torch.equal(a, b) for a, b in zip(got, _run(fast, q, k, v, go, D ** -0.5)))
+    for name, a, w in zip(("out", "dq", "dk", "dv"), got, want):
+        assert ((a - w).norm() / w.norm()).item() < 5e-3, name
+
+
 def test_a_cuda_graph_replay_is_the_eager_call_bit_for_bit():
     q, k, v, go = _inputs(1, 285, 24, 4, 256, seed=1)
     want = _run(attn32.attention, q, k, v, go, 1 / 16)

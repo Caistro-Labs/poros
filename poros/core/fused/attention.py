@@ -153,7 +153,9 @@ def fp32_attention_forward(module: torch.nn.Module, query: torch.Tensor, key: to
     from poros.core.fused import attn32
 
     causal = is_causal if is_causal is not None else getattr(module, "is_causal", True)
+    window = kwargs.get("sliding_window")  # a sliding layer's rows within its window: causal
     if (causal and query.dtype == torch.float32 and not torch.is_autocast_enabled()
+            and (window is None or query.shape[2] <= window)
             and sdpa_usable(query, key, value, attention_mask, dropout, kwargs)
             and kwargs.get("cache") is None and attn32.supported(query, key, value)):
         scale = scaling if scaling is not None else query.shape[-1] ** -0.5

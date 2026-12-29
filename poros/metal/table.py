@@ -53,6 +53,11 @@ WORKING_SET_BYTES = {REFERENCE: 12_713_115_648}  # recommended_max_memory, measu
 # The lengths a derived row may take: the reference table's own. A longer one is still a
 # --seq-len away, and runs if its memory fits.
 LENGTHS = (64, 128, 256, 512)
+# The dense families whose runs keep layers and products in the room they find (poros.metal.keep).
+KEEPING = frozenset({"muse_glimmer", "muse_glimmer_text"})
+# The shortest length a data scan may pick for chats and pairs, whose estimate counts their own
+# text alone: Muse Glimmer's chat template puts 154 to 177 tokens before an answer.
+ANSWERS_FROM = {"muse_glimmer": 256}
 GIB_GB = 2**30 / 1e9
 
 
@@ -84,6 +89,7 @@ _SIZES = {
     "google/gemma-3-1b-pt": Size(2.0, 0.96, 2.34, 0.00327, 0.052, 0.0138),
     "google/gemma-3-27b-pt": Size(54.86, 16.03, 4.18, 0.00448, 0.454),
     "google/gemma-4-31B-it": Size(62.55, 17.93, 4.45, 0.00444, 0.49),
+    "meta-models/Muse-Glimmer-1.5-30B": Size(59.55, 18.36, 3.89, 0.00381, 0.419, 0.2496),
     "Qwen/Qwen3-30B-A3B-Instruct-2507": Size(61.07, 18.04, 6.88, 0.0026, 1.258),
     "Qwen/Qwen1.5-MoE-A2.7B": Size(28.63, 10.14, 3.43, 0.0025, 0.383),
     "allenai/OLMoE-1B-7B-0924": Size(13.84, 4.28, 2.56, 0.0009, 0.235),
@@ -386,10 +392,11 @@ def _measured_held(model_id: str) -> Optional[float]:
 def margin(kind: str) -> float:
     """How far past their arithmetic floor runs on the reference held, for models of this kind
     (``dense`` or ``moe``): the most of any. What a model no run measured is taken to need past
-    its own floor. 1 when no run of that kind measured anything. A looped decoder's runs are left
-    out: what they held includes the loop layers they kept on the GPU, which no other model has."""
+    its own floor. 1 when no run of that kind measured anything. A looped decoder's runs, and those
+    of a family that keeps layers (``KEEPING``), are left out: what they held includes the layers
+    they kept on the GPU, which no other model has."""
     seen = [found / _SIZES[e.id].memory for e in catalog()
-            if e.entry == kind and e.id in _SIZES and e.arch not in VISIT_FAMILIES
+            if e.entry == kind and e.id in _SIZES and e.arch not in VISIT_FAMILIES | KEEPING
             and (found := _measured_held(e.id)) is not None]
     return max([1.0, *seen])
 
@@ -401,15 +408,16 @@ def held(model_id: str, tier: str, runs: bool = True) -> tuple[float, Optional[f
     times ``margin``. From RAM where the reference read the SSD, its whole pack more; from the SSD
     where the reference held every layer, the pack less the slot and landing a layer is read
     through. ``runs`` False: the arithmetic alone, as if no run measured it."""
-    size, ref = _size(model_id), _reference_tier(model_id)
-    cells = _cells(model_id, ref) if runs else []
+    size, ref, entry = _size(model_id), _reference_tier(model_id), _entry(model_id)
+    keeps = entry is not None and entry.arch in KEEPING  # its runs fill the room they find
+    cells = _cells(model_id, ref) if runs and not keeps else []
     if cells:
         whole = max(peak - size.per_token * seq for peak, _, seq in cells)
         seen = [gpu - size.per_token * seq for _, gpu, seq in cells if gpu is not None]
         gpu = max(seen) if seen else None
     else:
-        entry = _entry(model_id)
-        whole, gpu = size.memory * margin(entry.entry if entry else "dense"), None
+        past = KEEP_MARGIN if keeps else margin(entry.entry if entry else "dense")
+        whole, gpu = size.memory * past, None
     if tier == ref:
         return whole, gpu, bool(cells)
     if tier == "ram":
@@ -502,14 +510,18 @@ def refusal(model_id: str, device_class_: str) -> str:
 
 
 def pick(
-    model_id: str, device_class_: str, *, seq: Optional[int] = None, tokens: Optional[int] = None
+    model_id: str, device_class_: str, *, seq: Optional[int] = None, tokens: Optional[int] = None,
+    shape: Optional[str] = None,
 ) -> Optional[MetalRow]:
-    """The row for a data scan's ``tokens`` (the smallest that holds them, else the largest), a
+    """The row for a data scan's ``tokens`` (the smallest that holds them, else the largest; its
+    rows' ``shape`` may need more than it counts), a
     set ``seq`` (its own row, else the default), or neither (the default). None: no row here."""
     table = sorted(rows(model_id, device_class_), key=lambda r: r.seq)
     if not table:
         return None
     if tokens is not None:
+        if shape in ("chats", "pairs"):
+            tokens = max(tokens, ANSWERS_FROM.get(_entry(model_id).arch, 0))
         return next((r for r in table if r.seq >= tokens), table[-1])
     return next((r for r in table if r.seq == seq), None) or next(r for r in table if r.default)
 
@@ -582,6 +594,12 @@ def _local(model_id: str) -> bool:
 # What a looped decoder's run from the SSD leaves free beside the layers it keeps on the device
 # (layers_to_keep), past the figure its row already carries.
 KEEP_HEADROOM_GB = 1.5
+# The same for a dense run that keeps layers and products (keep_gb). Muse Glimmer 1.5 whole on the
+# 16 GB M4, a desktop's apps open and 8 to 10 GB of swap in use already: with it swap grew by 0 to
+# 1.1 GB (a continued run's the most); the memory guard stops a run at 2 GB. At 1.5 it grew by
+# 1.4 GB, for 0.6 s less an update than 2.5.
+KEEP_DENSE_HEADROOM_GB = 3.0
+KEEP_MARGIN = 1.1  # what a run of such a family holds past its arithmetic, at most
 # The copies of a MoE run's bf16 expert adapter it holds (poros.train.expert_adamw: the weight,
 # its gradient, the remainder, Adam's two moments), and of its fp32 attention adapter (the
 # weight, its gradient, Adam's two moments).
@@ -640,6 +658,22 @@ def layers_to_keep(model_id: str, seq: int, device_class_: str, rank: int = 16, 
                                        + ATTENTION_ADAPTER_COPIES * size.attention_adapter)
     spare = min(room.pool, room.gpu) - need - extra - KEEP_HEADROOM_GB
     return max(0, int(spare // size.slab))
+
+
+def keep_gb(cfg: Any, device_class_: str) -> float:
+    """GB a dense run of ``cfg`` may keep on the device past what it needs (poros.metal.keep):
+    this class's memory less what macOS keeps and ``KEEP_DENSE_HEADROOM_GB``, or the GPU's working
+    set less its own room if that is smaller, less what the run holds at its length and rank."""
+    from poros.metal import longrow, plan
+
+    room = budget(device_class_)
+    size, extra = _size(cfg.model_name_or_path), max(0.0, cfg.lora_rank / 16 - 1)
+    more = (longrow.rows_per_pass(cfg) - 1) * size.per_token * cfg.max_seq_length  # a pair's second
+    need = (plan.floor_for(cfg)[0] * GIB_GB + more) * KEEP_MARGIN + extra * 4 * size.adapter
+    if cfg.store == "ram":
+        need += size.pack
+    spare = min(room.pool - KEEP_DENSE_HEADROOM_GB, room.gpu) - need
+    return max(0.0, spare)
 
 
 def floor_gb(model_id: str, seq: int) -> float:

@@ -156,6 +156,17 @@ def _done(job):
 
 
 @cuda_job
+def test_an_unquoted_template_date_is_kept_by_a_background_run(env, tmp_path):
+    """YAML reads it as a date, which the job's record cannot hold: it takes the checked text."""
+    import yaml
+
+    (tmp_path / "run.yaml").write_text(_CONFIG.rstrip("\n") + "\ntemplate_date: 2026-12-21\n")
+    job = _job(env, "train", str(tmp_path / "run.yaml"), "--detach")
+    kept = yaml.safe_load((Path(job["job_dir"]) / "config.yaml").read_text())
+    assert kept["template_date"] == "2026-12-21"
+
+
+@cuda_job
 def test_cancel_at_a_step_boundary_then_resume_matches_an_uninterrupted_run(env, tmp_path):
     a = _job(env, "train", str(tmp_path / "run.yaml"), "--detach")
     b = _job(env, "train", str(tmp_path / "run.yaml"), "--detach")

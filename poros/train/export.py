@@ -18,7 +18,7 @@ host memory is a few copies of the largest merged tensor plus the
 adapter. Peak GPU memory, for the NF4 round trip, is one tensor. Each
 output shard reuses its source shard's header verbatim: tensor names,
 dtypes, shapes, offsets, shard files and the index are the base's, so the
-output loads wherever the base does (transformers, vLLM, TGI).
+output loads wherever the base does (transformers, vLLM).
 
 The NF4 round trip runs on CUDA when a GPU is there. It is the same
 ``bnb.nn.Params4bit(...).to(cuda)`` call the training load makes, so it is
@@ -39,6 +39,7 @@ import math
 import os
 import struct
 import sys
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Dict, Iterator, Optional, Tuple
@@ -246,6 +247,7 @@ def staged_output(output_dir: "str | os.PathLike") -> Iterator[Path]:
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
     (stage / STAGING_MARKER).write_text("a Poros export's staging folder\n")
+    _moved[:] = 0.0, 0.0, 0
     try:
         yield stage
         out.mkdir(parents=True, exist_ok=True)
@@ -651,13 +653,71 @@ class MergeReport:
     biases: int  # trained biases written over the base's
     copied: int  # tensors copied byte for byte
     bytes_written: int
+    kept: Optional[float] = None  # kept_share()
+
+
+# The merge under way, summed over its tensors: <what was written - the base, the adapter's
+# change> and <change, change>, and how many tensors were rounded at random. merge_weight adds
+# to it, and staged_output starts it again.
+_moved = [0.0, 0.0, 0]
+KEPT = (0.9, 1.1)  # a share outside: rounding lost the change, or made it larger
+_ROWS = 64  # taken at once: a small buffer
+
+
+def kept_share() -> Optional[float]:
+    """The share of the adapter's change that the last merge kept once rounded, about 1.0 for all
+    of it: a change far under a weight's spacing in bf16 rounds away. None: it changed nothing."""
+    return _moved[0] / _moved[1] if _moved[1] else None
+
+
+def random_rounding() -> bool:
+    """Whether the last merge rounded a tensor at random (:func:`merge_weight`)."""
+    return _moved[2] > 0
+
+
+def _moves(out: torch.Tensor, seen: torch.Tensor, change: torch.Tensor) -> Tuple[float, float]:
+    """<out - seen, change> and <change, change>."""
+    moved = whole = 0.0
+    for o, s, c in zip(out.split(_ROWS), seen.split(_ROWS), change.split(_ROWS)):
+        moved += float(torch.dot((o.float() - s.float()).flatten(), c.flatten()))
+        whole += float(torch.dot(c.flatten(), c.flatten()))
+    return moved, whole
+
+
+def _round_at_random(out: torch.Tensor, seen: torch.Tensor, a: torch.Tensor, b: torch.Tensor,
+                     scaling: float) -> None:
+    """``seen + scaling * b @ a`` into ``out``, a 16-bit dtype: each weight up or down to one of
+    the two values around it, at random in proportion to its distance, so the mean is exact. The
+    draws are seeded by the adapter's own factors and the sum is in fp64, so an export has the
+    same bytes every time, in any order of its tensors."""
+    g = torch.Generator().manual_seed(zlib.crc32(_tensor_bytes(b), zlib.crc32(_tensor_bytes(a))))
+    a = scaling * a.double()
+    for o, s, rows in zip(out.split(_ROWS), seen.split(_ROWS), b.split(_ROWS)):
+        exact = s.double() + rows.double() @ a
+        near = exact.to(o.dtype)
+        # the value on the other side of `exact`: one step of the bits away from 0, or towards it
+        at = near.double()
+        step = 2 * (exact.abs() > at.abs()).short() - 1
+        other = (near.view(torch.int16) + step).view(o.dtype)
+        odds = (exact - at) / (other.double() - at)  # 0 or NaN where exact: `near` stays
+        o.copy_(torch.where(torch.rand(o.shape, generator=g) < odds, other, near))
 
 
 def merge_weight(
     seen: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scaling: float, dtype: torch.dtype
 ) -> torch.Tensor:
-    """``seen + scaling * b @ a``, added in fp32 and rounded once to ``dtype``."""
-    return (seen.float() + scaling * (b.float() @ a.float())).to(dtype)
+    """``seen + scaling * b @ a``, added in fp32 and rounded once to ``dtype``: to the nearest
+    value, or at random (``_round_at_random``) where that would not keep a small change."""
+    change = scaling * (b.float() @ a.float())
+    out = (seen.float() + change).to(dtype)
+    moved, whole = _moves(out, seen, change)
+    if dtype.itemsize == 2 and whole and not KEPT[0] <= moved / whole <= KEPT[1]:
+        _round_at_random(out, seen, a, b, scaling)
+        moved, whole = _moves(out, seen, change)
+        _moved[2] += 1
+    _moved[0] += moved
+    _moved[1] += whole
+    return out
 
 
 def export_merged_dense(
@@ -674,6 +734,8 @@ def export_merged_dense(
     adapter, the LoRA settings it was injected with. ``nf4_device`` picks
     where the NF4 base is round-tripped (see :func:`nf4_roundtrip`).
     """
+    from poros.core.arch_registry import unadapted
+
     adapter_dir = Path(adapter_dir)
     dtype = getattr(torch, cfg.torch_dtype)  # the dtype the run loaded its base in
     room_before_download(cfg.model_name_or_path, cfg.model_revision, output_dir)
@@ -697,6 +759,10 @@ def export_merged_dense(
         raise PorosExportError(f"cannot map the checkpoint onto the model: {exc}") from exc
     quantized = _nf4_quantized_weights(skeleton)
     plan = _adapter_plan(cfg, adapter_dir, skeleton)
+    # a tower the run never read (Muse Glimmer's vision tower) is the base's, byte for byte
+    # (Gemma 3's and 4's, whose runs do load theirs in NF4, are still written as its round trip)
+    towers = set(unadapted(getattr(skeleton.config, "model_type", None)))
+    quantized = frozenset(k for k in quantized if towers.isdisjoint(k.split(".")))
     tied = sorted(tied_table_keys(skeleton) & (plan.deltas.keys() | plan.biases.keys()))
     if tied:
         raise PorosExportError(
@@ -759,5 +825,6 @@ def export_merged_dense(
         nf4_roundtrip=device,
         adapter_format=plan.adapter_format,
         bytes_written=written,
+        kept=kept_share(),
         **counts,
     )

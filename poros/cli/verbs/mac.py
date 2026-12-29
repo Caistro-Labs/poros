@@ -19,13 +19,23 @@ def _class(ctx: "Context") -> str:
     return class_of(ctx.gpu.name)
 
 
-def mac_row(model_id: str, ctx: "Context", *, seq=None, tokens=None):
+def mac_row(model_id: str, ctx: "Context", *, seq=None, tokens=None, shape=None):
     """This model's row in the Mac table, or None: not a Mac, or no row on this one."""
     if not ctx.unified:
         return None
     from poros.metal.table import pick
 
-    return pick(model_id, _class(ctx), seq=seq, tokens=tokens)
+    return pick(model_id, _class(ctx), seq=seq, tokens=tokens, shape=shape)
+
+
+#: what a list says of a model whose room on this Mac is arithmetic from the M4's runs
+ESTIMATED_WORDS = "estimated, not measured"
+
+
+def estimated(model_id: str, ctx: "Context") -> bool:
+    """Whether this Mac's row for the model is planned for its memory, no run behind it."""
+    row = mac_row(model_id, ctx)
+    return row is not None and bool(row.planned_from)
 
 
 def lengths(model_id: str, ctx: "Context") -> list[int]:

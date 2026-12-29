@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.7] - 2026-12-29
+
+Poros 1.0.7 adds LoRA training for Muse Glimmer 1.5 (a dense 26.5B text model) on an NVIDIA GPU and on a 16 GB Apple silicon Mac. It also adds command-line `.parquet` training, lowers loading and output-head memory, and fixes bugs in merged exports, target checks, Python sessions, sequential runs and Mac runs.
+
+### Added
+- Train Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B`) with LoRA on an NVIDIA GPU by its Hub name, with no extra flag; its vision part is kept untouched. Poros uses free card memory for speed and takes less when the card is smaller.
+- Train Muse Glimmer 1.5 in 8 GB of VRAM, measured on an RTX 4090 limited to 8 GB, with about 30 GiB of system RAM. Poros moves the word tables to system RAM by itself and trains the same adapter byte for byte as on the full card.
+- Train Muse Glimmer 1.5 on a 16 GB Apple silicon Mac by its Hub name with no extra flag, for both SFT chats and DPO pairs. Poros reads the model from an SSD by itself, and resuming a killed run matches an uninterrupted run.
+- Train Muse Glimmer 1.5 on rows past 2,048 tokens with Poros's own attention kernel.
+- When system RAM is short for Muse Glimmer 1.5, Poros switches to `sequential` and reports the speed cost, or stops before loading and reports the RAM needed, free RAM and a shorter `--seq-len`.
+- Keep Muse Glimmer 1.5 prompts consistent across days. Poros fixes the date its chat template writes into prompts at the start of a run for resume and eval, and `template_date` sets another date.
+- Train directly from `.parquet` files on the command line.
+
+Muse Glimmer 1.5 measurements (LoRA rank 16; card figures from `nvidia-smi`, Mac figures are peak unified memory):
+
+| Machine | Rows | Seconds an update | Card or Mac peak | System RAM |
+| --- | --- | --- | --- | --- |
+| RTX 4090 (24 GB) | 8 chats, up to 1,024 tokens (about 400 avg) | 4.01 | 19.5 GiB | 16.1 GiB |
+| RTX 4090 (24 GB) | 8 rows of 2,048 tokens | 17.9 | 19.4 GiB | 20.8 GiB |
+| RTX 4090 limited to 8 GB | 8 rows, about 1,000 tokens | 12.7 | 7.5 GiB | about 30 GiB |
+| RTX 4090 (24 GB) | 4 rows of 4,096 tokens | 19.9 | 19.8 GiB | 28.2 GiB |
+| 16 GB M4 Mac (SSD) | 1 row of 256 tokens | 13.8 | 9.7 GiB | unified |
+| 16 GB M4 Mac (SSD) | 1 row of 1,024 tokens | 50.6 | 8.9 GiB | unified |
+
+### Changed
+- The word tables are read from disk as needed while loading, and Muse Glimmer 1.5's vision part is not read at all, so loading needs less system RAM.
+- Muse Glimmer 1.5 defaults to one layer a block at every length.
+- Dense models with a chunked output head use a little less memory, with the same adapter and speed.
+- `.txt` files are read as one row per line in both `poros data` and `poros train`.
+- Quoted module lists such as `'["q_proj","v_proj"]'` are read as module names.
+- `Run.create` names the setting you meant on unrecognized arguments, such as `"Use rank="` or `"Did you mean warmup_steps=?"`.
+
+### Fixed
+- After a short run or one at a low learning rate, such as preference training or the Mac recipes, `poros export --format merged` in 1.0.6 and earlier silently rounded away part or most of the adapter's change (held-out loss 0.659 against 0.516 on Muse Glimmer 1.5). The export now keeps it, and `--json` reports how much was kept. If you merged such an adapter, export it again.
+- On Qwen3 (the models that can think, such as Qwen3-8B; not the 2507 Instruct or Coder ones), Qwen3.5 and Qwen3.6-35B-A3B, chats with several answers trained only the last answer in 1.0.6 and earlier, although `train_on: answers` (the default) means all of them. Tool-call chats could lose answers the same way, and chats that end on a user's message were left out. These answers are now trained, except an earlier answer on Qwen3 that begins with a blank line. Runs on such chats train differently from before: train them again to get the full effect. If an unfinished run from an earlier version is refused on resume because its rows differ, start it again.
+- Targeting `embed_tokens` or `lm_head` beside other LoRA targets left them at their starting values without warning. New runs with those targets are now refused before `--overwrite` deletes an earlier run, while earlier runs still resume, score, export and start new ones with `--from`.
+- Chats with a `tool_calls` field trained without the calls and without warning in 1.0.6 and earlier. `poros data` and `poros train` now refuse such rows and name the first one; a call written into a message's `content` trains.
+- Training into a folder keeps a `README.md` you wrote yourself, and `--overwrite` removes only the adapter, `checkpoint-<number>` folders and run files by the names Poros gives them. A merged export is refused in a folder that holds `adapter_config.json`.
+- Running two trainings in one Python process with different `precision` or `linear_attention` settings trained the second run with the earlier run's setting on dense Qwen3.5, 3.6 and 3.8 models. Each run now uses its own settings.
+- On dense Qwen3.5-family models, `path: sequential` differed by rounding from the default path on rows of 256 tokens and shorter. It now matches the default path's adapter, so sequential runs change bits on those rows.
+- Closing a trainer in Python kept its CUDA graph memory allocated. Closing a trainer now frees that memory.
+- Passing a short name matching one model, such as `poros train glimmer --data x` or `inkling`, opened a start card that did nothing on Enter. It now selects that model directly.
+- `poros init` wrote a short model ID that `poros train` then rejected. It now writes the model's full ID.
+- Mac: `poros.Run.open` refused every saved run. Saved runs now open normally.
+- Mac: `poros train` asked for room to download a model again when its finished 4-bit copy was already on disk. It now uses the existing copy.
+- Mac: `poros.Run` showed `"peak 0.0 GiB"`. It now shows the measured peak.
+- Mac: the memory guard did not start until after initial held-out scoring. It now covers scoring and reference passes from the start to the last update, stopping cleanly mid-pass while keeping finished updates.
+- Mac: since 1.0.5, runs made through `poros.Run` or a recipe had a rounding difference from the certified adapter (not a quality difference). They match the certified adapter again, so runs trained that way on 1.0.5 or 1.0.6 will not repeat exactly.
+
 ## [1.0.6] - 2026-12-17
 
 Poros 1.0.6 adds LoRA training and rendering for speech, music, images and video. Python, the

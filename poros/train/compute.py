@@ -52,6 +52,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: What a Muse Glimmer's layer graphs take beside its kept values, at any card: 1.5 GiB in a run of
+#: 14 lengths up to 743 tokens on an RTX 4090 (one layer's dequantized weights are 0.9 of it).
+GLIMMER_GRAPHS = 2 << 30
+# Kept values leave KEEP_FREE of a card of more than KEEP_CARD bytes free: with a sixth an RTX 4090
+# peaked at 20.1 GiB of nvidia-smi's (1 x 4, rows of every length up to 1,024 tokens).
+KEEP_CARD, KEEP_FREE = 20 << 30, 0.18
 # What a looped decoder's run records of its loop (ran_compute's visit_major and
 # visit_major_reason; poros.train.visit_major), beside ran_path and path_reason.
 VISIT_MAJOR_WAITS = "off until update 1 is measured"
@@ -254,6 +260,10 @@ class RunCompute:
         # the longest row its data holds (data_longest; None: max_seq_length bounds it), and once
         # blocks are kept: the full shape they were sized beside, their ids, the room left over
         self._data_longest: Optional[int] = None
+        self.glimmer_two_passes = False  # ``two_passes``' answer
+        self._data_shortest = 0
+        self._keep_expected = 0  # dense_spans: the kept values' room, before update 1 shows it
+        self._dense_group: List[tuple[int, int]] = []  # update 1's micro-batches run together
         self._dense_full: List[tuple[int, int]] = []
         self._dense_ids: List[int] = []
         self._dense_spare = 0
@@ -409,9 +419,13 @@ class RunCompute:
         if ran and cuda:  # a dense Qwen3.5's layers replayed from CUDA graphs at short rows
             from poros.core.fused import layer_graphs
 
+            self.two_passes()
             graphed = layer_graphs.install(t.model)
             if graphed:
                 self.note(layer_graphs=graphed)
+                self.fit_graphs()
+        if ran and cuda and hasattr(t.model, "modules") and fused.fixed_gemms(t.model):
+            self.note(frozen_gemms="pinned")
         if not ran:
             why = "; ".join(fused.refusals(t.model)) or "no LoRA layer the fused compute takes"
             if want:
@@ -420,6 +434,69 @@ class RunCompute:
             logger.info("fused compute off: %s", why)
             self.reasons.append(why)
         self.note(fused_compute=ran)
+
+    def two_passes(self) -> None:
+        """Whether this run's Muse Glimmer layers take their own two passes (``fused.two_passes``:
+        glimmer_layer, both passes' layer graphs, frozen_keep and the spans with it), decided here
+        alone, before a pass runs: a run set as those proven (poros.core.compute
+        .glimmer_two_passes), each block one decoder layer, all eight linears of every one LoRA'd
+        alike. Every other run keeps the fused pieces and the kept down outputs (down_keep)."""
+        from poros.core import fused
+        from poros.core.compute import glimmer_two_passes
+
+        t = self._t
+        layers = fused.glimmer_layers(t.model) if hasattr(t.model, "modules") else []
+        if not layers:
+            return
+        ranks = {fused.glimmer_ranks(m) for m in layers}
+        self.glimmer_two_passes = (
+            glimmer_two_passes(t.config) and t.block_manager is not None
+            and t.block_manager.num_blocks == len(layers) and len(ranks) == 1
+            and None not in ranks and not fused.fixed_gemms(t.model))
+        fused.two_passes(layers, self.glimmer_two_passes)
+        if not self.glimmer_two_passes:
+            self._keep_expected = 0
+
+    def fit_graphs(self) -> None:
+        """Muse Glimmer's layer graphs' budget, at most what an update without them leaves of this
+        GPU: what the run holds now (its tables, adapters and quantization states), the adapters'
+        gradients and Adam's moments to come, and the larger of the head's pass and one layer's
+        backward. An 8 GiB card has room for none (1 x 4 <= 1,024 ran out of memory in the head
+        with them); the values are the same (``layer_graphs.limit``). Another model's graphs keep
+        their share of the card."""
+        from poros.core.compute import graphs_room, head_pass_bytes, pass_rows
+        from poros.core.fused import layer_graphs
+        from poros.plan.estimate import layer_activation_bytes
+        from poros.sss.tune import vram_budget
+
+        t, cfg = self._t, self._t.config
+        layer_graphs.limit(t.device, layer_graphs.budget_share(t.device))
+        weight = getattr(_lm_head_or_none(t), "weight", None)
+        usable = vram_budget(t.device)
+        text = getattr(t.model.config, "get_text_config", lambda: t.model.config)().to_dict()
+        if (text.get("model_type") != "muse_glimmer_text" or usable is None
+                or t.block_manager is None or not isinstance(weight, torch.Tensor)):
+            return
+        shape = (pass_rows(cfg), cfg.max_seq_length)
+        slab = (self._block_dequant_mb() << 20) // max(1, cfg.block_size or 4)
+        blocks = 3 * slab // 4 * (cfg.block_size or 4)  # 4-bit, the one that runs and two coming
+        head = head_pass_bytes(int(weight.shape[0]), shape[0] * shape[1]) + blocks // 3
+        if weight.device != t.device:  # offloaded: its copy for the pass
+            head += weight.numel() * weight.element_size()
+        moments = 3 * sum(p.numel() * p.element_size() for p in t.model.parameters()
+                          if p.requires_grad)
+        # every micro-batch's last hidden state and its gradient, as the plan counts them
+        micro = 1 if train_path(cfg) == "sequential" else cfg.gradient_accumulation_steps
+        states = 2 * micro * shape[0] * shape[1] * int(text["hidden_size"]) * 4
+        need = torch.cuda.memory_allocated(t.device) + moments + states + max(
+            head, blocks + slab // 3 + layer_activation_bytes(text, "dense", [shape]))
+        room = graphs_room(usable, need, slab)
+        layer_graphs.limit(t.device, room)
+        if self.glimmer_two_passes:
+            self._keep_expected = max(0, int(usable - need - self._keep_headroom()
+                                             - min(room, GLIMMER_GRAPHS)))  # _keep_room's
+        if room < layer_graphs.budget_share(t.device):
+            self.note(layer_graphs_gib=round(room / 2**30, 2))
 
     def install_attention(self) -> None:
         """A dense model's attention kernel, decided once for the run
@@ -917,6 +994,25 @@ class RunCompute:
 
             keep_precision(self._t.config, (saved.get("ran_compute") or {}).get("precision"))
             self.install_precision()
+
+    def keep_checkpoint_gemms(self, saved: Optional[dict]) -> None:
+        """A resume, or an eval, of a checkpoint multiplies its frozen weights as its run did,
+        pinned (POROS_PACK_MICRO_BATCHES) or not: they round otherwise. No readable config
+        (``saved`` None): this run's own stands."""
+        if not isinstance(saved, dict):
+            return
+        from poros.core import fused
+
+        want = (saved.get("ran_compute") or {}).get("frozen_gemms") == "pinned"
+        if fused.pin_gemms(self._t.model, want) != want:
+            raise PorosConfigError(
+                "This checkpoint's run used pinned GEMMs (POROS_PACK_MICRO_BATCHES=1), which this "
+                "machine's cuBLASLt does not offer.", remediation="Resume it where it ran.")
+        if want:
+            self.note(frozen_gemms="pinned")
+        elif self.ran.pop("frozen_gemms", None):  # the variable's, before this resume's
+            self.note()
+        self.two_passes()
 
     def _linear_attention_kernel_refused(self) -> Optional[str]:
         """Why the kernel cannot run on this device (no CUDA GPU, or the card's probe refuses
@@ -1575,20 +1671,23 @@ class RunCompute:
 
     # -- a dense model's streamed blocks, kept on the GPU where they fit ---------------------
 
-    def data_longest(self, tokens: Optional[int]) -> None:
+    def data_longest(self, tokens: Optional[int], shortest: int = 0) -> None:
         """The longest row (tokens) of every pass the run takes, where its data is known before
         update 1 (a recipe run's training and held-out rows, as built): kept blocks are sized
         beside an update at that length instead of max_seq_length (``_keep_dense_blocks``). A
-        pass found longer gives blocks back first (``dense_fits``)."""
-        self._data_longest = int(tokens) if tokens else None
+        pass found longer gives blocks back first (``dense_fits``). ``shortest``: the shortest row
+        (0: not known), for the layer graphs' share (``_keep_room``)."""
+        self._data_longest, self._data_shortest = int(tokens) if tokens else None, int(shortest)
 
     def dense_fits(self, shapes: List[tuple[int, int]]) -> None:
         """An update (or a sequential pass) of micro-batches ``shapes`` runs next. Where one is
         longer or wider than the full shape the kept blocks were sized beside, or there are more
         of them, enough kept blocks are streamed again first to free what it adds (the dequant
-        cache too, where they are not enough): the same values, only where the bytes live
-        changes. Nothing where no block is kept."""
-        if not self._dense_ids or not shapes or not self._dense_full:
+        cache too, where they are not enough), the kept frozen outputs before them: the
+        same values, only where the bytes live changes. Nothing where neither is kept."""
+        keep, down = (getattr(self._t, name, None) for name in ("_frozen_keep", "_down_keep"))
+        if not (self._dense_ids or (keep and keep.budget) or (down and down.budget)) \
+                or not shapes or not self._dense_full:
             return
         (rows, length), count = self._dense_full[0], len(self._dense_full)
         if (len(shapes) <= count and max(r for r, _ in shapes) <= rows
@@ -1604,6 +1703,17 @@ class RunCompute:
         now = token_bytes(text, shapes=full, **args)
         was = token_bytes(text, shapes=self._dense_full, **args)
         need = None if now is None or was is None else int(max(now - was, 0)) - self._dense_spare
+        if keep and keep.budget and (need is None or need > 0):
+            given = keep.budget if need is None else min(keep.budget, need)
+            for block in keep.blocks:
+                self._t.block_manager.release_block(block)
+            keep.resize(keep.budget - given, self._t.device)  # the rest is computed again
+            need = None if need is None else need - given
+            self.note(frozen_kept_gib=round(keep.budget / 2**30, 2))
+        if down and down.budget and (need is None or need > 0):
+            down.budget, given = 0, down.budget  # those outputs are computed again from here
+            need = None if need is None else need - given
+            self.note(down_kept_gib=0)
         bm, back = t.block_manager, []
         while self._dense_ids and (need is None or need > 0):  # unknown: every one goes back
             block = self._dense_ids.pop()
@@ -1640,7 +1750,59 @@ class RunCompute:
         if self._dense_kept is None and shapes:
             self._dense_kept, self._dense_shapes = 0, shapes
 
-    def _dense_room(self, longer: int) -> int:
+    def dense_spans(self, shapes: List[tuple[int, int]]) -> List[range]:
+        """Which micro-batches of an update (``shapes``: rows, length) go forward and back together
+        (``FrozenKeep.spans``): all of them, or, where the run keeps values for the
+        rematerialization, those whose values pay. Update 1, which keeps none yet, already goes as
+        the ones after it are expected to: host RAM then never holds the block inputs of more of
+        them (8 x 2,048 tokens of Muse Glimmer 30B: 22 GiB, one at a time 2.8)."""
+        t = self._t
+        if self._keep_expected and self._dense_kept is None:
+            room, self._keep_expected = self._keep_expected, 0
+            keep = self._frozen_keep()
+            if keep is not None:
+                self._measure(keep)
+                keep.budget, t._frozen_keep = room, keep
+        keep = getattr(t, "_frozen_keep", None)
+        if keep is None or not keep.budget:
+            return [range(len(shapes))]
+        from poros.core.fused.layer_graphs import tokens
+
+        spans = keep.spans([tokens(shape, None)[1] for shape in shapes],
+                           max(n for _, n in shapes))
+        if not self._dense_group:
+            self._dense_group = max(([shapes[g] for g in gs] for gs in spans),
+                                    key=lambda group: sum(r * n for r, n in group))
+        return spans
+
+    def _measure(self, keep: Any) -> None:
+        """``FrozenKeep.measure`` on the last block that streams."""
+        bm, dev = self._t.block_manager, self._t.device
+        last = max(set(range(bm.num_blocks)) - set(getattr(bm, "resident_block_ids", ())))
+        keep.measure(bm.get_block_modules(last)[0], lambda: bm.load_block_for_inference(last, dev))
+        bm.release_block(last)
+
+    def _keep_room(self, longer: int) -> int:
+        """``_dense_room`` for a model whose layers keep values for the rematerialization
+        (poros.core.fused.frozen_keep: whatever room there is saves time, so on a large card it
+        leaves KEEP_FREE, or the headroom a decided placement leaves where that is more).
+        Its graphs come first (a layer without one waits for the host): what is left of
+        GLIMMER_GRAPHS beside what update 1's peak has of them, or nothing where every row is past
+        their length."""
+        from poros.core.fused import layer_graphs
+
+        dev = self._t.device
+        graphed = self.ran.get("layer_graphs") and self._data_shortest <= layer_graphs.MAX_TOKENS
+        layer_graphs.limit(dev, min(GLIMMER_GRAPHS, layer_graphs.budget(dev)) if graphed else 0)
+        return self._dense_room(longer, self._keep_headroom(),
+                                layer_graphs.left(dev) if graphed else 0)
+
+    def _keep_headroom(self) -> int:
+        """KEEP_FREE of a card of more than KEEP_CARD; a smaller one leaves what any run does."""
+        card = torch.cuda.get_device_properties(self._t.device).total_memory
+        return int(KEEP_FREE * card) if card > KEEP_CARD else 0
+
+    def _dense_room(self, longer: int, headroom: int = 0, graphs: Optional[int] = None) -> int:
         """Bytes the run leaves free for kept blocks (``_keep_dense_blocks``): the budget (the
         lower of the one measured when training started and now) less the reserved peak so far,
         ``longer``, the headroom a decided placement leaves (poros.plan.make: the larger of
@@ -1651,12 +1813,11 @@ class RunCompute:
         dev = self._t.device
         budget = min(int(self.vram_budget or 0), int(vram_budget(dev) or 0))
         total = torch.cuda.get_device_properties(dev).total_memory
-        headroom = max(HEADROOM_MIN_GIB * 2**30, HEADROOM_SHARE * total)
-        graphs = 0  # the layer graphs' budget (poros.core.fused.layer_graphs)
-        if self.ran.get("layer_graphs"):
+        headroom = max(headroom, HEADROOM_MIN_GIB * 2**30, HEADROOM_SHARE * total)
+        if graphs is None:  # the layer graphs' budget (poros.core.fused.layer_graphs)
             from poros.core.fused import layer_graphs
 
-            graphs = layer_graphs.held_back(dev)
+            graphs = layer_graphs.held_back(dev) if self.ran.get("layer_graphs") else 0
         return int(budget - torch.cuda.max_memory_reserved(dev) - longer - headroom - graphs)
 
     def _keep_dense_blocks(self, shapes: List[tuple[int, int]]) -> None:
@@ -1672,6 +1833,7 @@ class RunCompute:
 
         t = self._t
         bm = t.block_manager
+        keep, t._frozen_keep = getattr(t, "_frozen_keep", None), None  # dense_spans'
         if (bm is None or t.device.type != "cuda" or getattr(t, "_metal", False)
                 or getattr(bm, "ssd_store", None) is not None or self.vram_budget is None
                 or os.environ.get("POROS_KEEP_BLOCKS", "1").strip() == "0"):
@@ -1689,28 +1851,42 @@ class RunCompute:
         # the longest pass the run takes: its data's longest row where known (data_longest),
         # else max_seq_length; a longer pass later gives blocks back first (dense_fits)
         length = min(cfg.max_seq_length, self._data_longest or cfg.max_seq_length)
-        full = [(max([cfg.per_device_batch_size] + [r for r, _ in shapes]),
-                 max([length] + [n for _, n in shapes]))] * max(
-                     cfg.gradient_accumulation_steps, len(shapes))
+        # the micro-batches as the layers see them: one of all their rows where block-major packs
+        # them (poros.train.block_major._packs, which reports such shapes)
+        packed = bool(getattr(t, "_packed_micro_batches", False))
+        rows = cfg.per_device_batch_size * (cfg.gradient_accumulation_steps if packed else 1)
+        full = [(max([rows] + [r for r, _ in shapes]), max([length] + [n for _, n in shapes]))] * (
+            1 if packed else max(cfg.gradient_accumulation_steps, len(shapes)))
         text = getattr(t.model.config, "get_text_config", lambda: t.model.config)().to_dict()
         args = dict(path=train_path(cfg), entry="dense", block_size=cfg.block_size)
-        whole, this = token_bytes(text, shapes=full, **args), token_bytes(text, shapes=shapes,
-                                                                          **args)
+        # the micro-batches held at once: all of an update's, or the largest of its groups'
+        ran = self._dense_group or shapes
+        whole, this = (token_bytes(text, shapes=x, **args)
+                       for x in (full[:len(ran)] if self._dense_group else full, ran))
         if whole is None or this is None:
             return
-        room = self._dense_room(int(max(whole - this, 0)))
+        keep = keep or self._frozen_keep()
+        room = (self._dense_room if keep is None else self._keep_room)(int(max(whole - this, 0)))
         cache = ""
         if (train_path(cfg) == "efficient" and getattr(cfg, "nf4_dequant_cache_mb", 0) is None
                 and not getattr(t, "_auto_cache_mb", None)):
             # first one block's dequantized weights for all its micro-batches (the fast path's
             # cache): each 4-bit weight is dequantized twice an update instead of three times a
             # micro-batch, where a kept block saves only its copies, which overlap the compute
-            mb = self._block_dequant_mb()
+            # (none where every row replays layer graphs, which have their own copy)
+            from poros.core.fused import layer_graphs
+
+            mb = 0 if (keep is not None and self.ran.get("layer_graphs")
+                       and rows * length <= layer_graphs.MAX_TOKENS) else self._block_dequant_mb()
             if 0 < mb << 20 <= room:
                 t._auto_cache_mb, room = mb, room - (mb << 20)
                 cache = f"; one block's dequantized weights kept for its micro-batches ({mb} MiB)"
-        n = min(len(streamed), max(0, room) // max(sizes))
-        ids = [streamed[i] for i in resident_block_ids(len(streamed), n)]
+        hidden = int(text.get("hidden_size") or 0)
+        room, last, kept = self._keep_frozen(keep, full, room, max(sizes), hidden)
+        room, kept_down = self._keep_down(full, hidden, room)
+        rest = streamed[:len(streamed) - last]
+        n = min(len(rest), max(0, room) // max(sizes))
+        ids = streamed[len(rest):] + [rest[i] for i in resident_block_ids(len(rest), n)]
         moved = bm.keep_resident(ids, t.device) if ids else 0
         self._dense_kept, self._dense_ids, self._dense_full = moved, list(ids[:moved]), full
         self._dense_spare = max(0, room) - n * max(sizes)
@@ -1718,9 +1894,83 @@ class RunCompute:
                 if length < cfg.max_seq_length else "")
         why = (f"{moved} of {len(streamed)} streamed blocks kept on the GPU after update 1: "
                f"{max(0, room) / 2**30:.2f} GiB of room beside its peak, an update at the "
-               f"full shape ({(whole - this) / 2**30:.2f} GiB more{said}) and the headroom{cache}")
+               f"full shape ({(whole - this) / 2**30:.2f} GiB more{said}) and the headroom{cache}"
+               f"{kept}{kept_down}")
         self.note(resident_blocks_kept=moved, resident_blocks_reason=why)
         logger.info("dense blocks: %s", why)
+
+    def _frozen_keep(self) -> Any:
+        """The run's ``poros.core.fused.frozen_keep.FrozenKeep``, no room yet; None where nothing
+        would be kept: only block-major keeps values, where ``two_passes`` says so."""
+        from poros.core.fused import frozen_keep
+
+        t = self._t
+        if (not self.glimmer_two_passes or not frozen_keep.enabled()
+                or train_path(t.config) == "sequential" or getattr(t, "_block_major_off", False)):
+            return None
+        return frozen_keep.FrozenKeep(0, t.model, t.block_manager.block_bytes())
+
+    def _keep_down(self, full: List[tuple[int, int]], hidden: int, room: int) -> tuple[int, str]:
+        """Before kept blocks (whose copies overlap the compute): room for the down linears'
+        frozen outputs of an update at the run's full shape, rows padded to the layer graphs'
+        64-token chunks, kept from the forward pass for the rematerialization
+        (poros.core.fused.down_keep: one GEMM fewer a layer, the same bits); what does not fit is
+        computed again. Returns the room left and the reason's words."""
+        from poros.core.fused import down_keep
+
+        t = self._t
+        if train_path(t.config) == "sequential" or getattr(t, "_block_major_off", False):
+            return room, ""  # only block-major's two passes keep them
+        modules = getattr(t.model, "modules", None)
+        mlps = sum(1 for m in modules() if getattr(m, "_poros_keep_down", False)
+                   and "_poros_orig_forward" in vars(m)) if modules else 0  # the fused MLPs
+        if not (mlps and hidden and down_keep.enabled()):
+            return room, ""
+        need = mlps * hidden * 2 * sum(r * -(-n // 64) * 64 for r, n in full)
+        grant = min(need, max(0, room))
+        if not grant:
+            return room, ""
+        t._down_keep = down_keep.DownKeep(grant)
+        self.note(down_kept_gib=round(grant / 2**30, 2))
+        return room - grant, (f"; first {grant / 2**30:.2f} GiB of {need / 2**30:.2f} for the down "
+                              "linears' outputs kept for the rematerialization")
+
+    def _keep_frozen(self, keep: Any, full: List[tuple[int, int]], room: int, block: int,
+                     hidden: int) -> tuple[int, int, str]:
+        """Before kept blocks (whose copies overlap the compute): room for ``keep``, at most the
+        values of an update at the run's full shape, rows padded to the layer graphs' 64-token
+        chunks; what does not fit is computed again, or in long rows waits in host RAM
+        (``FrozenKeep.send``). First, as many of the last blocks (``block`` bytes each; copied
+        twice in a row) as give host RAM back what the block inputs of a longer update than the
+        first would take there: it holds no more than update 1 held. Returns the room left, those
+        blocks' number and the reason's words."""
+        if keep is None or room <= 0:
+            return room, 0, ""
+        t = self._t
+        bm, offl = t.block_manager, t._boundary_offload
+        if not keep.costs[0]:
+            self._measure(keep)
+        rows = [r * -(-n // 64) * 64 for r, n in full]
+        last = 0
+        if offl is not None:
+            keep.budget, keep.input = room, hidden * 4 * bm.num_blocks
+            # the most tokens held at once: shorter rows may go more at a time than the longest
+            most = max(sum(r * -(-n * part // 512) * 64 for r, n in full[gs.start:gs.stop])
+                       for part in range(1, 9) for gs in keep.spans(
+                           [r * -(-n * part // 512) * 64 for r, n in full],
+                           -(-max(n for _, n in full) * part // 8)))
+            grows = offl.shrink(most * hidden * 4 * bm.num_blocks)
+            last = min(-(-grows // block), room // block // 2, bm.num_blocks)
+        need, room = keep.need(sum(rows), max(n for _, n in full)), room - last * block
+        whole = min(need, room)
+        keep.resize(whole, t.device, keep.slot_for(most, whole) if (
+            offl and whole < need and max(n for _, n in full) >= keep.long) else 0)
+        t._frozen_keep = keep
+        self.note(frozen_kept_gib=round(keep.budget / 2**30, 2))
+        return room - whole, last, (
+            f"; first {last} last blocks for host RAM and {keep.budget / 2**30:.2f} GiB of "
+            f"{need / 2**30:.2f} for the forward pass's frozen outputs, kept for the "
+            "rematerialization, and the blocks the next one starts with")
 
     def state_restored(self) -> None:
         """A checkpoint's optimizer moments were loaded (a resume; the caller calls this only
