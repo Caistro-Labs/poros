@@ -175,7 +175,8 @@ def _trainer(*, cap, looped=False, moe=False, want=False, fused=True, metal=Fals
         model=model, _metal=metal,
         config=types.SimpleNamespace(chunked_softcap_loss=want, ran_compute=None,
                                      compute_reason=None),
-        _final_logit_softcapping=lambda: cap, _get_lm_head=lambda: lm_head)
+        _final_logit_softcapping=lambda: cap, _logit_scale=lambda: None,
+        _get_lm_head=lambda: lm_head)
     t.compute = RunCompute(t)
     t.head = DeviceHead(t)
     if fused:

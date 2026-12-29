@@ -134,6 +134,20 @@ def test_a_validated_family_is_not_asked_and_not_marked(home, capsys):
     assert "support" not in info["runs"][0]
 
 
+def test_muse_glimmer_trains_by_its_hub_id_with_no_flag(home, capsys, monkeypatch):
+    """The catalog names it: `poros agents train <Hub id>` once stopped to ask --allow-unvalidated
+    of a family the registry has validated."""
+    import poros.core.env
+    import poros.plan.configs
+
+    config = json.loads((REAL / "muse_glimmer_1_5_30b.json").read_text())
+    monkeypatch.setattr(poros.plan.configs, "read_model_config", lambda *a, **k: config)
+    monkeypatch.setattr(poros.core.env, "host_ram_free", lambda: 64.0)  # not this machine's
+    code, obj = say(["train", "meta-models/Muse-Glimmer-1.5-30B", "--data", "notes.jsonl",
+                     "--steps", "3", "--seq-len", "4096"], home, capsys)
+    assert code == 0 and obj["schema"] == "poros.train.v1", obj
+
+
 @pytest.mark.parametrize("config, dtype, words", [
     ({"model_type": "evil_net", "auto_map": {"AutoModelForCausalLM": "evil.Net"}}, "",
      "its own code"),

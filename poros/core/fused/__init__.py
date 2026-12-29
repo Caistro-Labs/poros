@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import sys
 import types
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -49,8 +50,8 @@ logger = logging.getLogger(__name__)
 # down(act(gate(x)) * up(x)) with act SiLU; the decoder layer adds the MLP output straight to the
 # residual (no norm after the MLP), which is what lets ``output_unused`` skip the down GEMM.
 QKV_ATTENTION = ("Qwen2Attention", "Qwen3Attention", "LlamaAttention", "MistralAttention",
-                 "Qwen3_5Attention")
-SWIGLU_MLP = ("Qwen2MLP", "Qwen3MLP", "LlamaMLP", "MistralMLP", "Qwen3_5MLP")
+                 "Qwen3_5Attention", "MuseGlimmerTextAttention")
+SWIGLU_MLP = ("Qwen2MLP", "Qwen3MLP", "LlamaMLP", "MistralMLP", "Qwen3_5MLP", "MuseGlimmerTextMLP")
 # A Gated DeltaNet's input projections run as one group over their shared input, as q/k/v do
 # (in_proj_a, the fourth, alone): one cast of the input, one product of the stacked A's, one
 # input gradient for the three. Named in the order the layer calls them.
@@ -59,6 +60,10 @@ GDN_INPUTS = {"Qwen3_5GatedDeltaNet": ("in_proj_qkv", "in_proj_z", "in_proj_b")}
 # MLP's down linear make in their epilogues (``_zc_layer_forward``): the same fp32 sums, two
 # passes over the hidden states fewer
 RESIDUAL_EPILOGUE_LAYERS = ("Qwen3_5DecoderLayer",)
+# Muse Glimmer's decoder layers: transformers' forward over the fused pieces and three kernels of
+# its own (poros.core.fused.glimmer: q/k norm with the rotary, the output gate, the post norms with
+# their residual adds)
+GLIMMER_LAYERS = ("MuseGlimmerTextDecoderLayer",)
 RESIDUAL_MLP_LAYERS = ("Qwen2DecoderLayer", "Qwen3DecoderLayer", "LlamaDecoderLayer",
                        "MistralDecoderLayer", "Qwen3_5DecoderLayer")
 
@@ -67,12 +72,12 @@ RESIDUAL_MLP_LAYERS = ("Qwen2DecoderLayer", "Qwen3DecoderLayer", "LlamaDecoderLa
 # (weight times the normalized row times silu(gate)) through one kernel each way
 # (``poros.moe.qwen4.gdn_kernels._RMSNormGatedFn``). fp32 inputs, frozen weights; the row's mean
 # is a tree sum, so values differ from transformers' by fp32 rounding.
-ZC_RMS_NORMS = ("Qwen3_5RMSNorm",)
+ZC_RMS_NORMS = ("Qwen3_5RMSNorm", "MuseGlimmerTextCenteredRMSNorm")
 # Qwen3.5's full attention: its unmasked causal fp32 calls (every training row's) through
 # ``attention.fp32_attention_forward`` (poros.core.fused.attn32: fp32 accuracy on the tensor
 # cores) instead of SDPA's math backend or its memory-efficient kernel; values differ from
 # theirs by fp32 rounding. A masked call keeps the model's attention.
-FP32_ATTENTION = ("Qwen3_5Attention",)
+FP32_ATTENTION = ("Qwen3_5Attention", "MuseGlimmerTextAttention")
 GATED_RMS_NORMS = ("Qwen3_5RMSNormGated",)
 
 # Decoder layers run whole by ``_layer_forward`` (transformers' Qwen2 layer + attention code,
@@ -302,8 +307,13 @@ def _mlp_forward(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
         return self._poros_orig_forward(x)
     skip = bool(getattr(self, "_poros_output_unused", False))
     res = vars(self).pop(_RES, None)  # the layer's residual (_zc_layer_forward), added here
-    return SwiGLUMLP.apply(x, res, gate, up, down, skip, gate.A, gate.B, up.A, up.B, down.A,
-                           down.B)
+    from poros.core.fused import down_keep
+
+    kept = down_keep.slot(self, x)
+    out = SwiGLUMLP.apply(x, res, gate, up, down, skip, kept, gate.A, gate.B, up.A, up.B, down.A,
+                          down.B)
+    down_keep.done(self, kept)
+    return out
 
 
 def _frozen_f32(w: Any, x: torch.Tensor) -> bool:
@@ -437,7 +447,7 @@ def _layer_forward(self: nn.Module, hidden_states: torch.Tensor,
     h1 = LoraLinears.apply(o, hidden_states, [lo], -1, None, lo.A, lo.B)[0]
     n2 = RMSNorm.apply(h1, ln2.weight, ln2.variance_epsilon)
     skip = bool(getattr(mlp, "_poros_output_unused", False))
-    return SwiGLUMLP.apply(n2, h1, lg, lu, ld, skip, *_params([lg, lu, ld]))
+    return SwiGLUMLP.apply(n2, h1, lg, lu, ld, skip, None, *_params([lg, lu, ld]))
 
 
 def install(model: nn.Module) -> Dict[str, int]:
@@ -461,6 +471,13 @@ def install(model: nn.Module) -> Dict[str, int]:
         if name in RESIDUAL_EPILOGUE_LAYERS and "_poros_orig_forward" not in vars(mod):
             mod._poros_orig_forward = mod.forward
             mod.forward = types.MethodType(_zc_layer_forward, mod)
+        if name in GLIMMER_LAYERS and torch.cuda.is_available() \
+                and "_poros_orig_forward" not in vars(mod):
+            from poros.core.fused.glimmer import glimmer_layer_forward
+
+            mod._poros_orig_forward = mod.forward
+            mod.forward = types.MethodType(glimmer_layer_forward, mod)
+            mod.mlp._poros_keep_down = True  # its post-FFN norm reads the MLP's output
         if (name in ZC_RMS_NORMS or name in GATED_RMS_NORMS) \
                 and "_poros_orig_forward" not in vars(mod):
             mod._poros_orig_forward = mod.forward
@@ -493,12 +510,78 @@ def install(model: nn.Module) -> Dict[str, int]:
             mod._poros_peft_forward = mod.forward
             mod.forward = types.MethodType(_linear_forward, mod)
             counts["linears"] += 1
+    pin_gemms(model, os.environ.get("POROS_PACK_MICRO_BATCHES", "0").strip() == "1")
     setattr(model, _ATTR, counts)
     setattr(model, _REFUSED_ATTR, refused)
     for why in refused:
         logger.warning("fused compute: %s; those layers run their own forward", why)
     logger.info("fused compute installed: %s", counts)
     return dict(counts)
+
+
+def glimmer_layers(model: nn.Module) -> List[nn.Module]:
+    """``model``'s Muse Glimmer decoder layers that run fused, in order."""
+    return [m for m in model.modules()
+            if type(m).__name__ in GLIMMER_LAYERS and "_poros_orig_forward" in vars(m)]
+
+
+def glimmer_ranks(layer: nn.Module) -> Optional[Tuple[int, ...]]:
+    """The LoRA ranks of a Muse Glimmer layer's eight linears where all are LoRA'd NF4 ones in bf16
+    and the MLP's pad to one rank, as its own two passes (``two_passes``) take them; else None."""
+    from poros.core.fused_tiles import pad
+
+    attn, mlp = layer.self_attn, layer.mlp
+    linears = (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj, attn.o_proj,
+               mlp.gate_proj, mlp.up_proj, mlp.down_proj)
+    if not all(_static_ok(m) and _adapter(m) is not None
+               and m.base_layer.compute_dtype == torch.bfloat16 for m in linears):
+        return None
+    ranks = tuple(int(m.lora_A[_adapter(m)].weight.shape[0]) for m in linears)
+    return ranks if len({pad(r) for r in ranks[5:]}) == 1 else None
+
+
+def two_passes(layers: List[nn.Module], on: bool) -> None:
+    """``on``: Muse Glimmer's ``layers`` run block-major's two passes as ``glimmer_layer`` writes
+    them out, both from layer graphs in short rows, and keep values between them (``frozen_keep``).
+    Else, as installed: the fused pieces under autograd, the down linear's output alone kept
+    (``down_keep``). The same bits either way; ``RunCompute.two_passes`` decides, before a pass
+    runs."""
+    from poros.core.fused import frozen_keep
+
+    for layer in layers:
+        layer._poros_two_passes, layer.mlp._poros_keep_down = on, not on
+        for found in ("_poros_lg_kind", "_poros_lg_owners"):  # the layer graphs', of the other way
+            layer.__dict__.pop(found, None)
+    frozen_keep.mark(layers, on)
+
+
+def pin_gemms(model: nn.Module, on: bool) -> bool:
+    """``on`` (a run's ``POROS_PACK_MICRO_BATCHES=1``, or its checkpoint's): a Muse Glimmer's
+    frozen GEMMs through ``fixed_gemm`` (a row's bits the same at any row count, so its
+    micro-batches may run as one, every path alike: ``block_major._pack``): all its LoRA'd NF4
+    linears or, where any shape has no such algorithm, none (and nothing packs). Returns whether
+    they are. Off by default: torch's cuBLAS is faster where nothing packs (1 x 4 at 1,024 tokens,
+    RTX 4090: 2.673 s an update against 2.735)."""
+    layers = glimmer_layers(model)
+    if not layers:
+        return False
+    import bitsandbytes as bnb
+
+    from poros.core.fused import fixed_gemm
+
+    bases = [m.base_layer for layer in layers for m in layer.modules() if _static_ok(m)]
+    nf4 = [m for layer in layers for m in layer.modules() if isinstance(m, bnb.nn.Linear4bit)]
+    on = (on and len(bases) == len(nf4) > 0  # every frozen linear adapted, or none pinned
+          and all(b.compute_dtype == torch.bfloat16 and b.bias is None for b in bases)
+          and fixed_gemm.ready((b.in_features, b.out_features) for b in bases))
+    for m in (*bases, *layers):
+        m._poros_fixed = on
+    return on
+
+
+def fixed_gemms(module: nn.Module) -> bool:
+    """Whether ``module``'s frozen GEMMs run through ``fixed_gemm`` (``pin_gemms``)."""
+    return any(m.__dict__.get("_poros_fixed") for m in module.modules())
 
 
 def _keep_unfit_ranks(model: nn.Module) -> List[str]:
@@ -585,6 +668,8 @@ def output_unused(layers: List[nn.Module]) -> Iterator[None]:
         if (type(last).__name__ in RESIDUAL_MLP_LAYERS and cand is not None
                 and "_poros_orig_forward" in vars(cand)):
             mlp = cand
+        elif vars(last).get("_poros_two_passes"):
+            mlp = last  # its down GEMM runs (the norm after it reads it): one graph for both passes
     if mlp is None:
         yield
         return

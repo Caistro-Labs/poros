@@ -47,7 +47,7 @@ From a config file:
 poros init run.yaml -m Qwen/Qwen2.5-7B-Instruct -d ./notes.jsonl -o ./run
 poros train run.yaml --steps 200 --json        # progress in ./run/events.jsonl
 poros train run.yaml --resume-from latest      # the same results at the same step count
-poros export ./run -o ./merged                 # bf16, for transformers, vLLM or TGI
+poros export ./run -o ./merged                 # bf16, for transformers or vLLM
 ```
 
 `--resume-from latest` needs a checkpoint: one every `save_steps` updates (500 unless set; `poros

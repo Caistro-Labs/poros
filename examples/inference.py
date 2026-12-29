@@ -35,7 +35,7 @@ with torch.no_grad():
 print(tokenizer.decode(out[0], skip_special_tokens=True))
 
 # Option B: merge the adapter into the base once, and serve the merged model.
-# For vLLM / TGI / a plain transformers load, merge the adapter into the base
+# For vLLM / a plain transformers load, merge the adapter into the base
 # and save a standalone model directory (this is what `poros export` does):
 #
 #     poros export ./poros_output/qwen7b-lora -o ./merged

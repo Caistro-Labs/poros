@@ -9,7 +9,7 @@ the base waits and which settings to pick for your machine.
 Poros trains LoRA adapters, small matrices added to a model whose own weights stay frozen and
 quantized to 4 bits (NF4). In each step:
 
-1. Poros copies a block of layers to the GPU (`block_size`: defaults to 4, or 1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models up to 2,048 tokens on an NVIDIA GPU).
+1. Poros copies a block of layers to the GPU (`block_size`: defaults to 4, or 1 on a Mac and, on an NVIDIA GPU, on Muse Glimmer and on dense Qwen3.5, 3.6, and 3.8 models up to 2,048 tokens).
 2. It runs the block and lets it go, while the next block is already being copied in.
 3. In the backward pass, it copies each block in again, recomputes it, and computes the adapters'
    gradients.

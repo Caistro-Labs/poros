@@ -58,6 +58,7 @@ def test_merged_is_the_round_trip_plus_the_delta_rounded_once(run, tmp_path):
     adapter = load_file(run_dir / "adapter_model.safetensors")
     assert before.keys() == after.keys()
     folded = 0
+    moved = whole = 0.0
     for name, weight in before.items():
         a = adapter.get(f"base_model.model.{name.removesuffix('.weight')}.lora_A.weight")
         if a is None:
@@ -69,8 +70,13 @@ def test_merged_is_the_round_trip_plus_the_delta_rounded_once(run, tmp_path):
         want = (seen.float() + delta).to(weight.dtype)
         assert _bytes(after[name]) == _bytes(want)
         assert delta.abs().max() > 0
+        moved += float(((want.float() - seen.float()) * delta).sum())
+        whole += float((delta * delta).sum())
         folded += 1
     assert folded == 7 * tiny.tiny_config().num_hidden_layers
+    from poros.train.export import kept_share
+
+    assert kept_share() == pytest.approx(moved / whole, abs=1e-4)
 
 
 def test_merged_loads_in_vanilla_transformers_with_the_base_files(run, tmp_path):

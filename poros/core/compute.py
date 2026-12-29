@@ -35,6 +35,7 @@ The MoE Qwen3.5 types stay on the reference.
 from __future__ import annotations
 
 import importlib.util
+import os
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -291,6 +292,16 @@ def logit_softcap(*configs: Any) -> Optional[float]:
     the planner's config.json: json_logit_softcap."""
     for config in configs:
         value = text_config_value(config, "final_logit_softcapping")
+        if value is not None:
+            return value
+    return None
+
+
+def logit_scale(*configs: Any) -> Optional[float]:
+    """The factor a model's loaded configs multiply the LM head's logits by before any soft cap
+    (``output_multiplier``, Muse Glimmer), the first that sets one, or None."""
+    for config in configs:
+        value = text_config_value(config, "output_multiplier")
         if value is not None:
             return value
     return None
@@ -947,3 +958,37 @@ def linear_attention_choice(cfg: Any, *, model_type: Optional[str], cuda: bool,
     if cuda:
         return LinearAttentionChoice("kernel", LINEAR_ATTENTION_DEFAULT)
     return LinearAttentionChoice("reference", LINEAR_ATTENTION_NO_CUDA)
+
+
+#: What a run's allocator leaves cached, and one capture past the budget, beside the layer graphs.
+GRAPHS_MARGIN = 768 << 20
+
+
+def glimmer_two_passes(cfg: Any, block_size: Optional[int] = None) -> bool:
+    """Whether a Muse Glimmer run set as ``cfg`` may take the two passes written for it
+    (poros.core.fused.two_passes), which the plan reads too: only what is proven to train the same
+    bits on them, and faster. One layer a block, streamed from host RAM, NF4 in bf16 at full
+    precision, no dropout, GEMMs not pinned, a LoRA on every linear layer (the default, all-linear
+    or their names; a pattern's reach is not known here). The model's own half is
+    RunCompute.two_passes'."""
+    named = cfg.lora_target_modules
+    every = named in (None, "all-linear") or isinstance(named, (list, tuple)) and set(named) >= {
+        f"{p}_proj" for p in ("q", "k", "v", "o", "gate", "up", "down")}
+    return (every and (block_size or cfg.block_size) == 1 and not cfg.resident_blocks
+            and cfg.store != "ssd" and cfg.quantization == "nf4" and cfg.torch_dtype == "bfloat16"
+            and cfg.precision != "fast" and not cfg.lora_dropout
+            and os.environ.get("POROS_PACK_MICRO_BATCHES", "0").strip() != "1")
+
+
+def graphs_room(usable: float, need: float, slab: float) -> int:
+    """Bytes the layer graphs (poros.core.fused.layer_graphs) may take of ``usable``, beside the
+    ``need`` of an update without them; 0 where not even their ``slab`` (one layer's dequantized
+    weights) fits. How many graphs a run has never changes a value, so this may follow the room."""
+    left = usable - need - GRAPHS_MARGIN
+    return int(left) if left >= slab else 0
+
+
+def head_pass_bytes(vocab: int, tokens: int) -> int:
+    """The logits' buffers of poros.Run's chunked head on a soft-capped head (head_holds: four of
+    RUN_HEAD_CHUNK rows at most)."""
+    return 4 * min(RUN_HEAD_CHUNK, tokens) * vocab * 4

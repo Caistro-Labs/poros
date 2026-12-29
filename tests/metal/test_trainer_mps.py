@@ -67,7 +67,7 @@ def _on_mps(tr, monkeypatch):
     sample = machine.MemSample(allocated=1, driver=2, footprint=3, swap=4, pressure=1)
     monkeypatch.setattr(machine, "memory_sample", lambda device: sample)
     idle = SimpleNamespace(fired=threading.Event(), stop=lambda: None, swap_growth=0)
-    monkeypatch.setattr(watchdog, "Watchdog", lambda guard: idle)
+    monkeypatch.setattr(watchdog, "Watchdog", lambda **kwargs: idle)
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +387,7 @@ def test_both_oom_forms_map_wherever_they_arrive(fake_mps, monkeypatch, exc, att
             tr.train(_loader(torch, cfg.vocab_size), steps=3)
         if isinstance(exc, torch.OutOfMemoryError):  # a command buffer: the machine short of memory
             assert "This Mac ran out of memory at step 0" in str(raised.value)
-            assert "poros runs continue" in raised.value.info.remediation
+            assert "start the run again" in raised.value.info.remediation  # no checkpoint yet
         else:  # the allocator's cap: a shorter row, never closing apps
             assert f"{watchdog.CAP_WHY} at step 0" in str(raised.value)
             assert "--seq-len" in raised.value.info.remediation
@@ -436,3 +436,15 @@ def test_the_live_report_reads_the_one_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(machine, "memory_sample", lambda device: sample)
     report = tr._step_report(1.0, 1.0)
     assert (report.vram_gb, report.vram_peak_gb) == (7.0, 9.0)
+
+
+def test_the_step_line_says_a_macs_peak(tmp_path, monkeypatch, capsys):
+    """What a poros.Run script prints a step: "peak 0.0 GiB" on a Mac in 1.0.6."""
+    tr, _ = _trainer(str(tmp_path))
+    tr.history.losses.append(1.0)
+    monkeypatch.setattr(tr, "_progress_enabled", lambda: True)
+    _on_mps(tr, monkeypatch)
+    sample = machine.MemSample(allocated=1, driver=2, footprint=9 * 2**30)
+    monkeypatch.setattr(machine, "memory_sample", lambda device: sample)
+    tr._log_step(1.0, 1.0)
+    assert "peak 9.0 GiB" in capsys.readouterr().out

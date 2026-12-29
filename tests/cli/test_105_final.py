@@ -45,7 +45,7 @@ def test_an_overwrite_clears_the_old_runs_cached_reference(tmp_path):
     from poros.cli.verbs.train_run import _clear_previous
 
     (tmp_path / "reference").mkdir()
-    (tmp_path / "reference" / "abc.pt").write_bytes(b"old")
+    (tmp_path / "reference" / "0123456789abcdef.pt").write_bytes(b"old")
     _clear_previous(tmp_path)
     assert not (tmp_path / "reference").exists()
 

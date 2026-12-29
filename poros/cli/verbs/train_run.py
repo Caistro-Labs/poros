@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator, Optional, Union
 
@@ -36,7 +38,7 @@ if TYPE_CHECKING:
 
 _CANCELLED = (7, 130)  # E_JOB_CANCELLED (a stop request), E_INTERRUPTED (ctrl-c)
 # a run's own files, besides checkpoints
-_PREVIOUS = ("events.jsonl", "receipt.json", "report.md", "config.resolved.json")
+_PREVIOUS = ("events.jsonl", "receipt.json", "config.resolved.json")
 
 
 def config_dict(a: "TrainAction", output_dir: str) -> dict:
@@ -193,9 +195,19 @@ def plan_said(a: "TrainAction") -> dict:
             "learning_rate": a.lr, "recipe": a.recipe, "save_steps": save,
             "keeps": keeps(save, a.steps, int(setting("save_total_limit")))}
     plan = getattr(a, "plan", None)
-    from poros.plan.make import host_tight
+    from poros.plan.make import gpu_unmeasured, host_tight
 
+    if plan is not None and getattr(plan, "path", None):  # a Mac has no path to choose
+        said["path"] = plan.path
+        if plan.path_reason:
+            from poros.cli.sheets.fit import plain
+
+            said["path_reason"] = plain(plan.path_reason)
+        if plan.peak_host_ram.value is not None:
+            said["host_ram_gib"] = plan.peak_host_ram.value
+            said["host_ram_free_gib"] = plan.host_ram_free_gib
     warned = [w for w in (a.shape == "chats" and base_on_chats(a.model),
+                          plan is not None and gpu_unmeasured(plan),
                           plan is not None and host_tight(plan)) if w]
     if warned:
         said["warning"] = "; ".join(warned)
@@ -229,10 +241,16 @@ def plan_said(a: "TrainAction") -> dict:
 
 def _clear_previous(out: Path) -> None:
     """What a previous run left in ``out``: its checkpoints, adapter, events and cached DPO
-    reference. Called once this run's checks have passed; config.resolved.json is by then this
-    run's own."""
-    for d in (*out.glob("checkpoint-*"), out / "reference"):
-        shutil.rmtree(d, ignore_errors=True)
+    reference, by the names Poros gives them. Called once this run's checks have passed;
+    config.resolved.json is by then this run's own."""
+    for d in out.glob("checkpoint-*"):
+        if re.fullmatch(r"checkpoint-\d+(\.tmp|\.old)?", d.name):
+            shutil.rmtree(d, ignore_errors=True)
+    for f in (out / "reference").glob("*.pt"):
+        if re.fullmatch(r"[0-9a-f]{16}\.pt", f.name):  # a Data's fingerprint
+            f.unlink()
+    with suppress(OSError):  # not there, or it holds files of the user's
+        (out / "reference").rmdir()
     for name in (
         *(n for n in _PREVIOUS if n != "config.resolved.json"),
         "adapter_model.safetensors",
@@ -341,6 +359,17 @@ def _train(
             error={"exit_code": 1, "message": type(exc).__name__},
         )
         raise
+    finally:  # a template that wrote the date: the command that repeats the run names it
+        from poros.core import template_guard
+
+        if template_guard.date_read() and "template_date" not in a.config:
+            a.config["template_date"] = cfg.template_date
+            record = run_dir / "action.json"  # as it is but for the date: a continue's ``a``
+            said = json.loads(record.read_text())  # holds less (``_NOT_THE_FOLDERS``)
+            said["config"] = {**said.get("config", {}), "template_date": cfg.template_date}
+            if "command" in said:
+                said["command"] += " " + shlex.quote(f"template_date={cfg.template_date}")
+            runs.write_json(record, said)
     runs.update(run_dir, state="succeeded", finished_at=runs.now())
     return metrics
 

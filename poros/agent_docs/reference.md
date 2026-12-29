@@ -33,7 +33,7 @@ people: https://caistrolabs.com/docs (`poros docs` offline).
 | `checkpoint download <path> [-o DIR] [--force]` | a copy in `<DIR>/<run>_weights_<step>/`, the current folder by default | `poros.checkpoints.v1` |
 | `checkpoint delete [paths] [--run-id ID] [--before DATE] [--after DATE] [-y]` | permanent; a running run's are refused | `poros.checkpoints.v1` |
 | `checkpoint storage` | the size of each run's checkpoints, and of all | `poros.checkpoints.v1` |
-| `export <run> [--merged] [--output DIR]` | an adapter, or with `--merged` a whole model: `output`, `base_model`, `base_revision`, `load` (one line of python) and `note` | `poros.export.v1` |
+| `export <run> [--merged] [--output DIR]` | an adapter, or with `--merged` a whole model: `output`, `base_model`, `base_revision`, `load` (one line of python) and `note`; a merge's `kept` (the share of the adapter's change left once rounded), `random_rounding` (true: a small change, kept by rounding weights up or down at random) and, outside 0.9 to 1.1, a `warning` | `poros.export.v1` |
 | `eval [<run>\|<path>] [--data FILE] [--rows N] [--checkpoint STEP\|best\|final]` | score a run beside its base, on CUDA or a Mac: losses, rows improved, answers that end | `poros.eval.v1` |
 | `chat <run> --prompt TEXT [--compare]` | the run's answer; `--compare`: the base's too | `poros.chat.v1` |
 | `recipes [show\|save\|share\|copy]` | whole setups (Poros's: `certified`, its `here`), a run as one | `poros.recipes.v1` |

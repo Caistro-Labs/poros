@@ -98,7 +98,7 @@ def test_the_classic_head_is_decided_as_before(fused, labels, cap, loss, bias, f
     t = SimpleNamespace(
         compute=SimpleNamespace(fused_ran=fused), _metal=False,
         model=SimpleNamespace(**({"_poros_moe_store": object()} if moe else {})),
-        _final_logit_softcapping=lambda: cap, _get_lm_head=lambda: lin,
+        _final_logit_softcapping=lambda: cap, _logit_scale=lambda: None, _get_lm_head=lambda: lin,
         _table_dtype=lambda w: torch.float32 if fp32 else torch.bfloat16)
     head = DeviceHead(t)
     head.softcap_loss = 30.0 if loss else None

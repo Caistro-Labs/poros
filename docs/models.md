@@ -17,6 +17,7 @@ poros models                    # the models Poros names, with recipes certified
 | Qwen3.5, Qwen3.6, Qwen3.8 | `qwen3_5`, `qwen3_5_text` | dense |
 | Gemma 3 | `gemma3`, `gemma3_text` | dense |
 | Gemma 4 (not E2B and E4B) | `gemma4`, `gemma4_text` | dense |
+| Muse Glimmer 1.5 (Muse-Glimmer-1.5-30B; validated on Linux with an NVIDIA GPU; on a Mac, trains without `--unvalidated`, 16 GB M4 row `checked` at 256-token rows; its text model trains and its vision tower does not; [what it needs](#memory-and-speed)) | `muse_glimmer` | dense |
 | Qwen3-MoE (Qwen3-30B-A3B, Qwen3-Coder-30B-A3B) | `qwen3_moe` | MoE |
 | Qwen3.5 / 3.6 MoE (Qwen3.6-35B-A3B) | `qwen3_5_moe`, `qwen3_5_moe_text` | MoE |
 | Gemma 4 MoE (gemma-4-26B-A4B) | `gemma4_moe` | MoE |
@@ -99,7 +100,8 @@ a Mac, see [A model Poros has not validated](mac.md#a-model-poros-has-not-valida
 ## Memory and speed
 
 Every table entry is a measured `poros train` run from the benchmark logs, with no estimates. In the
-Setting column, `defaults` means plain `poros train MODEL --data FILE`, recipe `name` refers to a
+Setting column, `defaults` means plain `poros train MODEL --data FILE` at the row length shown
+(`--seq-len` sets it), recipe `name` refers to a
 built-in recipe from `poros recipes`, and `linear_attention=kernel` marks a run that set the kernel
 by name. GPU
 memory shows peak memory allocated by the run (rounded up to one decimal place as Poros prints it),
@@ -211,6 +213,16 @@ runs train 8 rows per update, while most Mac runs train 1.
 | Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
 |---|---|---|---|---|---|---|
 | M4 Mac (16 GB) | 128 | defaults | 5.9 | - | 31.9 | 1 |
+
+### meta-models/Muse-Glimmer-1.5-30B
+
+| Card | Row length | Setting | GPU memory (GiB) | System RAM (GiB) | Seconds per update | Rows per update |
+|---|---|---|---|---|---|---|
+| M4 Mac (16 GB) | 256 | defaults | 9.7 | - | 14.4 | 1 |
+| M4 Mac (16 GB) | 512 | defaults | 8.6 | - | 22.8 | 1 |
+| M4 Mac (16 GB) | 1024 | defaults | 8.7 | - | 51.3 | 1 |
+| RTX 4090 (24 GB) | 1024 | defaults | 12.8 | 20.6 | 4.8 | 8 |
+| RTX 4090 (24 GB) | 2048 | defaults | 13.1 | 35.1 | 22.7 | 8 |
 
 For a card not listed, `poros train MODEL --data <file>` checks the run on your card before anything downloads. The runs are in the [benchmark logs](https://github.com/Caistro-Labs/poros-benchmarks).
 <!-- table:measured-end -->

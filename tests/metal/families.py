@@ -17,6 +17,9 @@ from transformers import (
     Gemma4Config,
     Gemma4ForConditionalGeneration,
     Gemma4TextConfig,
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+    MuseGlimmerTextConfig,
     Qwen2Config,
     Qwen3_5Config,
     Qwen3_5ForConditionalGeneration,
@@ -41,6 +44,7 @@ _GEMMA4 = dict(SHARED, head_dim=8, global_head_dim=8, num_global_key_value_heads
                hidden_size_per_layer_input=0, num_kv_shared_layers=0, sliding_window=4,
                enable_moe_block=False,
                layer_types=["sliding_attention", "full_attention"] * 2)
+_GLIMMER = dict(SHARED, head_dim=8, sliding_window=4)  # layers 0-2 sliding with RoPE, 3 full NoPE
 _QWEN3_5 = dict(SHARED, head_dim=8, linear_num_value_heads=8, linear_num_key_heads=2,
                 linear_key_head_dim=4, linear_value_head_dim=4, linear_conv_kernel_dim=3,
                 layer_types=["linear_attention", "full_attention"] * 2)
@@ -90,13 +94,20 @@ def config(family: str, *, tied: bool = True, softcap=None, vocab: int = VOCAB):
         return Gemma4Config(text_config=Gemma4TextConfig(**_GEMMA4, **text),
                             vision_config=_gemma4_vision(), audio_config=None,
                             attn_implementation="eager", tie_word_embeddings=tied)
+    if family == "muse_glimmer":
+        return MuseGlimmerConfig(text_config=MuseGlimmerTextConfig(**_GLIMMER, **text),
+                                 vision_config=dict(hidden_size=16, intermediate_size=16,
+                                                    num_hidden_layers=1, num_attention_heads=2),
+                                 out_hidden_size=64, projector_hidden_size=16,
+                                 attn_implementation="eager", tie_word_embeddings=tied)
     if family == "qwen3_8":
         return real_config("qwen3_8_27b", vocab=vocab, tie_word_embeddings=tied)
     raise ValueError(family)
 
 
 _WRAPPERS = {"qwen3_5": Qwen3_5ForConditionalGeneration, "gemma3": Gemma3ForConditionalGeneration,
-             "gemma4": Gemma4ForConditionalGeneration, "qwen3_8": Qwen3_5ForConditionalGeneration}
+             "gemma4": Gemma4ForConditionalGeneration, "qwen3_8": Qwen3_5ForConditionalGeneration,
+             "muse_glimmer": MuseGlimmerForConditionalGeneration}
 
 
 def real_config(name: str, *, hidden: int = SHARED["hidden_size"], vocab: int = VOCAB, **text):

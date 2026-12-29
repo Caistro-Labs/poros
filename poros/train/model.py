@@ -116,6 +116,7 @@ class PorosModel:
                 f"torch_dtype={torch_dtype!r} is not a torch dtype "
                 "(expected e.g. 'bfloat16', 'float16', 'float32')."
             )
+        target_modules = _resolve_lora_target_modules(lora_target_modules)
         model = loader() if loader is not None else _load_model(
             model_name_or_path, dtype,
             trust_remote_code=trust_remote_code,
@@ -124,11 +125,11 @@ class PorosModel:
             nf4_load_strategy=nf4_load_strategy,
             resident=resident,
             dense_store=dense_store,
+            # no adapter goes on an unadapted tower (_attach_peft_lora)
+            # (every bias trains under lora_bias "all": then the tower is read)
+            text_only=backend == "peft" and lora_bias != "all",
         )
         instance._model = model
-
-        # Resolve target modules
-        target_modules = _resolve_lora_target_modules(lora_target_modules)
 
         # Prepare for kbit training (the loader's own models are not bitsandbytes')
         if loader is None:
@@ -288,6 +289,7 @@ def _load_model(
     nf4_load_strategy: str = "gpu",
     resident: Optional[Tuple[int, int]] = None,
     dense_store: Optional[Any] = None,
+    text_only: bool = False,
 ) -> nn.Module:
     """Load a HuggingFace causal LM with its frozen base quantized to NF4."""
     try:
@@ -327,7 +329,7 @@ def _load_model(
             return load_nf4_block_streamed(
                 model_name_or_path, dtype, trust_remote_code=trust_remote_code,
                 attn_implementation=attn_implementation, revision=revision,
-                dense_store=dense_store)
+                dense_store=dense_store, text_only=text_only)
         except StreamedLoadUnsupported as exc:
             raise PorosConfigError(
                 f"store: ssd needs the streamed NF4 load, which does not take this checkpoint "
@@ -345,6 +347,7 @@ def _load_model(
             attn_implementation=attn_implementation,
             revision=revision,
             resident=resident,
+            text_only=text_only,
         )
     if nf4_load_strategy == "auto" and torch.cuda.is_available():
         # Default route: the bounded-GPU streamed load (byte-identical to
@@ -364,6 +367,7 @@ def _load_model(
             attn_implementation=attn_implementation,
             revision=revision,
             resident=resident,
+            text_only=text_only,
         ))
         if model is not None:
             return model
@@ -385,6 +389,11 @@ def _load_model(
             bnb_4bit_compute_dtype=dtype,
             bnb_4bit_use_double_quant=True,
         )
+        from poros.moe.carried import ensure_registered
+        from poros.plan.configs import read_model_config
+
+        # a wrapper with no causal-LM class mapped, by the type its config.json says
+        ensure_registered(read_model_config(model_name_or_path, revision))
         model = AutoModelForCausalLM.from_pretrained(
             model_name_or_path,
             quantization_config=bnb_config,
@@ -597,6 +606,13 @@ def _attach_peft_lora(
     sig = inspect.signature(LoraConfig)
     if target_modules is not None and "target_modules" in sig.parameters:
         lora_kwargs["target_modules"] = target_modules
+    from poros.core.arch_registry import unadapted
+
+    inside = {part for name, _ in model.named_modules() for part in name.split(".")}
+    towers = [t for t in unadapted(getattr(getattr(model, "config", None), "model_type", None))
+              if t in inside]  # a Mac's model has none: PEFT warns of a name it does not find
+    if towers:  # a text-only forward never runs them, their q_proj named or not
+        lora_kwargs["exclude_modules"] = rf"(.*\.)?({'|'.join(towers)})(\..*)?"
     if "task_type" in sig.parameters:
         lora_kwargs["task_type"] = "CAUSAL_LM"
 

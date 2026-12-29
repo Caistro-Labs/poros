@@ -295,14 +295,14 @@ def _load_shards(
     quantize: Optional[Callable[[nn.Module, str, torch.Tensor], bool]] = None,
     skip: FrozenSet[str] = frozenset(),
 ) -> Tuple[int, int]:
-    """Fill the skeleton ``model`` from its checkpoint, one shard at a time.
+    """Fill the skeleton ``model`` from its checkpoint, one tensor at a time.
 
     ``quantize(module, attr, tensor)`` places a tensor itself and returns
     True (the 4-bit parameters); every other tensor is copied in with
     ``_assign``. A key the model does not define is never read
     (``_model_keys``). Everything but ``quantize`` runs on the CPU. A model key in ``skip``
-    is never read (an SSD store's, already quantized). Returns how many tensors were quantized
-    and how many copied.
+    is never read (an SSD store's, already quantized; a tower the run never calls). Returns how
+    many tensors were quantized and how many copied.
     """
     from safetensors import safe_open
 
@@ -314,21 +314,24 @@ def _load_shards(
     left: List[str] = []
     for shard, names in sorted(_shard_map(checkpoint_dir).items()):
         shard_path = os.path.join(checkpoint_dir, shard)
-        with safe_open(shard_path, framework="pt", device="cpu") as f:
-            for name in sorted(names):
-                model_key = _remap(name)
-                if model_key not in defined:
-                    left.append(model_key)
-                    continue
-                if model_key in skip:
-                    continue
-                module, attr = _locate(model, model_key)
+        for name in sorted(names):
+            model_key = _remap(name)
+            if model_key not in defined:
+                left.append(model_key)
+                continue
+            if model_key in skip:
+                continue
+            module, attr = _locate(model, model_key)
+            # opened a tensor at a time: a mapping keeps every page read through it in this
+            # process's RAM until it goes, a whole shard's for one open the shard long
+            with safe_open(shard_path, framework="pt", device="cpu") as f:
                 tensor = f.get_tensor(name)
-                if quantize is not None and quantize(module, attr, tensor):
-                    quantized += 1
-                else:
-                    _assign(module, attr, tensor, dtype)
-                    direct += 1
+            if quantize is not None and quantize(module, attr, tensor):
+                quantized += 1
+            else:
+                _assign(module, attr, tensor, dtype)
+                direct += 1
+            del tensor
         torch.cuda.empty_cache()
     _left_out(model, left)
     return quantized, direct
@@ -349,6 +352,7 @@ def load_nf4_block_streamed(
     revision: Optional[str] = None,
     resident: Optional[Tuple[int, int]] = None,
     dense_store: Optional[Any] = None,
+    text_only: bool = False,
 ) -> nn.Module:
     """Load an NF4-quantized causal LM with bounded GPU residency.
 
@@ -363,6 +367,8 @@ def load_nf4_block_streamed(
     4-bit weights go to its ``.sss`` file instead of host RAM, the first time; a later load
     whose store matches reads none of them from the checkpoint. The model's
     ``_poros_dense_store`` is then the store, open, for the block manager to read.
+    ``text_only``: a tower no adapter is put on and no text forward runs
+    (``poros.core.arch_registry.unadapted``) is not read: its parameters stay on meta.
     """
     if not torch.cuda.is_available():
         raise RuntimeError(
@@ -429,6 +435,13 @@ def load_nf4_block_streamed(
 
         for name in resident_layer_names(model, *resident):
             on_device.update(id(m) for m in model.get_submodule(name).modules())
+    unread: FrozenSet[str] = frozenset()  # the keys of a tower this run never calls
+    if text_only:
+        from poros.core.arch_registry import unadapted
+
+        towers = set(unadapted(getattr(config, "model_type", None)))
+        unread = frozenset(k for k in _model_keys(model) if towers & set(k.split(".")))
+        on_device.update(id(m) for n, m in model.named_modules() if towers & set(n.split(".")))
     # what the host will hold: each 4-bit weight packs two values a byte
     # release_on_free: the model keeps these pages for its whole life, and gives them (and their
     # grant in the process's pin budget) back when it is freed
@@ -437,10 +450,17 @@ def load_nf4_block_streamed(
                             for p in m.parameters(recurse=False)
                             if isinstance(p, bnb.nn.Params4bit)), release_on_free=True)
     by_module = {id(m): n for n, m in model.named_modules()}
+    tables = {id(get()) for get in (model.get_input_embeddings, model.get_output_embeddings)}
     states: Dict[str, Dict[str, torch.Tensor]] = {}  # a store build's quantization states
 
     def quantize(module: nn.Module, attr: str, tensor: torch.Tensor) -> bool:
         current = getattr(module, attr, None)
+        if id(module) in tables and attr == "weight" and tensor.dtype == dtype:
+            # the checkpoint's own mapped tensor, not a copy (its mapping is its alone): host RAM
+            # holds only the rows read, and nothing where the table moves to the GPU
+            module._parameters[attr] = nn.Parameter(tensor, requires_grad=False)
+            module._parameters[attr].poros_mapped = tensor
+            return True
         if not isinstance(current, bnb.nn.Params4bit):
             return False
         # Stage one tensor on GPU, quantize, evict. Mirrors the standard
@@ -487,8 +507,8 @@ def load_nf4_block_streamed(
     try:
         quantized, direct = _load_shards(
             model, checkpoint_dir, dtype, quantize,
-            skip=frozenset(stored) if dense_store is not None and dense_store.reused
-            else frozenset())
+            skip=unread | (frozenset(stored) if dense_store is not None and dense_store.reused
+                           else frozenset()))
         if dense_store is not None:
             if dense_store.reused:
                 _from_store(dense_store, model, stored, device)
@@ -522,7 +542,7 @@ def load_nf4_block_streamed(
                 mod._buffers[bname] = buf.to(device)
 
     remaining = [
-        n for n, p in model.named_parameters() if p.is_meta
+        n for n, p in model.named_parameters() if p.is_meta and n not in unread
     ]
     if remaining:
         raise RuntimeError(
@@ -537,7 +557,7 @@ def load_nf4_block_streamed(
 
     logger.info(
         "block-streamed NF4 load complete: %d tensors quantized via a "
-        "single-tensor GPU window, %d loaded directly to CPU",
+        "single-tensor GPU window or kept mapped, %d loaded directly to CPU",
         quantized, direct,
     )
     attempt = _ATTEMPT.get()

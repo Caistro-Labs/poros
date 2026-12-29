@@ -40,7 +40,7 @@ from poros.core.config import PorosConfig
 from poros.core.errors import EXIT_CODES, PorosStepCheckError
 from poros.data import Data
 from poros.losses import cross_entropy
-from poros.metal import load, machine, nf4, source, store
+from poros.metal import chunked, load, machine, nf4, source, store
 from poros.metal.capture import TranscriptWriter, capture
 from poros.metal.head import ChunkedHead
 from poros.metal.prove import pin
@@ -124,8 +124,10 @@ def poison_released(manager, layers) -> None:
 class _NoReadAhead:
     """A source whose every read happens when it is asked for."""
 
+    fallback_reason = None
+
     def __init__(self, layers):
-        self.acquire = layers.acquire
+        self.acquire, self.keep = layers.acquire, layers.keep
 
     def prefetch(self, layer):
         pass
@@ -189,7 +191,7 @@ def chat_rows(vocab: int, seq: int, rows: int, g: int) -> Data:
     return Data(items, batch_size=g)
 
 
-def _one_graph_logits(trainer, batch):
+def _one_graph_hidden(trainer, batch):
     """The trainer's own pieces with no block Function and no remat."""
     if trainer._visit_runner is not None:
         # One graph over a looped decoder sums the gradient its visits fan out in another order
@@ -200,11 +202,17 @@ def _one_graph_logits(trainer, batch):
     hidden = hidden.detach().requires_grad_(True)
     for block in range(trainer.block_manager.num_blocks):
         hidden = trainer._forward_block_layers(block, hidden, mask, positions, checkpoint=False)
+    return hidden, labels
+
+
+def _one_graph_logits(trainer, batch):
+    hidden, labels = _one_graph_hidden(trainer, batch)
     return trainer._logits_from_hidden(hidden), labels
 
 
 def _one_graph(trainer, batch):
-    return trainer._compute_loss(*_one_graph_logits(trainer, batch))
+    hidden, labels = _one_graph_hidden(trainer, batch)
+    return trainer.head.loss(hidden, labels, normed=False)
 
 
 class Recorder:
@@ -220,6 +228,9 @@ class Recorder:
         self.params = {n: p for n, p in trainer.model.named_parameters() if p.requires_grad}
         self.microstep, self.open_step, self.at_layer = 0, None, {}
         trainer._get_lm_head().register_forward_hook(self._on_logits)
+        # a loss that runs a chunk of logits at a time makes no logits: its log-probabilities
+        logprobs = chunked.logprobs
+        chunked.logprobs = lambda *args: self._on_logits(None, args, logprobs(*args))
         self._real_step = trainer._adapter_optimizer_step
         self._real_layers = trainer._forward_block_layers
         setattr(trainer, self.FORWARD, self._on_forward)
@@ -237,6 +248,7 @@ class Recorder:
 
     def _on_logits(self, module, args, output):
         self.open_step = {"logits": capture(output)}
+        return output
 
     def _close_step(self):
         if self.open_step is None:
@@ -378,14 +390,16 @@ def _read_from_disk(trainer, kind: str) -> dict:
     """
     manager = trainer.block_manager
     path = Path(manager.source.path)
-    manager.source = trainer.model.poros_source = None  # its slot and landing go first
+    # its slot and landing go first; layers a run keeps, it keeps at its first block, from this one
+    manager.source = trainer.model.poros_source = trainer._sss_source = None
     layers = GateLayers(path, trainer.device)
     manager.source = _NoReadAhead(layers) if kind == "ssd-sync" else layers
     trainer._sss_source = layers  # the trainer records the source the loop now reads
     poison_released(manager, layers)
     return {
         "preflight_resident_fraction": _evict(path) if MAC else None,
-        "layer_bytes": sum(e.nbytes for e in layers.source.file.entries if e.kind == "layer"),
+        "layer_bytes": lambda: sum(e.nbytes for e in layers.source.file.entries
+                                   if e.kind == "layer" and e.key[0] not in layers.kept),
     }
 
 
@@ -490,7 +504,7 @@ def run_arm(a) -> None:
     if disk:
         report["disk"] = {
             "preflight_resident_fraction": disk["preflight_resident_fraction"],
-            "predicted_read_bytes": 2 * records * disk["layer_bytes"],  # each turn reads again
+            "predicted_read_bytes": 2 * records * disk["layer_bytes"](),  # each turn reads again
             "read_bytes": machine.disk_read_bytes() - read_before if MAC else None,
         }
     memory["first_turn"] = recorder.first_turn if recorder else None

@@ -33,6 +33,7 @@ from poros.core.config import PorosConfig  # noqa: E402
 from poros.core.errors import (  # noqa: E402
     EXIT_CODES,
     PorosCancelledError,
+    PorosConfigError,
     PorosDiskError,
     PorosOOMError,
     PorosStepCheckError,
@@ -670,6 +671,13 @@ def test_a_boundary_in_time_keeps_the_process(fast_watchdog, monkeypatch):
     assert exits == []
 
 
+@pytest.mark.parametrize("name", ["evaluate", "reference"])
+def test_a_runs_first_pass_is_a_guarded_one(name):
+    from poros.train.run import Run
+
+    assert getattr(Run, name).__wrapped__.__name__ == name
+
+
 def _swap_grows_to(monkeypatch, grown: int) -> None:
     start = iter([0])
     monkeypatch.setattr(machine, "swap_used", lambda: next(start, grown))
@@ -694,6 +702,7 @@ def test_each_limit_stops_a_run_and_says_what_to_try(
     trainer = SimpleNamespace(
         optimizer=SimpleNamespace(zero_grad=lambda set_to_none: None),
         _release_retained_forward_blocks=lambda: None, global_step=7,
+        _own_checkpoints=lambda: [6],
     )
     monkeypatch.setattr(torch.mps, "empty_cache", lambda: None)
     err = watchdog.oom_error(trainer, dog.why)
@@ -933,7 +942,7 @@ def test_a_run_under_critical_pressure_keeps_itself_and_stops(checkpoint, tmp_pa
     fired = threading.Event()
     fired.set()
     engine = run._engine
-    monkeypatch.setattr(engine, "_start_watchdog", lambda: None)
+    monkeypatch.setattr(engine, "_start_watchdog", lambda since=None: None)
     engine._watchdog = SimpleNamespace(fired=fired, stop=lambda: None, why="out")
     monkeypatch.setattr(watchdog, "oom_error", lambda trainer, why: PorosOOMError(why))
     with pytest.raises(PorosOOMError):
@@ -945,7 +954,7 @@ def test_a_run_watches_memory_on_a_mac_for_its_steps_alone(checkpoint, tmp_path,
     run = _run_of(checkpoint, tmp_path)
     engine = run._engine
     seen = []
-    monkeypatch.setattr(engine, "_start_watchdog", lambda: seen.append("start"))
+    monkeypatch.setattr(engine, "_start_watchdog", lambda since=None: seen.append("start"))
     monkeypatch.setattr(engine, "_stop_watchdog", lambda: seen.append("stop"))
     _drive(run, 2)
     assert seen == ["start", "stop"]
@@ -1101,3 +1110,68 @@ def test_streaming_compares_and_only_a_mac_can_pass_it(checkpoint, tmp_path):
         "arm ssd: disk read_bytes and predicted_read_bytes malformed",
         "arm ssd: preflight resident fraction is None, required under 5%",
     ]
+
+
+@pytest.fixture
+def mac_check(monkeypatch):
+    """The settings check where a Mac runs it (PorosTrainer's start), which the double skips; and
+    poros.Run on the double. Yields what the check was last shown."""
+    from poros import metal
+    from poros.train import run as run_mod
+
+    shown = {}
+
+    def check(config):
+        shown.update(config.model_dump())
+        metal.validate(config)
+
+    monkeypatch.setattr(trainer_mod, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(metal, "require", check)
+    monkeypatch.setattr(run_mod, "PorosTrainer", arms.CpuDouble)
+    return shown
+
+
+def test_what_a_trainer_writes_on_its_config_passes_the_macs_check(
+        checkpoint, tmp_path, mac_check):
+    """A Mac refuses a setting it does not know, and reads the config after the trainer has begun
+    writing on it: a field the trainer sets by itself (template_date) once refused every run."""
+    asked = _config(checkpoint, tmp_path / "run")
+    given = asked.model_dump()
+    arms.CpuDouble.from_pretrained(asked.model_name_or_path, config=asked)
+    assert "template_date" in {k for k, v in mac_check.items() if given.get(k) != v}
+
+
+def _stopped_at_3(checkpoint, out) -> Path:
+    first = _run_of(checkpoint, out)
+    with pytest.raises(PorosCancelledError) as stopped:
+        _drive(first, 6, stop=lambda: first.step == 3)
+    return Path(stopped.value.checkpoint)
+
+
+def test_a_saved_mac_run_reopens_and_trains_on_to_the_same_bytes(checkpoint, tmp_path, mac_check):
+    """Its saved config holds what ran (ran_compute, ran_path), which no user sets: the check once
+    refused every poros.Run.open on a Mac over them."""
+    whole = _run_of(checkpoint, tmp_path / "whole")
+    _drive(whole, 6)
+    ckpt = _stopped_at_3(checkpoint, tmp_path / "parts")
+    again = Run.open(ckpt)
+    assert mac_check["ran_compute"] and mac_check["ran_path"] == "sequential"
+    _drive(again, 6)
+    assert _finals(again._engine) == _finals(whole._engine)
+
+
+def test_a_run_saved_on_linux_is_refused_on_a_mac(checkpoint, tmp_path, mac_check):
+    """By its settings where they are CUDA's; else by its optimizer and RNG state, which cross
+    no device class (here the double's own class is none, so the checkpoint takes another)."""
+    ckpt = _stopped_at_3(checkpoint, tmp_path / "run")
+    said = json.loads((ckpt / "poros_config.json").read_text())
+    said["ran_compute"] = {"fused_compute": True, "attention": "math"}
+    linux = {**said, "path": "efficient", "ran_path": "efficient", "block_size": 4}
+    (ckpt / "poros_config.json").write_text(json.dumps(linux))
+    with pytest.raises(PorosConfigError, match="cannot honour block_size=4, path='efficient'"):
+        Run.open(ckpt)
+    (ckpt / "poros_config.json").write_text(json.dumps(said))
+    state = torch.load(ckpt / "rng_state.pt", weights_only=True)
+    torch.save({**state, "device_class": "another"}, ckpt / "rng_state.pt")
+    with pytest.raises(PorosConfigError, match="written on another device class"):
+        Run.open(ckpt)

@@ -806,6 +806,10 @@ def json_brief(d: Any) -> str:
     return str(d)
 
 
+AT_RANDOM = ("Some of this adapter's changes are too small for plain rounding: the merge rounded "
+             "those weights up or down at random, in proportion, so that the model keeps them.")
+
+
 def exported(r: Any, w: int) -> List[Line]:
     ww = _w(w)
     what = "a standalone model" if r.format == "merged" else "the adapter"
@@ -813,6 +817,10 @@ def exported(r: Any, w: int) -> List[Line]:
               S(f"  run {r.run}" if r.run else "", "dm"))]
     out += c.rail_path("to", r.output, ww)
     out += rail_text(r.fidelity, w)
+    if getattr(r, "warning", None):  # a merge that rounded a small adapter away
+        out += rail_text(r.warning, w, "hi")
+    elif getattr(r, "random_rounding", None):
+        out += rail_text(AT_RANDOM, w)
     if getattr(r, "note", None):  # no serve line that would fail: what holds instead
         out += rail_text(r.note, w)
     if r.serve:

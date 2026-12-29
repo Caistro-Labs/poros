@@ -21,7 +21,9 @@ model takes, and the architecture gate for the type config.json gives.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import re
 import sys
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -233,16 +235,45 @@ def ssd_loader_refusal(config: Any, metal: bool) -> Optional[PorosConfigError]:
 
 # The table modules a lora_target_modules entry can name (the last part of a module name).
 _TABLES = ("embed_tokens", "lm_head", "wte", "embed_in", "embed_out", "word_embeddings")
+# Where most families keep the first two, which a pattern has to match whole (PEFT's rule for a
+# string). Another family's names a harmless pattern may match too: the load, which has the modules,
+# refuses those (``PorosTrainer.table_adapters``).
+_TABLE_PATHS = ("model.embed_tokens", "model.language_model.embed_tokens", "lm_head")
+
+
+def named_tables(config: Any) -> list:
+    """The embedding table or LM head ``lora_target_modules`` names, or as a pattern matches,
+    before any model is here and any earlier run is cleared (``PorosTrainer.table_adapters``: the
+    ones placed)."""
+    targets = config.lora_target_modules
+    if isinstance(targets, str):
+        with contextlib.suppress(re.error):  # PEFT says what is wrong with it
+            hit = dict.fromkeys(p.rsplit(".", 1)[-1] for p in _TABLE_PATHS
+                                if re.fullmatch(targets, p))
+            if hit:
+                return list(hit)
+    names = [targets] if isinstance(targets, str) else list(targets or ())
+    return [n for n in names if str(n).split(".")[-1] in _TABLES]
+
+
+def tables_refusal(names: list) -> PorosConfigError:
+    """A new run's LoRA on the embedding table or LM head: the head's adapter is frozen with the
+    head, and the embedding's output is detached before the first block, so neither would move."""
+    return PorosConfigError(
+        f"lora_target_modules puts an adapter on {' and '.join(names)}, which Poros does not "
+        f"train: {'it' if len(names) == 1 else 'they'} would stay at "
+        f"{'its' if len(names) == 1 else 'their'} starting values.",
+        remediation=f"Remove {'it' if len(names) == 1 else 'them'} from lora_target_modules. "
+        "Left unset, it adapts every linear layer of the decoder.",
+        doc_url="docs/limitations.md")
 
 
 def tied_tables_note(config: Any) -> Optional[str]:
     """A run whose LoRA targets the embedding table or the LM head of a model that ties the two
-    (``tie_word_embeddings`` true in config.json, a few KB, read before the download) trains,
-    but its merged export is refused: the merged checkpoint would store one table for both.
+    (``tie_word_embeddings`` true in config.json, a few KB, read before the download): its merged
+    export is refused, since the merged checkpoint would store one table for both.
     Said before the download; None otherwise (also when config.json cannot be read)."""
-    targets = config.lora_target_modules
-    names = [targets] if isinstance(targets, str) else list(targets or ())
-    hit = [n for n in names if str(n).split(".")[-1] in _TABLES]
+    hit = named_tables(config)
     if not hit:
         return None
     from poros.plan.configs import read_model_config
@@ -255,9 +286,9 @@ def tied_tables_note(config: Any) -> Optional[str]:
     if raw.get("tie_word_embeddings") is not True and text.get("tie_word_embeddings") is not True:
         return None
     return (f"lora_target_modules names {hit[0]}, and {config.model_name_or_path} ties its LM "
-            "head to its embedding table (tie_word_embeddings): the run trains, and its adapter "
-            "loads, but a merged export of it is refused (the merged checkpoint stores one table "
-            "for both). To merge, train without the tables in lora_target_modules.")
+            "head to its embedding table (tie_word_embeddings): a merged export of its adapter is "
+            "refused (the merged checkpoint stores one table for both). To merge, train without "
+            "the tables in lora_target_modules.")
 
 
 def moe_settings_refusal(config: Any, metal: bool,

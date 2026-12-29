@@ -65,7 +65,7 @@ With a config file:
 
 Every recipe trains at the settings Poros's certified runs use (NF4, steps of
 8 rows, rank 16, alpha 32, no dropout). Dense models hold 4 layers on the GPU
-at once (1 on a Mac or Qwen3.5, 3.6, and 3.8 up to 2,048 tokens). SFT runs at lr
+at once (1 on a Mac, Muse Glimmer, or Qwen3.5, 3.6, and 3.8 up to 2,048 tokens). SFT runs at lr
 2e-4 for 2 epochs, DPO at lr 5e-6 for 1. What is not
 said is inferred or defaulted, and every value shows where it came from.
 In a terminal the run is shown first: Start, Change a setting, or Cancel.
@@ -100,6 +100,7 @@ from poros.cli.verbs.train_model import (  # noqa: F401 (named here for fit and 
 from poros.cli.words import data as data_words
 from poros.cli.words import models as model_words
 from poros.cli.words.grammar import Sentence, with_value
+from poros.core.dataset_spec import resolve_dataset_spec
 from poros.core.refusal import Refusal
 from poros.preflight import command
 from poros.recipes.rules import within
@@ -692,7 +693,15 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
     except ValueError as exc:  # learning_rate=fast: the setting's fault, by name
         said = exc.errors()[0] if hasattr(exc, "errors") else {}
         raise Refusal("E_CONFIG", "Bad setting", ": ".join(
-            [".".join(map(str, said.get("loc", ()))), said.get("msg", str(exc))]).lstrip(": "))
+            [".".join(map(str, said.get("loc", ()))),
+             said.get("msg", str(exc)).removeprefix("Value error, ")]).lstrip(": "))
+    from poros.preflight.start import named_tables, tables_refusal
+
+    # before --overwrite clears an earlier run
+    if not told.init_adapter and (tables := named_tables(told)):
+        no = tables_refusal(tables).info
+        raise Refusal("E_CONFIG", "Can't train this", no.message.rstrip("."),
+                      context=[no.remediation], docs=no.doc_url)
 
     picked = {k: a.config[k] for k in ("recipe", "loop", "train_on", "dpo_beta") if k in a.config}
     try:
@@ -706,9 +715,13 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
             note = f"trains it with {hit.upper()}"
         raise Refusal("E_CONFIG", "Can't train this", str(exc), fix=fix, note=note)
     data_scan.same_shape(a.config.get("eval_dataset"), choice.shape)
+    if a.config.get("eval_dataset"):  # a missing file raises; a Hub id's rows are the trainer's
+        held = resolve_dataset_spec(str(a.config["eval_dataset"]))[2]
+        if Path(held).is_file():
+            data_scan.refuse_stops(held)
     preset = choice.settings
     row = mac.mac_row(a.model, ctx, seq=a.seq_len or None,
-                         tokens=None if a.seq_len else scan.p95_tokens)
+                         tokens=None if a.seq_len else scan.p95_tokens, shape=choice.shape)
     if row:
         from poros.metal.table import defaults
 
@@ -792,7 +805,8 @@ def inspect(a: TrainAction, ctx: Context) -> TrainAction:
 
     a.plan_kw = dict(rank=a.rank, dropout=float(dropout), store=a.config.get("store", "ram"),
                      store_path=a.disk or a.config.get("store_path"), steps=a.steps if row else 0,
-                     loop=choice.name, shape=choice.shape)  # its head and rows a pass
+                     loop=choice.name, shape=choice.shape,  # its head and rows a pass
+                     longest=scan.longest_rows)
     if ctx.unified and a.config.get("store") == "ram":  # a Mac told to hold every layer
         a.plan_kw["held"] = True
     # the run's settings its plan reads (shared.PLAN_KEYS): yours, else the recipe's
@@ -870,14 +884,38 @@ def _ssd_room(a: TrainAction, ctx: Context, p: PlanOutput) -> Optional[float]:
             or p.host_fits is not False or ctx.unified:
         return None
     try:
-        q = shared.plan_for(a.model, ctx, seq_len=a.seq_len, rank=a.rank, store="ssd",
-                            store_path=a.config.get("store_path") or "ssd", config_json=True,
-                            path_settings={**a.plan_said, "store": "ssd"},
-                            loop=(a.plan_kw or {}).get("loop"),
-                            shape=(a.plan_kw or {}).get("shape"))
+        q = _as_started(a, ctx, a.seq_len, store="ssd",
+                        store_path=a.config.get("store_path") or "ssd")
     except Exception:  # advice only: never the reason a card fails
         return None
     return q.peak_host_ram.value if q.host_fits is not False else None
+
+
+def _as_started(a: TrainAction, ctx: Context, seq_len: int, **store: str) -> PlanOutput:
+    """The plan a start would take at ``seq_len`` (on ``store``), its path chosen as it chooses it
+    where none is set (shared.auto_path)."""
+    said = {**(a.plan_said or a.config), **{k: v for k, v in store.items() if k == "store"}}
+
+    def plan(path: Optional[str] = None, released: bool = False) -> PlanOutput:
+        return shared.plan_for(a.model, ctx, seq_len=seq_len, config_json=True, released=released,
+                               path_settings={**said, "path": path} if path else said,
+                               **{**(a.plan_kw or {}), **store})
+
+    p = plan()
+    return p if a.config.get("path") not in (None, "") else shared.auto_path(p, plan)
+
+
+def _less_host_ram(a: TrainAction, ctx: Context) -> Optional[tuple]:
+    """For a run short of host RAM: the longest shorter length, halved from its own, that the check
+    refuses neither for it nor the GPU, with its plan; None where none is."""
+    def plan(seq: int) -> Optional[PlanOutput]:
+        q = _as_started(a, ctx, seq)
+        return q if q.host_fits is not False else None
+
+    try:
+        return None if ctx.unified else command.shorter_that_fits(a.seq_len, 256, plan)
+    except Exception:  # advice only: never the reason a card fails
+        return None
 
 
 def _open(a: TrainAction, ctx: Context, p: PlanOutput) -> tuple:
@@ -1052,7 +1090,7 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
         )
     # past the GPU by a measured run, or by an estimate on a card (an upper bound, but a run
     # started past it can stop at its first step): asked before the run, never only warned
-    from poros.plan.make import over_card
+    from poros.plan.make import gpu_unmeasured, over_card
 
     past = p is not None and (p.fits is False or (p.fits is None and not ctx.unified
                                                   and over_card(p)))
@@ -1064,9 +1102,13 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
     if p is not None and (past or p.host_fits is False) and not a.force:
         from poros.cli.sheets.fit import host_said
 
-        found = None  # a shorter length the check does not refuse: offered before --force
+        found, less = None, None  # a shorter length the check does not refuse: before --force
         if p.host_fits is False:  # host RAM first, in words; the GPU too where it is short
-            said = (f"Not enough host RAM: {host_said(p, _ssd_room(a, ctx, p), _open(a, ctx, p))}"
+            less = _less_host_ram(a, ctx)
+            found = [f"--seq-len {less[0]}"] if less else None
+            ram = host_said(p, _ssd_room(a, ctx, p), _open(a, ctx, p), shorter=(
+                f"{found[0]} needs less; longer rows are cut" if found else ""))
+            said = (f"Not enough host RAM: {ram}"
                     + (". The GPU may not fit it either" if past else "")
                     + ". Start anyway only if you can free that memory first")
         else:
@@ -1081,7 +1123,9 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
         if found and found[0].startswith("--seq-len"):  # a shorter length alone, as it was
             out.append(Question(id="wont_fit", prompt=said, flag="--seq-len", choices=[
                 Choice(value=found[0].split()[1], label=f"Train at {found[0]}",
-                       note="truncates longer rows"),
+                       note="truncates longer rows" + (
+                           ", on the slower sequential path" if less and less[1].path != p.path
+                           and less[1].path == "sequential" else "")),
                 Choice(value="--force", label="Start anyway")]))
         elif found:  # each answer a whole setting (questions.commands_for), --force last
             out.append(Question(id="wont_fit", prompt=said, flag="", choices=[
@@ -1109,8 +1153,10 @@ def confirmations(a: TrainAction, ctx: Context) -> list[Question]:
         if refused is not None:
             raise refused
     if what and not (a.yes or a.download):
-        out.append(shared.download_question(a.model, what, "--download", "Yes, download and train",
-                                            a.disk))
+        q = shared.download_question(a.model, what, "--download", "Yes, download and train", a.disk)
+        if p is not None and (said := gpu_unmeasured(p)):  # before the download is agreed to
+            q.prompt = f"{said}. {q.prompt}"
+        out.append(q)
     data = data_words.resolve(a.data, ctx.cwd)
     if (isinstance(data, data_words.Data) and data.kind == "hub" and not simulate.enabled()
             and not (a.yes or a.download) and not shared.dataset_on_disk(a.data)):

@@ -158,9 +158,16 @@ def _records(path: Path, tally: Optional[_Tally] = None) -> Iterator["dict | _Un
         with _open(path, newline="", encoding="utf-8-sig", errors="ignore") as fh:
             yield from csv.DictReader(_counted(poros_data.lines(fh), tally))
         return
-    if path.suffix in (".txt", ".md"):
+    if path.suffix == ".md":
         yield from _paragraphs(path, tally)
         return
+    if path.suffix == ".txt":  # as the engine's loop trains it: each line a row
+        with _open(path, encoding="utf-8-sig", errors="ignore") as fh:
+            for line in _counted(poros_data.lines(fh), tally):
+                yield {"text": line.strip()} if line.strip() else _BLANK
+        return
+    if path.suffix == ".parquet":
+        raise ValueError("it trains as it is, and is not read here")
     if path.suffix == ".json":
         text = _whole(path)
         if tally:
@@ -445,5 +452,5 @@ def degenerate_end_row(head_weight: Any, end_id: int, special_ids: Any, *, froze
         return None
     return (f"{end_name} (id {int(end_id)}) has the LM head row of token {others[best]} (cosine "
             f"{float(cos[best]):.7f}), and the head is frozen: the run cannot learn to end its "
-            "answers, so it will not stop on its own. Train the Instruct model of this base "
-            "(its end token is trained), or adapt the head too (lm_head in lora_target_modules)")
+            "answers, so it will not stop on its own. Train the Instruct model of this base (its "
+            "end token is trained)")

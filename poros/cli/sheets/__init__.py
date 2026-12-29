@@ -552,11 +552,14 @@ def _store_rows(a, values: Dict[str, Value], ctx: Context) -> List[Field]:
     where = str(a.config.get("store_path") or "")
     home = str(Path.home())
     where = "~" + where[len(home):] if where.startswith(home) else where
-    short = a.plan.host_fits is False  # the run's own check: its weights would not fit host RAM
+    short = a.plan.host_fits is False  # the run's own check: its host RAM is past what is free
     if ssd:
         said = f"streams a .sss file · {where}"
     elif short:
-        said = f"not enough host RAM for the {what}: use SSD"
+        from poros.cli.verbs.train import _ssd_room
+
+        said = "not enough host RAM" + (  # SSD only where the check does not refuse that too
+            f": keep the {what} on an SSD" if _ssd_room(a, ctx, a.plan) is not None else "")
     else:
         said = f"every {what[:-1]} in host RAM"
     return [Field(
@@ -769,16 +772,18 @@ def train_form(s: Sentence, ctx: Context) -> Form:
         model = _short(a.model) if a else str(values.get("subject") or "")
         data = str(values.get("--data") or "")
         from poros.cli.views import recipe_text
-        from poros.cli.words.models import instruct_twin
+        from poros.cli.words.models import by_name, instruct_twin, matching
 
         twin = instruct_twin(a.model) if a and a.shape == "chats" else None
+        # part of several names: those alone are offered
+        several = [] if a or "/" in model or by_name(model) else matching(model)
 
         fields = [
             Field(
                 "subject", "model", value=values.get("subject"), required=True, free=True,
                 shown=model, source=(f"base: on chats {twin.short} ends its answers" if twin
                                      else why("subject", "model")),
-                options=_model_options(ctx, values),
+                options=_model_options(ctx, values, several or None),
                 hint="a catalog name, a Hub id, or a path",
             ),
             Field(
@@ -862,9 +867,13 @@ def train_form(s: Sentence, ctx: Context) -> Form:
 
     from poros.cli.questions import preference
     from poros.cli.verbs.train_data import local_files
+    from poros.cli.words.models import named
 
     values0 = {**saved_defaults(), **initial(s)}
     guessed: Dict[str, Tuple[Value, str]] = {}  # key -> (the value picked, why)
+    if said := " ".join(s.subject) or str(values0.get("subject") or ""):
+        one = named(said)  # `glimmer`: by its name from here on
+        values0["subject"] = one.short if one else said
     if not values0.get("subject"):
         rec = recommended(ctx)
         if rec:

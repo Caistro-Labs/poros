@@ -67,6 +67,8 @@ def make(monkeypatch):
 
         fake = _FakeTorch(pin_ok)
         monkeypatch.setattr(bo, "torch", fake)
+        monkeypatch.setattr(pinning, "slab",
+                            lambda n: fake.empty(n, dtype=torch.uint8, pin_memory=True))
         monkeypatch.setattr(pinning, "reserve", reserve)
         monkeypatch.setattr(pinning, "release", release)
         monkeypatch.setattr(poros.core.env, "host_ram_free", host_ram_free)
@@ -253,6 +255,22 @@ def test_a_boundary_larger_than_a_slab_parks_in_whole_slab_pieces(make):
             ptrs = [s.data_ptr() for s in offl._slabs]
     assert [s.data_ptr() for s in offl._slabs] == ptrs and len(ptrs) == 3  # reused, not grown
     assert offl.stats["kept_on_device"] == 0 and offl.stats["split"] == 3
+
+
+def test_a_slab_is_filled_to_its_end(make):
+    """Boundaries a little over a third of a slab: the third takes the slab's tail and the rest
+    from the next slab, so ten of them take four slabs, not five (two cross a slab's end, the ninth
+    starts on one); each reads back byte for byte."""
+    offl, _, _ = make()
+    offl.begin_update()
+    xs = [torch.randn(1, 96, 1024) for _ in range(10)]  # 384 KiB each, 1 MiB slabs
+    parked = [offl.park(x) for x in xs]
+    for x, p in zip(xs, parked):
+        p.write(x) if isinstance(p, bo._Pieces) else p.view().copy_(x)
+    for x, p in zip(xs, parked):
+        back = p.read(torch.device("cpu")) if isinstance(p, bo._Pieces) else p.view()
+        assert torch.equal(back, x)
+    assert len(offl._slabs) == 4 and offl.stats["split"] == 2
 
 
 def test_a_piece_the_host_refuses_keeps_the_boundary_on_the_device(make, monkeypatch):

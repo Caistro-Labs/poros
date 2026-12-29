@@ -61,6 +61,9 @@ class ArchSpec:
     # projector), by name. LoRA's "all-linear" default adapts them too; their adapters train
     # nothing on either loop, which the trainer checks after the first update.
     text_unreached: Tuple[str, ...] = ()
+    #: False: those submodules get no adapters, whatever the run names (a family added
+    #: after Gemma 3 and 4, whose published adapters have them, keep theirs).
+    adapt_unreached: bool = True
     mac: bool = True
 
 
@@ -89,6 +92,9 @@ INKLING_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/inkling2/README.md"
 # Qwen4 MoE (Qwen4-35B-A3B): whole-model family gate on RTX 4090 and Mac M4 16 GB.
 QWEN4_EVIDENCE = "docs/validation/int/4090/qwen4/README.md"
 QWEN4_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/qwen4/README.md"
+# Muse Glimmer 1.5: its family gate rows and the whole-model runs on RTX 4090.
+GLIMMER_EVIDENCE = "docs/validation/int/4090/glimmer/README.md"
+GLIMMER_MAC_EVIDENCE = "docs/validation/metal/m4_16gb/glimmer/README.md"
 
 _ARCHITECTURES: Dict[str, ArchSpec] = {
     "qwen2": ArchSpec("qwen2", "validated", "0.00e+00",
@@ -127,6 +133,14 @@ _ARCHITECTURES: Dict[str, ArchSpec] = {
     "gemma4_text": ArchSpec(
         "gemma4_text", "validated", "0.00e+00",
         f"Gemma 4 text backbone (needs transformers>=5; gemma-4-31B, 6 layers): {EVIDENCE}",
+    ),
+    "muse_glimmer": ArchSpec(
+        "muse_glimmer", "validated", "0.00e+00",
+        "Muse Glimmer 1.5, multimodal wrapper (needs transformers>=5.15): its text model trains, "
+        f"the vision tower takes no adapters. Muse-Glimmer-1.5-30B: {GLIMMER_EVIDENCE}; "
+        f"on a Mac: {GLIMMER_MAC_EVIDENCE}",
+        text_unreached=("vision_tower", "vision_adapter", "vision_projection"),
+        adapt_unreached=False,
     ),
     "gpt_oss": ArchSpec(
         "gpt_oss", "unsupported", "",
@@ -397,6 +411,13 @@ def text_unreached(model_type: Optional[str]) -> Tuple[str, ...]:
     (``ArchSpec.text_unreached``)."""
     spec = _ARCHITECTURES.get(model_type or "")
     return spec.text_unreached if spec is not None else ()
+
+
+def unadapted(model_type: Optional[str]) -> Tuple[str, ...]:
+    """The submodules left without adapters, whatever the run names (``ArchSpec.adapt_unreached``
+    False: its ``text_unreached``), by name."""
+    spec = _ARCHITECTURES.get(model_type or "")
+    return spec.text_unreached if spec is not None and not spec.adapt_unreached else ()
 
 
 def _on_a_mac() -> bool:

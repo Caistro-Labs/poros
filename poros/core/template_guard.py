@@ -11,11 +11,14 @@ on CUDA's reservations of address space, and on a Mac the kernel does not enforc
 from __future__ import annotations
 
 import contextlib
+import json
 import signal
 import sys
 import threading
 import time
-from typing import Any, Iterable, Iterator
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Iterator, Optional
 
 from poros.core.env import outside_words_out
 from poros.core.errors import PorosDataError
@@ -25,6 +28,65 @@ SECONDS = 60  # one template applied, tokenized too: a real one takes millisecon
 ROOM_BYTES = 3 << 30  # on top of what the process maps
 ROOM_PER_CORE = 64 << 20  # a tokenizer's threads map stacks and arenas of their own
 POWER_BITS = 1 << 24
+
+
+#: The moment a run's chat templates render at, where a run pinned one (``pin_date``): a template
+#: may write today's date into its prompt (``strftime_now``; Muse Glimmer's does), and a run's text
+#: must not change at midnight or between a run and its resume. None: transformers' own clock.
+_PINNED: Optional[datetime] = None
+_READ = False  # whether a render since the pin asked for it (``date_read``)
+
+
+def pin_date(when: Optional[str]) -> None:
+    """Render this process's training and eval text at ``when`` (ISO 8601), or now where None."""
+    global _PINNED, _READ
+    moment = None if when is None else datetime.fromisoformat(when)
+    _PINNED, _READ = moment, _READ and moment == _PINNED
+
+
+def run_date(cfg: Any, checkpoint: Any = None) -> None:
+    """Pin a run's moment and keep it on its config (``template_date``): the one ``checkpoint``
+    recorded (a resume, an eval of it), else the one the config holds, else now, by this machine's
+    clock as transformers reads it. Every route to a run's rows calls this before it builds any."""
+    try:
+        saved = json.loads((Path(checkpoint) / "poros_config.json").read_text())
+    except (OSError, TypeError, ValueError):  # TypeError: no checkpoint
+        saved = None
+    when = ((saved.get("template_date") if isinstance(saved, dict) else None)
+            or getattr(cfg, "template_date", None)
+            or datetime.now().astimezone().isoformat(timespec="seconds"))
+    cfg.template_date = when
+    pin_date(when)
+
+
+def date_read() -> bool:
+    """Whether a template of the run wrote its date into the text."""
+    return _READ
+
+
+@contextlib.contextmanager
+def run_clock() -> Iterator[None]:
+    """Around a run's ``apply_chat_template``: the clock a template's ``strftime_now`` reads
+    (transformers' own, which renders the date it is called on) shows the pinned moment. Nothing
+    changes where no run pinned one, or for a template that never asks the date."""
+    pinned = _PINNED
+    if pinned is None:
+        yield
+        return
+    from transformers.utils import chat_template_utils as ctu
+
+    class _Pinned(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            global _READ
+            _READ = True
+            return pinned if tz is None else pinned.astimezone(tz)
+
+    was, ctu.datetime = ctu.datetime, _Pinned
+    try:
+        yield
+    finally:
+        ctu.datetime = was
 
 
 class TemplateBound(PorosDataError):

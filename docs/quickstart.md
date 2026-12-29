@@ -58,7 +58,7 @@ with `--eval FILE` when you train, or train it with `--recipe sft`.
 poros export last --format merged --output ./merged
 ```
 
-A merged export is a standard bf16 model that vLLM, TGI and transformers load. `--format adapter`
+A merged export is a standard bf16 model that vLLM and transformers load. `--format adapter`
 writes the adapter alone, for a server that loads adapters or for PEFT (on CUDA, a MoE model's adapter is in Poros's own format).
 
 ## Stop and resume

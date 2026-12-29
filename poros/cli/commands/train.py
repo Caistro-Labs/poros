@@ -118,7 +118,17 @@ def init(
     from poros.cli.ui.live import columns
     from poros.cli.ui.term import out
     from poros.cli.ui.text import S
+    from poros.cli.words.models import is_model_dir, looks_local
 
+    if not looks_local(model) and not is_model_dir(model):  # a config names a model by its full id
+        from poros.cli.context import Context
+        from poros.cli.verbs.shared import one_model
+        from poros.core.refusal import Refusal
+
+        try:
+            model = one_model(model, Context(), verb="init")
+        except Refusal as r:
+            contract.refused(r)
     if path.exists() and not force:
         # the safe next step first: --force would replace a config someone edited with the
         # starter's own model, data and output
@@ -360,6 +370,8 @@ def train(
             raw["trust_remote_code"] = True
         if cfg.store_path:  # a Mac's, as the store rule settled it
             raw["store_path"] = cfg.store_path
+        if "template_date" in raw:  # an unquoted one is YAML's own date, which JSON cannot hold
+            raw["template_date"] = cfg.template_date
         family = (preflight_arch.resolve_model_type(cfg.model_name_or_path)[0] if unvalidated
                   else None)
         job = jobs.submit(raw, model=cfg.model_name_or_path, gpu=jobs.gpu_uuid(), force=force,
@@ -469,6 +481,7 @@ def _at_data_length(cfg: "PorosConfig",
     model's own on this machine."""
     seq = cfg.max_seq_length
     scan = _scanned(str(cfg.dataset), _stamp(cfg.dataset)) if cfg.dataset else None
+    cfg._longest_rows = scan.longest_rows if scan is not None else None
     if "max_seq_length" in cfg.model_fields_set:
         at, said = cfg.model_copy(), "max_seq_length in the config"
     elif scan is None or not scan.chars:
@@ -613,7 +626,10 @@ def _tell_fit(cfg: "PorosConfig", fit: Any, force: bool, notes: bool = True) -> 
     if getattr(fit, "note", None):  # quiet: a calibrated figure at a placement no run measured
         _ui()[0].print(views.note("estimate", plain(fit.note)))
     from poros.core.compute import LINEAR_ATTENTION_HINTS
+    from poros.plan.make import gpu_unmeasured
 
+    if notes and (said := gpu_unmeasured(p)) and not force:
+        _ui()[0].print(views.note("not measured on this card", said))
     for said in (getattr(p, "warnings", None) or ()) if notes else ():  # the plan's
         # linear-attention note (once: the gate's, not again at the load's re-check)
         if said in LINEAR_ATTENTION_HINTS:

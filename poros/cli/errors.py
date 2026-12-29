@@ -239,6 +239,7 @@ def _friendly_error(exc: Exception) -> NoReturn:
 
         rails, plain = [], []
         for err in exc.errors():
+            err["msg"] = err["msg"].removeprefix("Value error, ")
             loc = ".".join(str(x) for x in err["loc"])
             if (err["type"] == "extra_forbidden"
                     and getattr(exc, "title", "") in ("PorosConfig",

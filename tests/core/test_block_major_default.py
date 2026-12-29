@@ -40,7 +40,7 @@ def test_a_config_parses_with_the_loop_left_to_the_run(kw):
 
 TABLES = ["q_proj", "v_proj", "lm_head"]
 MOE = {"model_type": "qwen3_moe"}
-TABLE = "an embedding table or LM head that trains"
+TABLE = "a LoRA on the embedding table or LM head"
 
 
 @pytest.mark.parametrize("kw, model, want", [
@@ -76,7 +76,7 @@ def test_apply_cuda_defaults_decides_only_what_was_left_unset(kw, model, want):
 
 
 @pytest.mark.parametrize("kw, why", [
-    ({"lora_target_modules": TABLES}, "an embedding table or LM head that trains"),
+    ({"lora_target_modules": TABLES}, "a LoRA on the embedding table or LM head"),
     ({"preserve_rng_state": False}, "lora_dropout with preserve_rng_state: false"),
 ])
 @pytest.mark.parametrize("path", ["efficient", "fast"])
@@ -467,9 +467,10 @@ def test_sequential_stays_reachable():
 @pytest.mark.parametrize("field", ["freeze_embeddings", "freeze_lm_head"])
 def test_a_thawed_table_is_refused_not_silently_untrained(field):
     """freeze_embeddings / freeze_lm_head false would train nothing (the table's gradient
-    reaches no optimizer): refused, naming the field, saying how to adapt a table instead."""
+    reaches no optimizer): refused, naming the field, and offering no LoRA on it, which would
+    not train either."""
     from poros.core.errors import PorosConfigError
 
     with pytest.raises(PorosConfigError, match=f"{field}: false.*not supported") as e:
         _cfg(**{field: False})
-    assert "lora_target_modules" in str(e.value)
+    assert "lora_target_modules" not in str(e.value)

@@ -42,7 +42,7 @@ class TestStarterConfig:
 class TestInitCommand:
     def test_writes_config(self, tmp_path):
         target = tmp_path / "train.yaml"
-        init(path=target, model="m", dataset="synthetic", output="./o",
+        init(path=target, model="org/m", dataset="synthetic", output="./o",
              force=False)
         cfg = PorosConfig(**yaml.safe_load(target.read_text()))
         assert cfg.dataset == "synthetic"
@@ -51,14 +51,14 @@ class TestInitCommand:
         target = tmp_path / "train.yaml"
         target.write_text("precious: true\n")
         with pytest.raises(typer.Exit):
-            init(path=target, model="m", dataset="d", output="o",
+            init(path=target, model="org/m", dataset="d", output="o",
                  force=False)
         assert target.read_text() == "precious: true\n"
 
     def test_force_overwrites(self, tmp_path):
         target = tmp_path / "train.yaml"
         target.write_text("old: true\n")
-        init(path=target, model="m", dataset="synthetic", output="o",
+        init(path=target, model="org/m", dataset="synthetic", output="o",
              force=True)
         assert "model_name_or_path" in target.read_text()
 

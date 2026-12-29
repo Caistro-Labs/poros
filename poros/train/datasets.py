@@ -254,7 +254,8 @@ def _load_hf_dataset_as_dataloader(**how: Any) -> DataLoader:
 
 def format_chat(turns: Any, tokenizer: Any) -> Optional[str]:
     """Render a chat/messages list into a single training string."""
-    from poros.core.template_guard import TemplateBound, template_bound
+    from poros.core.template_guard import TemplateBound, run_clock, template_bound
+    from poros.data import decoded
 
     if not isinstance(turns, list) or not turns:
         return None
@@ -263,13 +264,16 @@ def format_chat(turns: Any, tokenizer: Any) -> Optional[str]:
     for t in turns:
         if not isinstance(t, dict):
             return None
+        if decoded(t.get("tool_calls")):  # never trained without them, as poros.data._as_turns
+            raise PorosDataError("A chat has tool_calls, which do not train yet.",
+                                 remediation="Write each call into its message's content.")
         role = t.get("role") or t.get("from") or "user"
         content = t.get("content") or t.get("value") or ""
         norm.append({"role": str(role), "content": str(content)})
     chat_template = getattr(tokenizer, "chat_template", None)
     if chat_template:
         try:
-            with template_bound():
+            with template_bound(), run_clock():
                 return tokenizer.apply_chat_template(norm, tokenize=False)
         except (TemplateBound, MemoryError):
             raise

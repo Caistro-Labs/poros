@@ -369,6 +369,23 @@ def test_a_pack_with_its_shards_gone_needs_nothing_and_stays_put(mini):
     assert store.built(store.pick(BASE7), BASE7)
 
 
+def test_another_models_pack_is_not_this_ones(mini):
+    packed = store.internal_store() / "Qwen--Qwen2.5-7B-Instruct-abcd1234"
+    packed.mkdir(parents=True)
+    (packed / "model.sss.idx").touch()
+    assert store.built(store.internal_store(), f"{BASE7}-Instruct")
+    assert not store.built(store.internal_store(), BASE7)
+
+
+def test_chats_never_pick_a_length_the_chat_template_fills():
+    glimmer, m4 = "meta-models/Muse-Glimmer-1.5-30B", table.REFERENCE
+    picked = {(shape, n): table.pick(glimmer, m4, tokens=n, shape=shape).seq
+              for shape in ("chats", "pairs", "text", None) for n in (20, 300)}
+    assert picked == {("chats", 20): 256, ("pairs", 20): 256, ("text", 20): 128, (None, 20): 128,
+                      **{(shape, 300): 512 for shape in ("chats", "pairs", "text", None)}}
+    assert table.pick(BASE7, m4, tokens=20, shape="chats").seq == 128  # no other model's
+
+
 def test_an_answer_is_remembered_while_it_still_qualifies(mini, monkeypatch):
     import poros.cli.questions as questions
 

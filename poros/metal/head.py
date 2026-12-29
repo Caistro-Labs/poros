@@ -11,7 +11,9 @@ it. A MoE model computes in bf16, as it does on CUDA, and its logits are fp32 on
 from __future__ import annotations
 
 import hashlib
+import mmap
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import torch.nn.functional as F
@@ -21,7 +23,14 @@ from torch.autograd.function import once_differentiable
 from poros.sss.format import SssCorruptError, SssFile
 
 CHUNK_ROWS = 16384
+READ_ROWS = 4096  # a head read ahead holds several chunks at once: smaller ones, less memory
 _PIECE = 64 << 20  # macOS refuses a read over 2 GiB, and a large model's table is more
+
+
+def _pages(nbytes: int) -> mmap.mmap:
+    """Memory that starts on a page: a read into any other goes through macOS's file cache, even
+    where the file is read past it (F_NOCACHE), and a large head would fill it every update."""
+    return mmap.mmap(-1, nbytes)
 
 
 class FileRows:
@@ -37,8 +46,10 @@ class FileRows:
 
     def _verify(self) -> None:
         e, h = self.entry, hashlib.blake2b(digest_size=8)
-        for pos in range(e.offset, e.offset + e.nbytes, _PIECE):
-            h.update(os.pread(self.file.fd, min(_PIECE, e.offset + e.nbytes - pos), pos))
+        piece, pos, end = memoryview(_pages(_PIECE)), e.offset, e.offset + e.nbytes
+        while pos < end and (got := os.preadv(self.file.fd, [piece[:end - pos]], pos)):
+            h.update(piece[:got])
+            pos += got
         if h.hexdigest() != e.checksum:
             raise SssCorruptError(f"slab {e.key} in {self.file.path} fails its checksum")
         self.verified = True
@@ -51,8 +62,9 @@ class FileRows:
         else:
             runs = [(row, 1) for row in index.tolist()]
         hidden = self.shape[1]
-        out = torch.empty(sum(n for _, n in runs), hidden, dtype=torch.bfloat16)
-        dst = memoryview(out.view(torch.uint8).numpy()).cast("B")
+        pages = _pages(sum(n for _, n in runs) * hidden * 2)
+        out = torch.frombuffer(pages, dtype=torch.bfloat16).view(-1, hidden)
+        dst = memoryview(pages)
         for row, n in runs:
             pos, left = self.entry.offset + row * hidden * 2, n * hidden * 2
             while left:
@@ -66,8 +78,8 @@ class FileRows:
 class EmbedRows(nn.Module):
     """Input embeddings: the unique token rows, widened on the CPU, then one blit. Exact. A model
     that scales its embeddings, as Gemma does, has them scaled here, in the fp32 it computes in.
-    ``embed_norm``: a looped decoder's embedding norm (Inkling 2 Mini's ``NormedEmbedding``), run
-    on the rows as its own forward runs it, after the lookup, on the device."""
+    ``embed_norm``: the embedding's own norm (Inkling 2 Mini's, Muse Glimmer's), run on the rows as
+    its own forward runs it, after the lookup, on the device."""
 
     def __init__(self, rows, *, scale: float | None = None, embed_norm: nn.Module | None = None):
         super().__init__()
@@ -85,19 +97,32 @@ class EmbedRows(nn.Module):
 
 
 class ChunkedHead(nn.Module):
-    """The LM head: an fp32 GEMM per chunk of rows. Hidden stays fp32 at the head."""
+    """The LM head: an fp32 GEMM per chunk of rows. Hidden stays fp32 at the head. ``one_read``:
+    the chunked loss reads it once an update (``read``, ``poros.metal.chunked._OneReadLogprob``)."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, one_read: bool = False):
         super().__init__()
-        self.rows, self.out_features = rows, rows.shape[0]
-        self.spans = [
-            (a, min(a + CHUNK_ROWS, self.out_features))
-            for a in range(0, self.out_features, CHUNK_ROWS)
-        ]
+        self.rows, self.out_features, self.one_read = rows, rows.shape[0], one_read
+        self.spans = self._spans(CHUNK_ROWS)
         self.weight = nn.Parameter(torch.empty(0, dtype=torch.float32), requires_grad=False)
+
+    def _spans(self, rows: int) -> list[tuple[int, int]]:
+        return [(a, min(a + rows, self.out_features)) for a in range(0, self.out_features, rows)]
 
     def chunk(self, start: int, stop: int, device: torch.device) -> torch.Tensor:
         return self.rows[start:stop].to(self.weight.dtype).to(device)
+
+    def read(self, device: torch.device):
+        """(start, stop, its fp32 rows on ``device``) of each ``READ_ROWS`` in order, the next ones
+        read while the caller computes with these."""
+        spans = self._spans(READ_ROWS)
+        with ThreadPoolExecutor(1, thread_name_prefix="poros-head") as reader:
+            ahead = reader.submit(self.rows.__getitem__, slice(*spans[0]))
+            for (a, b), after in zip(spans, [*spans[1:], None]):
+                rows = ahead.result()
+                if after:
+                    ahead = reader.submit(self.rows.__getitem__, slice(*after))
+                yield a, b, rows.to(device).to(self.weight.dtype)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         logits = _ChunkedHeadFn.apply(hidden.reshape(-1, hidden.shape[-1]), self)

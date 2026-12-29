@@ -104,14 +104,22 @@ def download_note(cfg: Any) -> Optional[tuple]:
         return None
     try:
         import shutil
+        import sys
 
         from huggingface_hub.constants import HF_HUB_CACHE
 
         from poros.plan.configs import download_size
 
-        fetched = download_size(cfg).value  # GiB; None where the Hub's list does not say
+        said = download_size(cfg)
+        fetched = said.value  # GiB; None where the Hub's list does not say
         if not fetched:
             return None
+        if sys.platform == "darwin" and cfg.store_path:  # a Mac reads its finished 4-bit copy
+            from poros.metal.pack import finished
+
+            revision = (said.method or "").removeprefix("revision ")
+            if revision and finished(cfg.store_path, cfg.model_name_or_path, revision):
+                return None
         size = fetched * 2**30
         cache = Path(HF_HUB_CACHE).expanduser()
         probe = next((p for p in (cache, *cache.parents) if p.exists()), Path.home())

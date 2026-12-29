@@ -615,7 +615,8 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
                                                                            monkeypatch):
     """One read of poros_config.json for every recorded compute (keep_recorded_compute): a
     config that cannot be read (torn, or gone between a writer's renames) reaches the attention
-    kernel's, the head's, the Gated DeltaNet mode's and the precision's keeps as the same None,
+    kernel's, the head's, the Gated DeltaNet mode's, the precision's and the frozen GEMMs' keeps
+    as the same None,
     never a parsed config for some and None for one."""
     from poros.train.checkpointing import _Checkpointing
 
@@ -628,7 +629,7 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
 
     names = ("keep_checkpoint_attention", "keep_checkpoint_head_loss",
              "keep_checkpoint_run_head", "keep_checkpoint_linear_attention",
-             "keep_checkpoint_precision")
+             "keep_checkpoint_precision", "keep_checkpoint_gemms")
     me = types.SimpleNamespace(compute=types.SimpleNamespace(**{n: keeper(n) for n in names}),
                                block_manager=object(), _metal=False)
     ckpt = tmp_path / "checkpoint-2"
@@ -640,7 +641,7 @@ def test_an_unreadable_checkpoint_config_reaches_every_kept_compute_alike(tmp_pa
         _Checkpointing.keep_recorded_compute(me, ckpt, resume=True)
         assert sorted(got) == sorted(names)
         seen = [v for n in names for v in got[n]]
-        assert len(seen) == 5 and all(v is seen[0] or v == seen[0] for v in seen)
+        assert len(seen) == len(names) and all(v is seen[0] or v == seen[0] for v in seen)
         assert (seen[0] is None) == (text in (None, "{torn"))
 
 

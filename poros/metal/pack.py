@@ -62,10 +62,17 @@ def pack_dir(store: str | os.PathLike, model_id: str, revision: str) -> Path:
 def skeleton(cfg: Any) -> nn.Module:
     """The model of ``cfg`` with no weights, tied as it ties them. Built under bf16 as a bf16 load
     builds it, since Gemma's embedding scale is rounded that way, and the global RNG never moves:
-    Qwen3.5 draws in its constructor, and a pack that is reused must not differ from a fresh one."""
-    with torch.random.fork_rng(devices=[]), init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16)
-        experts.split(model)
+    Qwen3.5 draws in its constructor, and a pack that is reused must not differ from a fresh one.
+    Each parameter is allocated before it is emptied, and torch's deterministic mode writes a new
+    tensor through: off here, since a large model's table would take 2.5 GB of real memory."""
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.utils.deterministic.fill_uninitialized_memory = False
+    try:
+        with torch.random.fork_rng(devices=[]), init_empty_weights(include_buffers=False):
+            model = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16)
+            experts.split(model)
+    finally:
+        torch.utils.deterministic.fill_uninitialized_memory = fill
     model.tie_weights()
     return model
 

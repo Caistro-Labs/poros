@@ -29,7 +29,7 @@ terminal, nothing prompts.
 | data | a file, a folder, a Hub dataset id, or `synthetic` |
 | a config field | `key=value` after the verb, such as `path=fast` |
 
-Part of a name (`qwen 7b`) makes Poros ask. An unknown flag is `E_USAGE`, naming the closest one.
+Part of one model's name (`glimmer`) is that model; part of several (`qwen 7b`) makes Poros ask. An unknown flag is `E_USAGE`, naming the closest one.
 These flags answer a confirmation in advance:
 
 | Flag | Agrees to |

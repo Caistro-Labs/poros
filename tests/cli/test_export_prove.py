@@ -79,6 +79,14 @@ def test_export_refuses_an_unfinished_run_and_a_nonempty_target(home, capsys):
     assert obj["questions"][0]["choices"][0]["command"].endswith("--overwrite --json")
 
 
+def test_a_merge_into_an_adapters_folder_is_refused_before_it_asks_to_overwrite(home, capsys):
+    _finished_run(with_adapter=True)
+    to = ["--output", str(home / "deploy")]
+    say(["export", "last", "--format", "adapter", *to], home, capsys)
+    code, obj = say(["export", "last", "--format", "merged", *to], home, capsys)
+    assert "transformers would apply" in obj["error"]["message"], obj
+
+
 def test_prove_simulated_is_identical_and_its_receipt_reproduces(home, capsys):
     code, obj = say(["prove"], home, capsys)
     assert code == 0 and obj["identical"] and obj["simulated"]

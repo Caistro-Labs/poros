@@ -1,5 +1,5 @@
 """`poros eval <run>` and `poros export <run>`: a trained adapter scored, and merged into a
-plain transformers / vLLM / TGI model (or kept as an adapter)."""
+plain transformers / vLLM model (or kept as an adapter)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,8 @@ if TYPE_CHECKING:  # torch-free at runtime; PorosConfig is imported per-command
 
 # Set by the `export` verb, which emits its own result (poros.cli.verbs.export).
 _EXPORT_RESULT_TO_CALLER = False
+# What the last merge measured, as its result says it: `kept`, `random_rounding`, `warning`.
+_MEASURED: dict = {}
 
 
 # poros/train/export.py's STAGING_MARKER, named here so this check needs no torch
@@ -48,6 +50,13 @@ def _foreign_stage(out_path: Path) -> Optional[str]:
         return None
     return (f"{stage} is in the way: a merged export stages its files there, and that folder "
             "was not made by an export, so it is left as it is; move or rename it")
+
+
+def adapters_folder(out_path: Path) -> Optional[str]:
+    """Why a merged model cannot go in ``out_path``: it holds a PEFT adapter."""
+    return (f"{out_path} holds an exported adapter, which transformers would apply to the merged "
+            "model again: name another --output"
+            ) if (out_path / "adapter_config.json").is_file() else None
 
 
 def _resolve_adapter_dir(path: Path) -> Path:
@@ -335,7 +344,7 @@ def export(
     """Merge LoRA adapters into the base model and save deployable weights.
 
     Writes a merged model in HuggingFace safetensors format that any
-    inference stack (vLLM, TGI, transformers) can load. GGUF/llama.cpp
+    inference stack (vLLM, transformers) can load. GGUF/llama.cpp
     conversion is a separate step -- run llama.cpp's convert_hf_to_gguf.py
     on the directory this produces. Requires torch.
     """
@@ -404,6 +413,8 @@ def export(
             pass
         _adapter_revision(cfg)
 
+    if said := adapters_folder(out_path):
+        refuse("E_USAGE", "An adapter's folder", said)
     if out_path.is_dir() and any(out_path.iterdir()):
         from poros.cli.commands.train import _ask_to_overwrite
 
@@ -532,7 +543,7 @@ def export(
                                "on the GPU with fast math)"))
 
         # Save the tokenizer alongside the weights so the directory is directly
-        # loadable by transformers / vLLM / TGI without a separate fetch.
+        # loadable by transformers / vLLM without a separate fetch.
         from poros.core import tokenizer as tokenizers
 
         try:
@@ -565,10 +576,41 @@ def _show_done(t, lines: list) -> None:
 
 
 def _export_done(adapter_dir: Path, out_path: Path, format: str, began: int) -> None:
-    """What it wrote follows the umask. JSON mode: the export result object (the human screen is
-    printed beside it)."""
+    """What it wrote follows the umask, and what the merge kept of the adapter is said. JSON mode:
+    the export result object (the human screen is printed beside it)."""
+    from poros.train.export import kept_share, random_rounding
+
     ckpt_contract.follow_umask(out_path, began)
-    if contract.json_mode() and not _EXPORT_RESULT_TO_CALLER:
+    kept = kept_share()
+    _MEASURED.update(kept=kept, random_rounding=random_rounding(),
+                     warning=_small_adapter(kept, adapter_dir))
+    if _EXPORT_RESULT_TO_CALLER:
+        return
+    if _MEASURED["warning"] or _MEASURED["random_rounding"]:
+        from poros.cli import views
+
+        _ui()[0].print(views.note("Small changes", _MEASURED["warning"] or views.AT_RANDOM))
+    if contract.json_mode():
         from poros.cli.schemas import ExportOutput
 
-        contract.emit(ExportOutput(adapter=str(adapter_dir), output=str(out_path), format=format))
+        contract.emit(ExportOutput(adapter=str(adapter_dir), output=str(out_path), format=format,
+                                   **_MEASURED))
+
+
+def _small_adapter(kept: Optional[float], adapter_dir: Path) -> Optional[str]:
+    """What to do with an adapter too small for a merge, which rounds it away, or up (fp16 weights
+    midway between two bf16 values); None where the merge kept it."""
+    from poros.cli.verbs.export import native_only
+    from poros.train.export import KEPT
+
+    if kept is None or KEPT[0] <= kept <= KEPT[1]:
+        return None
+    return contract.as_agent((
+        f"The merged model keeps {kept:.0%} of this adapter's change: the rest is too small for "
+        "the merged weights and rounds away." if kept < 1 else
+        f"The merged model holds {kept:.1f} times this adapter's change: the change is too small "
+        "for the merged weights, and rounding made it larger.") + " Keep the adapter unmerged and "
+        + ("run it with Poros, as it trained (`poros chat`, `poros eval`)."
+           if native_only(adapter_dir) or sys.platform == "darwin" else  # a Mac has no 4-bit base
+           "load it with PEFT on the NF4 (4-bit) base it trained on, prepared with "
+           "prepare_model_for_kbit_training, so that hidden states are fp32."))

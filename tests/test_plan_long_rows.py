@@ -2859,6 +2859,7 @@ def test_the_plan_and_the_trainer_decide_the_fused_compute_and_the_classic_head_
             _get_decoder_backbone=lambda: None, _get_lm_head=lambda: lin,
             _table_dtype=lambda w: torch.float32)
         t._final_logit_softcapping = lambda t=t: _Head._final_logit_softcapping(t)
+        t._logit_scale = lambda: None
         t.head = DeviceHead(t)
         try:  # the loader's adapters, then the trainer's setup
             t._adapter_backend = train_model._resolve_adapter_backend(backend)
@@ -4727,3 +4728,21 @@ def test_a_dense_qwen35_run_left_unset_takes_block_1_on_a_cuda_card(length, rows
                                     "layer_types": ["full_attention"] * 64}}
     cfg = _cfg(length, loop="rows")
     assert F.graphed_block(cfg, _planner(config=plain)) is None and cfg.block_size is None
+
+
+def test_a_muse_glimmer_left_unset_takes_block_1_at_every_length(monkeypatch):
+    """Its rows above 2,048 tokens were measured at one layer a block, and four hold more: at
+    4,096 tokens they ran an RTX 4090 out of memory. A block you set is kept, and a dense Qwen3.5
+    above 2,048 tokens keeps its default of 4."""
+    monkeypatch.delenv("POROS_LAYER_GRAPHS", raising=False)
+    glimmer = json.loads((Path(__file__).parent / "metal" / "real_configs"
+                          / "muse_glimmer_1_5_30b.json").read_text())
+    for length in (1024, 2048, 4096, 8192):
+        cfg = _cfg(length, loop="rows")
+        F.graphed_block(cfg, _planner(config=glimmer))
+        assert cfg.block_size == 1, length
+        assert (cfg.block_size_reason == F.LONG_BLOCK_REASON) is (length > 2048)
+        cfg = _cfg(length, loop="rows", block_size=4)
+        assert F.graphed_block(cfg, _planner(config=glimmer)) is None and cfg.block_size == 4
+    cfg = _cfg(4096, loop="rows")
+    assert F.graphed_block(cfg, _planner()) is None and cfg.block_size is None

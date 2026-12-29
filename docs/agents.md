@@ -61,7 +61,7 @@ poros agents train Qwen/Qwen2.5-7B-Instruct --data chats.jsonl
 poros agents run watch <id> --wait 30                        # again until it ends
 poros agents run watch <id> --frame                          # the loss curve, as text
 poros agents eval <id>                                       # the adapter beside the base
-poros agents export <id> --merged --output ./merged          # a model vLLM or TGI loads
+poros agents export <id> --merged --output ./merged          # a model vLLM loads
 ```
 
 **Check the machine.** `machine` checks the GPU, the driver, host RAM, the disk and the installed
@@ -122,8 +122,8 @@ written once and reused.
 ### Set block size, rank and length
 
 - `--block-size N` sets how many layers sit on the GPU at once on a dense model. Left unset, it is
-  1 on a Mac and on dense Qwen3.5, 3.6, and 3.8 models with rows up to 2,048 tokens on an NVIDIA
-  GPU (where 1 is faster), and 4 otherwise. Where 4 is the default, lower it to 2 or 1 when VRAM is
+  1 on a Mac and, on an NVIDIA GPU, on Muse Glimmer and on dense Qwen3.5, 3.6, and 3.8 models with
+  rows up to 2,048 tokens (where 1 is faster), and 4 otherwise. Where 4 is the default, lower it to 2 or 1 when VRAM is
   short. A MoE model on a GPU refuses it.
 - `--rank N` sets the adapter's rank, 16 by default, with `lora_alpha=` beside it. A lower rank
   takes less VRAM.

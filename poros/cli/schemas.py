@@ -212,6 +212,9 @@ class ExportOutput(Output):
     adapter: str
     output: str
     format: str
+    kept: Optional[float] = None  # the share of the adapter's change the merge kept once rounded
+    random_rounding: Optional[bool] = None  # a small change was kept by rounding at random
+    warning: Optional[str] = None  # outside 0.9 to 1.1: what to do instead
 
 
 class ReportOutput(Output):

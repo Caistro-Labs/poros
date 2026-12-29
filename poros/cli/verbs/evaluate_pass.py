@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterator, List, Optional, Tuple
 from poros import data as pdata
 from poros import runs
 from poros.cli.verbs import runs_report
+from poros.core.errors import PorosOOMError
 from poros.core.refusal import Refusal
 from poros.ends import answer_ends, ended, read
 
@@ -39,7 +40,8 @@ KEPT = ("model_name_or_path", "model_revision", "quantization", "torch_dtype", "
         "store", "store_path", "store_options", "sss_ram", "max_seq_length",
         "per_device_batch_size", "gradient_accumulation_steps", "seed", "dataset", "eval_dataset",
         "eval_split", "eval_rows", "train_on", "dpo_beta", "group_by_length",
-        "memory_efficient_attention", "chunked_softcap_loss", "chunked_head")
+        "memory_efficient_attention", "chunked_softcap_loss", "chunked_head",
+        "template_date")  # the moment its chat template rendered its rows at
 SHAPES = ("chats", "text", "pairs")
 
 
@@ -93,6 +95,10 @@ def settings(r: runs.Run, adapter: Path) -> Tuple[Any, Optional[str]]:
     kept, build_path = recorded_store(kept)  # a store_path is read, never written
     try:
         cfg = PorosConfig(**kept)
+        from poros.core import template_guard
+
+        # its rows rebuilt at the run's moment: a stopped run's is in its checkpoint alone
+        template_guard.run_date(cfg, adapter)
         cfg._store_build_path = build_path
         cfg._expert_format_recorded = kept["moe_expert_format"] is not None
     except ValueError as exc:
@@ -252,6 +258,9 @@ def score_loop(trainer: Any, rows: LoopRows) -> Side:
     trainer._start_watchdog()
     try:
         said, _ = trainer._eval_pass(rows.loader, row_losses=side.rows, caller="run")
+    except PorosOOMError:
+        _stop_if_short(trainer)  # the guard's stop, in an eval's own words
+        raise
     except RuntimeError as exc:  # mps: the allocator's out of memory is a plain RuntimeError
         trainer._raise_if_mps_oom(exc)
         raise
@@ -476,8 +485,6 @@ def _stop_if_short(trainer: Any) -> None:
     """A Mac short of memory stops between slices, with nothing to keep: an eval changes nothing."""
     dog = trainer._watchdog
     if dog is not None and dog.fired.is_set():
-        from poros.core.errors import PorosOOMError
-
         raise PorosOOMError(f"{dog.why} while scoring.",
                             remediation="Close other apps, then eval again; --rows N scores "
                                         "fewer rows.")

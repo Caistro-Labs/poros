@@ -24,6 +24,11 @@ CARRIED = {
     "qwen4_moe_text": "poros.moe.qwen4.config",
 }
 
+#: Families transformers carries with no causal-LM class mapped (``AutoModelForCausalLM``), by
+#: model_type: their wrapper, registered there by ``ensure_registered`` as for a carried family.
+#: Not carried: transformers' own code runs them.
+WRAPPERS = {"muse_glimmer": "MuseGlimmerForConditionalGeneration"}
+
 
 #: The carried families whose decoder runs its layers as visits, as their config classes declare
 #: (``poros_visits``): what ``declares_visits`` says where transformers cannot be imported to ask
@@ -32,7 +37,7 @@ LOOPED = frozenset({"inkling2_loop", "inkling2_loop_text"})
 
 
 def _model_type(source: Any) -> Any:
-    if isinstance(source, str) and source in CARRIED:
+    if isinstance(source, str) and (source in CARRIED or source in WRAPPERS):
         return source
     if isinstance(source, dict):
         return source.get("model_type")
@@ -56,9 +61,17 @@ def part(source: Any, name: str) -> Any:
 
 def ensure_registered(source: Any) -> bool:
     """Register the classes of a carried family with transformers' Auto classes if ``source`` (a
-    model_type, a config.json dict, a checkpoint folder or a config) is one; idempotent. Returns
-    whether it was a carried family."""
+    model_type, a config.json dict, a checkpoint folder or a config) is one, or a wrapper's
+    (``WRAPPERS``); idempotent. Returns whether it was a carried family."""
     kind = _model_type(source)
+    if isinstance(kind, str) and kind in WRAPPERS:
+        import transformers
+        from transformers import CONFIG_MAPPING, AutoModelForCausalLM
+
+        if kind in CONFIG_MAPPING:  # an older transformers says itself it has no such model
+            AutoModelForCausalLM.register(CONFIG_MAPPING[kind],
+                                          getattr(transformers, WRAPPERS[kind]), exist_ok=True)
+        return False
     module = CARRIED.get(kind) if isinstance(kind, str) else None  # a config may say anything
     if module is None:
         return False

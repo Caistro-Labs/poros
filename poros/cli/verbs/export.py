@@ -16,7 +16,7 @@ A config-file run's folder:
     --trust-remote-code               for a base model that ships its own code
 
 `merged` folds the adapter into the base, rounded once to bf16; `adapter` is
-the LoRA weights alone, for a server that loads adapters (vLLM, TGI, PEFT).
+the LoRA weights alone, for a server that loads adapters (vLLM, PEFT).
 The format does not change what training computed. A run exports its finished adapter;
 poros://<run>/weights/<step> one of its checkpoints, and .../best the one with
 the lowest held-out loss, into export/<format>-<step>/ by default.
@@ -98,6 +98,9 @@ class ExportOut(Output):
     # a run trained with --unvalidated: user_asserted, and the model_type, as the run says
     support: Optional[str] = None
     model_type: Optional[str] = None
+    kept: Optional[float] = None  # merged: the share of the adapter's change left once rounded
+    random_rounding: Optional[bool] = None  # a small change was kept by rounding at random
+    warning: Optional[str] = None  # outside 0.9 to 1.1: what to do instead
 
 
 def _format_question() -> Question:
@@ -116,7 +119,7 @@ def _format_question() -> Question:
             Choice(
                 value="adapter",
                 label="The adapter alone",
-                note="LoRA weights, for vLLM, TGI or PEFT",
+                note="LoRA weights, for vLLM or PEFT",
             ),
         ],
     )
@@ -234,6 +237,11 @@ def confirmations(a: ExportAction, ctx: Context) -> list[Question]:
     _weights(a, run)
     out = _target(a, run)
     _refuse_place(out, run)  # before anyone is asked to overwrite it
+    if a.format == "merged":
+        from poros.cli.commands.export import adapters_folder
+
+        if said := adapters_folder(out):
+            raise Refusal("E_USAGE", "An adapter's folder", said)
     asks = []
     if out.is_dir() and any(out.iterdir()) and not a.overwrite:
         from poros.cli.questions import confirmation
@@ -297,17 +305,26 @@ def _hub(base: str) -> Optional[str]:
 def _load_line(fmt: str, out: Path, base: str, revision: Optional[str]) -> str:
     """Its one line of python, on the base it trained on, as the run trained. Every value
     quoted, so a path or a name is only ever a string."""
+    from poros.cli.words.models import by_id
+    from poros.moe.carried import WRAPPERS
+    from poros.plan.configs import cached_model_config
+
+    said = cached_model_config(str(out)) if fmt == "merged" else cached_model_config(base, revision)
+    known = by_id(base)  # for a base whose cache lies on another disk (_hub)
+    # a wrapper transformers maps under its own Auto class alone (Muse Glimmer)
+    auto = ("AutoModelForImageTextToText" if str((said or {}).get("model_type") or (
+        known and known.arch)) in WRAPPERS else "AutoModelForCausalLM")
     if fmt == "merged":
-        return ("from transformers import AutoModelForCausalLM; "
-                f"model = AutoModelForCausalLM.from_pretrained({str(out)!r})")
+        return (f"from transformers import {auto}; "
+                f"model = {auto}.from_pretrained({str(out)!r})")
     hub = _hub(base)
     at = (f", revision={revision!r}" if revision else "") + (
         f", cache_dir={hub!r}" if hub else "")
     if sys.platform == "darwin":  # no bitsandbytes here: a full base, so answers differ a little
-        return ("from peft import PeftModel; from transformers import AutoModelForCausalLM as M; "
+        return (f"from peft import PeftModel; from transformers import {auto} as M; "
                 f"model = PeftModel.from_pretrained(M.from_pretrained({base!r}{at}), {str(out)!r})")
     return ("import torch; from peft import PeftModel; "
-            "from transformers import AutoModelForCausalLM as M, BitsAndBytesConfig as B; "
+            f"from transformers import {auto} as M, BitsAndBytesConfig as B; "
             f"model = PeftModel.from_pretrained(M.from_pretrained({base!r}{at}, device_map='auto', "
             "quantization_config=B(load_in_4bit=True, bnb_4bit_quant_type='nf4', "
             "bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True)), "
@@ -383,6 +400,7 @@ def run(a: ExportAction, ctx: Context) -> ExportOut:
     _refuse_place(out, r)
     began = time.time_ns()
     files = _weights(a, r)
+    measured: dict = {}
     if a.format == "adapter":
         # the run's own poros_config.json holds its machine's paths: only its portable form goes
         copied = [f for f in ADAPTER_FILES if f != "poros_config.json"
@@ -430,6 +448,7 @@ def run(a: ExportAction, ctx: Context) -> ExportOut:
             )
         finally:
             export_command._EXPORT_RESULT_TO_CALLER = False
+        measured = export_command._MEASURED
         fidelity = "the trained adapter, merged: merging rounds the weights once to bf16"
     base, revision = _base(r)
     load: Optional[str] = _load_line(a.format, Path(os.path.abspath(out)), base, revision)
@@ -451,6 +470,7 @@ def run(a: ExportAction, ctx: Context) -> ExportOut:
     return ExportOut(
         adapter=str(files), output=str(out), format=a.format, run=r.id, fidelity=fidelity,
         base_model=base, base_revision=revision, load=load, note=note, serve=serve,
+        **measured,
         **({"support": "user_asserted", "model_type": r.unvalidated} if r.unvalidated else {}),
     )
 

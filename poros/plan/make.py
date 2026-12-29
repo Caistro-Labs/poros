@@ -15,7 +15,7 @@ from poros.core.card import (
 )
 from poros.core.arch_registry import registry_type
 from poros.core.compute import RUN_HEAD_CHUNK  # noqa: F401 -- the run head's chunk, here too
-from poros.core.compute import json_attention_softcap
+from poros.core.compute import glimmer_two_passes, json_attention_softcap
 from poros.core.config import ssd_cache_bytes, train_path, trains_block_major
 from poros.core.env import under_agent
 from poros.core.schemas import Figure, PlanGpu, PlanOutput, PlanStore
@@ -23,6 +23,8 @@ from poros.moe.arch import experts_silu
 from poros.plan import cells as _cells  # the receipt set, read at call time
 from poros.plan.estimate import (
     _CROSS_GPU,
+    GLIMMER_MAX_LENGTH,
+    GLIMMER_MODEL_TYPES,
     LOOPED_MODEL_TYPES,
     TOKEN_MODEL_TYPES,
     _ceil1,
@@ -36,6 +38,8 @@ from poros.plan.estimate import (
     dense_ssd_s_per_step,
     dense_store_bytes,
     expert_state_bytes,
+    glimmer_estimate,
+    glimmer_packs,
     looped_estimate,
     moe_host_ram,
     moe_ssd_s_per_step,
@@ -250,6 +254,13 @@ def _make_plan(
                 cfg.model_copy(update={"offload_embeddings_and_head": on}), p, model_config)
 
         on_gpu = tables(False)
+        if _is_glimmer(said) and gpu.total_gib <= GLIMMER_TABLES_CARD:
+            off = tables(True)
+            if off.host_fits is not False and not over_card(off):
+                why = ("the check keeps the embedding table and LM head in host RAM to leave GPU "
+                       "memory for training: this model was measured so on a GPU capped at 8 GB")
+                return off.model_copy(update={"offload_reason": why, "warnings": [
+                    *off.warnings, f"offload_embeddings_and_head: on, as a run decides it: {why}"]})
         if not over_card(on_gpu):
             if on_gpu.fits is True or release or roomy(on_gpu, False):
                 return on_gpu
@@ -543,15 +554,17 @@ def _make_plan(
     # than the receipts' bound (poros.plan.estimate.token_estimate, looped_estimate)
     attention = looped_attention_mode(looped_attention)  # a looped decoder's, as given
     # (no calibration run kept resident blocks: with them, the receipts' figure, which counts
-    # their weights, stands)
+    # their weights, stands; the release's rules, which knew no Muse Glimmer, take its estimate)
     calibrated = (_calibrated(cfg, entry, model_config, sizes, req, path, extra, gpu,
                                attention)
-                  if hold is None and not as_released(cfg) else None)
+                  if hold is None and (not as_released(cfg) or _is_glimmer(model_config))
+                  else None)
     # the lower of the two; but a receipts' bound from a run whose head or rows a pass differ
     # from this run's bounds another shape: the estimate of this run's own stands (an exact
     # receipt of this config, measured, is never replaced)
     if calibrated is not None and alloc.source != "measured" and (
-            alloc.value is None or calibrated.value < alloc.value
+            alloc.value is None or calibrated.value is None  # no run measured these settings
+            or calibrated.value < alloc.value
             or _receipt_shape(bound_by.get("peak_vram_allocated"))
             != _run_shape(cfg, model_config, gpu, req)):
         alloc = calibrated
@@ -598,7 +611,8 @@ def _make_plan(
         free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
         room = f"{free} GiB {'free' if gpu.free_gib is not None else 'total'}"
         if alloc.value > free and estimated:  # an estimate: it may not fit, it warns
-            basis = f"allocated peak, at most {alloc.value} GiB, may not fit {room}"
+            most = "least" if (alloc.method or "").endswith(GLIMMER_AT_LEAST) else "most"
+            basis = f"allocated peak, at {most} {alloc.value} GiB, may not fit {room}"
         elif alloc.value > free:
             fits, basis = False, f"allocated peak {alloc.value} GiB > {room}"
         elif reserved.value is not None and reserved.value <= free:
@@ -614,7 +628,9 @@ def _make_plan(
         if lifted:
             basis += f" (estimated: the sequential loop's at these settings, plus the {path} path)"
         elif estimated:
-            basis += " (estimated: an upper bound from receipts at other settings)"
+            basis += (" (estimated: fitted to this model's runs on an RTX 4090)"
+                      if alloc.receipt == GLIMMER_RECEIPT else
+                      " (estimated: an upper bound from receipts at other settings)")
 
     bounded, caveats = None, []
     if fits is None and gpu is not None and req and not off_default and hold is None and not (
@@ -759,22 +775,36 @@ def _make_plan(
     # where none sizes it, of the frozen layers' floor). It places them and it warns; the verdict
     # above, the release's, is the only one that refuses
     parked, host_warning = (0.0 if release else parked_inputs_gib(cfg, req, sizes)), None
-    if parked and host_fits is not False and not (host.value is not None
-                                                  and host.source == "measured"):
+    glimmer, process, row = _glimmer_host(cfg, req, sizes, model_config)
+    parked = glimmer or parked
+    if (parked or process) and host_fits is not False and not (host.value is not None
+                                                               and host.source == "measured"):
         # (a measured figure is a run with its inputs in host RAM already: nothing to add)
         base = host.value if host.value is not None else floor
         if base is not None:
-            at = ("the length its rows reach" if rows_reach(cfg)
+            base += process
+            at = ("the length its rows reach" if rows_reach(cfg) else HOST_ROW.format(row=row)
+                  if row is not None
                   else f"the max_seq_length cap ({cfg.max_seq_length:,}): shorter rows park less")
             host = Figure(
                 value=_ceil1(base + parked), unit="GiB", source="estimated",
                 receipt=host.receipt or "config.json",
                 method=(f"{host.method if host.value is not None else 'the frozen layers in NF4'}"
+                        f"{f'; + {process:.1f} GiB for the process' if process else ''}"
                         f"; + {parked:.2f} GiB of saved block inputs in host RAM, at {at}"))
             if host_free_gib is not None and host.value > host_free_gib:
                 host_fits = None  # it may not fit: a warning, never a refusal
                 host_basis = INPUTS_PAST_HOST.format(gib=host.value, free=host_free_gib)
                 host_warning = host_basis
+                if row is not None:  # a Muse Glimmer's, its data read: held to its measured runs
+                    host_fits, host_warning = False, None
+                    room = (host_free_gib - HOST_HEADROOM_GIB - base) / (parked or 1)
+                    fits_at = next((n for n in range(row // 256 * 256, 0, -256) if _glimmer_tokens(
+                        cfg, n) <= room * _glimmer_tokens(cfg, row)), 0) if parked else 0
+                    host_basis = HOST_NEED.format(
+                        gib=round(host.value) if host.value - host_free_gib >= 1 else host.value,
+                        free=host_free_gib) + (HOST_SHORTER.format(length=fits_at) if fits_at
+                                               else "")
             elif host_free_gib is not None:
                 host_basis = (f"peak host RAM {host.value} GiB <= {host_free_gib} GiB available "
                               "(an estimate)")
@@ -802,6 +832,9 @@ def _make_plan(
     if ssd_disk is not None:
         warnings.append(f"store ssd: the .sss file takes about {ssd_disk} GiB at store_path, "
                         "built on the first run and reused by later runs of this model")
+    if (alloc.value is None and gpu is not None and gpu.total_gib < 23
+            and (alloc.why or "").startswith(GLIMMER_UNMEASURED.split("{")[0])):
+        warnings.append(alloc.why)
     if host_warning:
         warnings.append(host_warning)
     elif host_fits is not False and store == "ram":
@@ -911,6 +944,15 @@ INPUTS_PAST_HOST = ("estimated peak host RAM with saved block inputs is {gib} Gi
                     "{free} GiB available; it may run out of host RAM")
 
 
+#: The verdict on a Muse Glimmer run's estimate, and a length estimated within what is available.
+HOST_NEED = ("this run needs about {gib} GiB of host RAM (estimated) and {free} GiB is free")
+HOST_SHORTER = "; max_seq_length: {length} needs less; longer rows are cut"
+HOST_ROW = "rows of up to {row:,} tokens"  # what it is estimated for, in the figure's method
+#: What such a run holds in host RAM beside its frozen layers and saved inputs: over every
+#: measured peak, 256 to 4,096 tokens (GLIMMER_RECEIPT, tests/test_plan_glimmer.py).
+_GLIMMER_HOST_GIB = 3.7
+
+
 #: Host RAM to spare at a run's peak, below which it warns: a Linux machine that runs out of RAM
 #: stalls whole (measured: Qwen2.5-7B on a 15 GB laptop took it to 14.8 GB, and ssh stopped
 #: answering).
@@ -982,6 +1024,70 @@ def parked_inputs_gib(cfg: "PorosConfig", req, sizes) -> float:
     # the rows a pass parks: a pair recipe's chosen and rejected both
     return (-(-sizes.layers // (req.block_size or 4)) * pass_rows(cfg)
             * cfg.max_seq_length * sizes.h * 4) / 2**30
+
+
+#: The card (GiB) up to which a Muse Glimmer's tables wait in host RAM where that has room: 40
+#: updates of the plain command held so at 7.5 and 8.0 GiB (an RTX 4090 capped). With them on the
+#: GPU two runs of an earlier build ran out of memory at 7.5; one of 40 updates held in the 7.0 GiB
+#: that a card of 8.0 with 0.4 in use leaves a run. The free memory a plan reads is some 0.2 GiB
+#: more than its run gets: CUDA's context grows as the run loads its kernels.
+GLIMMER_TABLES_CARD = 8.0
+
+
+def _is_glimmer(model_config: Optional[dict]) -> bool:
+    return bool(model_config) and _text(model_config).get("model_type") in GLIMMER_MODEL_TYPES
+
+
+def _glimmer_row(cfg: "PorosConfig") -> Optional[int]:
+    """The row a Muse Glimmer run's memory is sized by: the data's longest as the scan estimates
+    it plus a tenth (it read 7% low on one of five files), at most the length trained at (a power
+    of two, up to twice the rows'), or that length where the rows reach it. None: not read."""
+    longest = getattr(cfg, "_longest_rows", None)
+    if rows_reach(cfg):
+        return cfg.max_seq_length
+    return longest and min(cfg.max_seq_length, longest[0] + longest[0] // 10 + 1)
+
+
+def _glimmer_tokens(cfg: "PorosConfig", length: int) -> int:
+    """The most tokens an update of a Muse Glimmer run holds, its rows cut at ``length``: its
+    micro-batches the data's longest rows, one in each (padded to it), as ``_glimmer_row`` reads
+    them (scaled to ``max_seq_length`` where the longest is proven to fill it); all of ``length``
+    where the data was not read. A recipe's update ends with its data (the classic loop's goes
+    round)."""
+    from poros.core.compute import pass_rows
+
+    longest, micro = getattr(cfg, "_longest_rows", None), cfg.gradient_accumulation_steps
+    if longest and _head_of(cfg) == "run":
+        micro = min(micro, -(-len(longest) // cfg.per_device_batch_size))
+    scale = max(1.1, cfg.max_seq_length / longest[0]) if longest and rows_reach(cfg) else 1.1
+    rows = [min(length, int(longest[i % len(longest)] * scale) + 1) if longest else length
+            for i in range(micro)]
+    return pass_rows(cfg) * sum(rows)  # a pair's two pass together
+
+
+def _glimmer_host(cfg: "PorosConfig", req, sizes, model_config
+                  ) -> tuple[float, float, Optional[int]]:
+    """What a Muse Glimmer run holds in host RAM beside its frozen layers, GiB: the inputs (fp32)
+    of every block for each token of an update on path efficient (one layer a block, as measured),
+    and the process with its offloaded tables; and the row they are sized by (``_glimmer_row``;
+    None: the length trained at, a warning only). (0, 0, None) for any other run. The SSD store's
+    own figure has all of it but a pair's second row."""
+    from poros.core.compute import pass_rows
+
+    ssd = getattr(cfg, "store", "ram") == "ssd"
+    share = 1 - cfg.per_device_batch_size / pass_rows(cfg) if ssd else 1
+    if req is None or sizes is None or not share or not _is_glimmer(model_config):
+        return 0.0, 0.0, None
+    process = 0.0 if ssd else _GLIMMER_HOST_GIB
+    if req.offload and not ssd:  # the embedding and the head, bf16, beside them
+        process += sizes.tables / 2 / 2**30
+    row = _glimmer_row(cfg)
+    if req.path == "sequential":  # one micro-batch's, on the GPU (parked_inputs_gib: or here)
+        return 0.0, process, row
+    if req.path != "efficient" or (req.block_size or 4) != 1:
+        return 0.0, 0.0, None
+    return (sizes.layers * _glimmer_tokens(cfg, row or cfg.max_seq_length) * share * sizes.h * 4
+            ) / 2**30, process, row
 
 
 #: The GPU memory a decided placement leaves free beyond its estimate: the larger of this share of
@@ -1233,6 +1339,8 @@ def _calibrated(cfg: "PorosConfig", entry: Optional[str], model_config: Optional
             kind = registry_type(_text(model_config))
         except Exception:  # noqa: BLE001 -- no type: no calibration
             return None
+        if kind in GLIMMER_MODEL_TYPES:
+            return _glimmer(cfg, sizes, req, path, rows, _glimmer_row(cfg) or length, gpu)
         if kind not in TOKEN_MODEL_TYPES or req is None or not req.fused_compute or path is None:
             return None
         bf16 = str(_text(model_config).get("dtype") or model_config.get("torch_dtype")
@@ -1275,6 +1383,64 @@ def _calibrated(cfg: "PorosConfig", entry: Optional[str], model_config: Optional
     how += f"; measured on an {CALIBRATION_CARD}, an estimate on any card"
     return Figure(value=round(value / 2**30, 3), unit="GiB", source="estimated", method=how,
                   receipt=CALIBRATION_RECEIPT)
+
+
+#: The runs glimmer_estimate was fitted to.
+GLIMMER_RECEIPT = "docs/validation/int/4090/glimmer/memory.json"
+
+
+GLIMMER_AT_LEAST = "; at least: this run's rows were not measured"  # a figure's method ends so
+#: A Muse Glimmer run past what its runs measured, where the least it holds is within the card.
+GLIMMER_UNMEASURED = ("GPU memory {what} was measured only on a 24 GB card{rows}; with less, this "
+                      "run may run out of it")
+
+
+def gpu_unmeasured(p: PlanOutput) -> Optional[str]:
+    """The plan's GLIMMER_UNMEASURED warning, or None."""
+    start = GLIMMER_UNMEASURED.split("{")[0]
+    return next((w for w in getattr(p, "warnings", ()) if w.startswith(start)), None)
+
+
+def _glimmer(cfg: "PorosConfig", sizes, req, path: Optional[str], rows: int, length: int,
+             gpu: Optional[PlanGpu]) -> Optional[Figure]:
+    """Muse Glimmer's allocated peak (glimmer_estimate) at the settings its runs measured: path
+    efficient at one layer a block, or the sequential loop, on the fused compute, no dropout, no
+    blocks set resident, rows of at most GLIMMER_MAX_LENGTH tokens. Longer rows, plain text (the
+    classic loop), dropout and a larger block hold no less than such a run at the shorter length:
+    what it cannot do without where that is past the card, else none (GLIMMER_UNMEASURED). None
+    for any other run, which the plan says is not measured."""
+    block = req.block_size or 4 if req is not None else 0
+    if req is None or not req.fused_compute or path not in ("efficient", "sequential"):
+        return None
+    text, long = _head_of(cfg) != "run", length > GLIMMER_MAX_LENGTH
+    measured = not (text or long or cfg.lora_dropout or path == "efficient" and block != 1)
+    unmeasured = _unknown("GiB", GLIMMER_UNMEASURED.format(
+        what="for plain text rows" if text else f"at {length:,} tokens",
+        rows=" and for short rows" if text else "")) if text or long else None
+    length = min(length, GLIMMER_MAX_LENGTH)
+    card = free = None
+    if gpu is not None:
+        free = gpu.free_gib if gpu.free_gib is not None else gpu.total_gib
+        card, free = gpu.total_gib * 2**30, free * 2**30
+    grad_accum = cfg.gradient_accumulation_steps if path == "efficient" else 1
+    if rows == 1 and glimmer_packs(length, grad_accum):  # one micro-batch of all their rows
+        rows, grad_accum = grad_accum, 1
+    value = glimmer_estimate(sizes, rows=rows, length=length, rank=cfg.lora_rank, card=card,
+                             grad_accum=grad_accum, tables=not req.offload,
+                             free=free if measured or free is None else 0.0,  # nothing grows
+                             headroom=headroom_gib(gpu) * 2**30,
+                             two_passes=glimmer_two_passes(cfg, block))
+    if path == "sequential":  # one micro-batch's saved inputs; the other layers of three blocks
+        value += (-(-sizes.layers // block) * rows * length * sizes.h * 4
+                  + 3 * (block - 1) * sizes.layer_bf16 / 4)
+    if not measured and (free is None or value <= free):
+        return unmeasured
+    return Figure(value=round(value / 2**30, 3), unit="GiB", source="estimated",
+                  receipt=GLIMMER_RECEIPT, method=(
+                      "from config.json, fitted to this model's measured runs on an RTX 4090: the "
+                      "LM head, the adapters and one block's work, and what the layer graphs and "
+                      "the kept values take of this card; the embedding stays on the disk"
+                      + ("" if measured else GLIMMER_AT_LEAST)))
 
 
 def _fitted(cfg: "PorosConfig", head: str, rows: int) -> bool:

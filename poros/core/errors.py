@@ -274,14 +274,17 @@ class PorosHostRamError(PorosError):
 
     def __init__(self, model: str, need_gib: float, free_gib: float, basis: str, *,
                  at_least: bool = False, ssd_gib: float | None = None,
-                 path: str | None = None, open_paths: tuple = ()) -> None:
+                 path: str | None = None, open_paths: tuple = (),
+                 need: str = "", shorter: str = "") -> None:
         self.need_gib, self.free_gib = need_gib, free_gib
         self.model, self.path, self.at_least, self.basis = model, path, at_least, basis
-        self.head = f"{model} needs more host RAM than the {free_gib} GiB available here"
+        # ``need``: the plan's own sentence of what the run needs and what is free, where it has one
+        self.head = need[:1].upper() + need[1:] or (
+            f"{model} needs more host RAM than the {free_gib} GiB available here")
         # ``at_least``: ``basis`` says, in words, what the run must hold at the least (the frozen
         # base in host RAM); any other basis carries the plan's figures and is not said
         self.cause = basis if at_least else ""
-        advice = []
+        advice = [shorter] if shorter else []  # a length that needs less, where there is one
         if ssd_gib is not None:  # a run on the RAM store whose SSD store the check passes
             advice.append("store: ssd keeps the frozen weights (a MoE model's experts, a dense "
                           "model's layers) in a .sss file on a local SSD instead, "

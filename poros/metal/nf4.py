@@ -43,17 +43,18 @@ def _kernel_decode(out: torch.Tensor, slab: torch.Tensor, start: int, n: int) ->
 
 class Nf4Matmul(torch.autograd.Function):
     """The frozen GEMM. It saves no weights, so a whole-model graph stays small. Forward and VJP
-    are the pinned route: ``F.linear`` forward, ``torch.mm`` VJP."""
+    are the pinned route: ``F.linear`` forward, ``torch.mm`` VJP. ``kept``: the forward's result
+    where an earlier pass on the same input left it (``Nf4Linear.keeps``)."""
 
     @staticmethod
-    def forward(ctx, x2d: torch.Tensor, lin: Nf4Linear) -> torch.Tensor:
+    def forward(ctx, x2d: torch.Tensor, lin: Nf4Linear, kept: torch.Tensor | None = None):
         ctx.lin = lin
-        return F.linear(x2d, lin.decoded())
+        return F.linear(x2d, lin.decoded()) if kept is None else kept
 
     @staticmethod
     @once_differentiable
     def backward(ctx, g: torch.Tensor):
-        return torch.mm(g, ctx.lin.decoded()), None
+        return torch.mm(g, ctx.lin.decoded()), None, None
 
 
 class Nf4Linear(nn.Linear):
@@ -62,9 +63,13 @@ class Nf4Linear(nn.Linear):
     ``slab`` is its layer's bytes on the device, set by whoever made them current, and its blob
     sits at ``start``. ``scratch`` is the one bf16 buffer every matrix decodes into, at offset 0.
     ``raw``: its blob is plain bf16, as a MoE model's dense layers are, and "decoding" is a copy.
+    ``keeps`` (``poros.metal.keep``): a forward pass of at most that many tokens leaves its product
+    in ``kept`` for the recompute, which then neither decodes nor multiplies: the same input, so
+    the same bits.
     """
 
     compute_dtype = torch.bfloat16  # read by PEFT: the same LoRA init path as bnb
+    keeps, kept = 0, None
 
     def __init__(self, in_features: int, out_features: int, *, scratch: torch.Tensor, start: int,
                  bias: torch.Tensor | None = None, raw: bool = False):
@@ -89,7 +94,13 @@ class Nf4Linear(nn.Linear):
         return out.view(self.out_features, self.in_features)
 
     def matmul(self, x2d: torch.Tensor) -> torch.Tensor:
-        return Nf4Matmul.apply(x2d, self)
+        if not (self.training and x2d.shape[0] <= self.keeps):  # an evaluation has no recompute
+            return Nf4Matmul.apply(x2d, self)
+        if torch.is_grad_enabled():
+            y, self.kept = Nf4Matmul.apply(x2d, self, self.kept), None
+        else:
+            y = self.kept = Nf4Matmul.apply(x2d, self)
+        return y
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.matmul(x.to(torch.bfloat16).reshape(-1, x.shape[-1]))

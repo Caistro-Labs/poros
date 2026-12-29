@@ -301,8 +301,11 @@ class _Checkpointing(_TrainerState):
             and peft_saver is not None
             and hasattr(peft_saver, "save_pretrained")
         ):
+            readme = checkpoints.users_readme(out_path)
             with self._portable_base_identity(peft_saver):
                 peft_saver.save_pretrained(str(out_path))
+            if readme is not None:  # PEFT writes its metadata into one it finds
+                (out_path / "README.md").write_bytes(readme)
             _sorted_config_sets(peft_saver, out_path)
         else:
             state = get_trainable_state_dict(
@@ -590,6 +593,10 @@ class _Checkpointing(_TrainerState):
             saved = json.loads((Path(ckpt) / "poros_config.json").read_text())
         except (OSError, ValueError):
             saved = None
+        if getattr(self, "config", None) is not None:  # its text, at the run's own moment
+            from poros.core import template_guard
+
+            template_guard.run_date(self.config, ckpt)
         compute = getattr(self, "compute", None)
         if compute is None:  # an engine built without one: nothing was chosen to keep
             return
@@ -605,6 +612,7 @@ class _Checkpointing(_TrainerState):
             # and the Gated DeltaNet mode it took, from the same read
             compute.keep_checkpoint_linear_attention(saved, resume=bool(resume))
         compute.keep_checkpoint_precision(saved)  # after the mode, which decides what takes it
+        compute.keep_checkpoint_gemms(saved)
 
     def load_checkpoint(
         self,
@@ -704,6 +712,7 @@ class _Checkpointing(_TrainerState):
             raise FileNotFoundError(
                 f"No adapter weights (PEFT dir or adapter_weights.pt) in {ckpt}"
             )
+        self._adapter_loaded = True
 
         # 2. Optimizer state. Missing state under an active flag is a hard
         # error: silently continuing with fresh Adam moments and step 0 is a

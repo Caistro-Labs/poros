@@ -94,6 +94,7 @@ class _TrainerState:
     epoch: int
     _total_optimizer_steps: int  # the run's length, for the progress display
     _resume_step: int  # first step index to run (>0 when resuming)
+    _adapter_loaded: bool  # load_checkpoint ran: a run that goes on, not a new one
     _run_id: str  # stamped on its checkpoints (checkpoints.RUN_MARKER); a resume adopts one
     # the unstamped checkpoint of its output_dir a resume started from (checkpoints.PARENT_MARKER)
     _run_parent: Optional[str] = None

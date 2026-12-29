@@ -122,10 +122,12 @@ def test_check_json_status_and_exit_code(tmp_path, model_type, status, code, ent
 @pytest.mark.parametrize(("name", "model_type", "entry"), [
     ("qwen3_8_27b", "qwen3_5", "dense"),
     ("qwen3_6_35b_a3b", "qwen3_5_moe", "moe"),
+    ("muse_glimmer_1_5_30b", "muse_glimmer", "dense"),
 ])
 def test_check_on_a_real_qwen_config_is_validated(tmp_path, name, model_type, entry):
-    """Qwen/Qwen3.8-27B and Qwen/Qwen3.6-35B-A3B as their config.json says
-    (tests/metal/real_configs/): validated, on the entry their family trains through, exit 0."""
+    """Qwen/Qwen3.8-27B, Qwen/Qwen3.6-35B-A3B and meta-models/Muse-Glimmer-1.5-30B as their
+    config.json says (tests/metal/real_configs/): validated, on the entry their family trains
+    through, exit 0."""
     real = pathlib.Path(__file__).resolve().parent / "metal" / "real_configs" / f"{name}.json"
     (tmp_path / "config.json").write_text(real.read_text())
     proc = _poros("check", str(tmp_path), "--json")

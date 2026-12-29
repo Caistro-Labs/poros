@@ -132,3 +132,38 @@ def test_other_settings_keep_their_words():
         metal.validate(_cfg(resident_blocks=2))
     assert refused.value.info.remediation == ("Remove these settings. On a Mac, Poros picks them "
                                               "for the model.")
+
+
+def test_a_mac_with_the_finished_copy_asks_no_room_for_the_download(tmp_path, monkeypatch):
+    """The weights are gone once packed (72B: 145 GB): the run reads the copy alone. Only the copy
+    of the revision the run loads, made as this install makes it: any other is made again."""
+    import sys
+
+    torch = pytest.importorskip("torch")
+    from poros.metal import pack
+    from poros.plan import configs
+    from poros.preflight.disk import download_note
+    from poros.sss.format import SssWriter
+
+    model, here, other = "Qwen/Qwen2.5-72B", "0123abcd" * 5, "0123abce" * 5
+    asked = {"method": f"revision {here}"}  # what the Hub says the run would load
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(configs, "download_size", lambda cfg: configs.Figure(
+        value=10.0**6, unit="GiB", source="hub_metadata", **asked))
+    cfg = _cfg(model_name_or_path=model, store_path=str(tmp_path))
+
+    def copy(revision, **meta):
+        with SssWriter(pack.pack_dir(tmp_path, model, revision) / "model.sss", [((0, 0), 4)],
+                       meta={**pack._meta(model, revision), **meta}) as writer:
+            writer.write((0, 0), 0, torch.zeros(4, dtype=torch.uint8))
+            writer.finish()
+
+    assert download_note(cfg)[2]  # no copy: more than any disk has free
+    copy(other)
+    assert download_note(cfg)[2]  # another revision's
+    copy(here, torch="2.0.0")
+    assert download_note(cfg)[2]  # made by another torch: made again
+    copy(here)
+    assert download_note(cfg) is None
+    asked.clear()
+    assert download_note(cfg)[2]  # the revision is unknown

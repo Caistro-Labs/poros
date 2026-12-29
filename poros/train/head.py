@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 import torch
 from torch import nn
 
-from poros.core.tables import cast_to
+from poros.core.tables import cast_to, drop_pages
 from poros.train.state import _TrainerState
 
 logger = logging.getLogger(__name__)
@@ -154,8 +154,17 @@ class DeviceHead:
         plain = (isinstance(lm_head, nn.Linear) and lm_head.bias is None
                  and t._table_dtype(lm_head.weight) == torch.float32)
         return classic_head(fused=True, capped=t._final_logit_softcapping() is not None,
-                            loss_chunked=self.softcap_loss is not None,
+                            loss_chunked=self.classic_cap() is not None,
                             plain=plain) == "chunked"  # the plan's rule too
+
+    def classic_cap(self) -> Optional[float]:
+        """The soft cap the classic loop's chunked loss applies: ``softcap_loss``, or Muse
+        Glimmer's own (the head with a logit multiplier): its full logits take an fp32 copy of the
+        head, 5 GiB, and every other family's keep the loss they were published with."""
+        t = self._trainer
+        if self.softcap_loss is not None or t._logit_scale() is None:
+            return self.softcap_loss
+        return t._final_logit_softcapping()
 
     def fused_dense_loss(self, hidden: torch.Tensor,
                          labels: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
@@ -168,9 +177,10 @@ class DeviceHead:
         hidden, weight = self.dense_head_inputs(hidden)
         from poros.core.fused.head import HeadCrossEntropy
 
-        if self.softcap_loss is None:
+        cap = self.classic_cap()
+        if cap is None:
             return HeadCrossEntropy.apply(hidden, weight, labels)
-        return HeadCrossEntropy.apply(hidden, weight, labels, float(self.softcap_loss))
+        return HeadCrossEntropy.apply(hidden, weight, labels, float(cap))
 
     def dense_head_inputs(self, hidden: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """The dense fused head's inputs from the last block's output: the final norm's output
@@ -180,7 +190,7 @@ class DeviceHead:
         final_norm = t._get_final_norm()
         if final_norm is not None:
             hidden = final_norm(hidden)
-        hidden = hidden.to(torch.float32)
+        hidden = self.scaled(hidden.to(torch.float32))
         weight = lm_head.weight
         if weight.device != hidden.device:  # offloaded: the update's uploaded copy, or one now
             weight = self.weight_device
@@ -194,6 +204,13 @@ class DeviceHead:
         elif weight.dtype != torch.float32 and not self.values_bf16():
             weight = weight.float()
         return hidden, weight
+
+    def scaled(self, hidden: torch.Tensor) -> torch.Tensor:
+        """A chunked head's input times the model's logit multiplier (``_logit_scale``), where it
+        has one: the chunk's logits are then the multiplied ones, to the rounding of the head's
+        GEMM, and the cap applies to them as to the full logits."""
+        scale = self._trainer._logit_scale()
+        return hidden if scale is None else hidden * scale
 
     @property
     def chunked_run(self) -> bool:
@@ -218,7 +235,7 @@ class DeviceHead:
                 hidden = final_norm(hidden)
         weight = t._get_lm_head().weight
         dtype = t._table_dtype(weight)
-        hidden = hidden.to(dtype)
+        hidden = self.scaled(hidden.to(dtype))
         want = (torch.bfloat16 if dtype == torch.float32 and hidden.device.type == "cuda"
                 and self.values_bf16() else dtype)
         if weight.device != hidden.device or weight.dtype != want:
@@ -263,7 +280,7 @@ class DeviceHead:
         weight = t._get_lm_head().weight
         if weight.device != hidden.device:
             weight = cast_to(weight, hidden.device, t._table_dtype(weight))
-        return hidden.to(weight.dtype), weight
+        return self.scaled(hidden.to(weight.dtype)), weight
 
     # -- the offloaded head's device copy ---------------------------------------------------
 
@@ -355,6 +372,8 @@ class DeviceHead:
         if not any(c.is_pinned() for _, _, c in chunks):
             return None
         self._pinned = chunks
+        if all(c.is_pinned() for _, _, c in chunks):  # nothing reads the weight itself again
+            drop_pages(head_w)
         logger.info("offloaded LM head: %d of %d chunks page-locked for its uploads",
                     sum(c.is_pinned() for _, _, c in chunks), len(chunks))
         return chunks
@@ -447,6 +466,13 @@ class _Head(_TrainerState):
         return logit_softcap(getattr(backbone, "config", None),
                              getattr(self.model, "config", None))
 
+    def _logit_scale(self) -> Optional[float]:
+        """The model's ``output_multiplier`` (Muse Glimmer: its logits times it, then the soft
+        cap), or None if it has none; read as ``_final_logit_softcapping`` reads the cap."""
+        from poros.core.compute import logit_scale
+
+        return logit_scale(getattr(self.model, "config", None))  # its text config's, as the cap
+
     def _logits_from_hidden(
         self, hidden_states: torch.Tensor, normed: bool = False
     ) -> torch.Tensor:
@@ -481,6 +507,9 @@ class _Head(_TrainerState):
             logits = nn.functional.linear(hidden_states, weight, bias)
         else:
             logits = lm_head(hidden_states)
+        scale = self._logit_scale()
+        if scale is not None:  # transformers' order: the multiplier, then the cap
+            logits = logits * scale
         cap = self._final_logit_softcapping()
         if getattr(self.model, "poros_visits", False):
             # a looped decoder's own head (poros.moe.inkling2): its logits widen to fp32 first,

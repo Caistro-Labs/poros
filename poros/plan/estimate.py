@@ -587,6 +587,8 @@ def _sizes(model_config: Optional[dict], expert_format: Optional[str] = None
         mid = int(t.get("intermediate_size") or 0)
         attn = h * hd * (2 * heads + 2 * kv)
         attn_lora = (h + heads * hd) + 2 * (h + kv * hd) + (heads * hd + h)
+        if registry_type(t) in GLIMMER_MODEL_TYPES:  # its attention's output gate, q_proj's size
+            attn, attn_lora = attn + h * heads * hd, attn_lora + h + heads * hd
         n = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
         experts = slabs = 0
         if n:  # a MoE: the routed experts' widths, every expert adapted
@@ -755,6 +757,111 @@ def head_charge(s: _Sizes, *, rows: int, length: int, fused: bool, chunk_rows: O
     head_copy = s.vocab * s.h * (head_weight_bytes or (4 if tables or not head_bf16 else 2))
     sized = _head_bytes(s, rows, length, fused, chunk_rows) + head_copy
     return float(max(sized, holds or 0))
+
+
+# Muse Glimmer 1.5 on path efficient, one layer a block, from config.json. Its embedding stays the
+# checkpoint's mapped table, so the GPU holds the bf16 head alone; what is left of the card after
+# that, the adapters and one block's work goes to the layer graphs (up to their share of the card,
+# where they fit; none where micro-batches run packed), then to one block's dequantized weights,
+# the down linears' kept outputs and whole blocks, so the peak depends on the card. The runs it
+# was fitted to, on an RTX 4090 and on it capped as smaller cards:
+# docs/validation/int/4090/glimmer/memory.json (each at most its estimate;
+# tests/test_plan_glimmer.py).
+#: Model types (registry_type) the estimate applies to.
+GLIMMER_MODEL_TYPES = ("muse_glimmer_text",)
+#: The longest rows it was measured at.
+GLIMMER_MAX_LENGTH = 2048
+# A layer graph's saved state over one layer's activations (_layer_activations without its score
+# matrices, which its attention does not keep), a 64-token shape: 2.73 GiB for 256 to 768 tokens.
+# (An eager layer's backward holds as much more: the 2,048-token run on 8 GiB.)
+_GRAPH_STATE = 1.2
+_GLIMMER_MARGIN = 1.05
+# With the tables on the GPU, beside what an update cannot do without: the most the allocator held
+# above its allocated peak (1 x 8 at 8.0 GiB). At 7.5 two such runs ran out of memory in update 8
+# with 0.3 and 0.6 GiB to spare; with the tables in host RAM 40 updates held there.
+_GLIMMER_SLACK = 0.82 * 2**30
+_UPDATE_ONE_CACHED = 1.2 * 2**30  # what update 1 reserved past its allocated peak
+# poros.core.fused.layer_graphs' CHUNK, MAX_TOKENS and BUDGET_SHARE (it imports torch, the plan
+# does not; tests/test_plan_glimmer.py holds them equal)
+_GRAPH_CHUNK, _GRAPH_TOKENS, _GRAPH_SHARE = 64, 1024, 0.25
+_KEEP_LONG = 1400  # poros.core.fused.frozen_keep.LONG
+# poros.train.compute's GLIMMER_GRAPHS, and the card above which that share of it stays free
+_GLIMMER_GRAPHS, _KEEP_CARD, _KEEP_FREE = 2 * 2**30, 20 * 2**30, 0.18
+# poros.train.block_major.PACK_MAX_LENGTH and the most poros.core.fused.fixed_gemm.CHECK_ROWS
+_PACK_MAX_LENGTH, _PACK_MAX_ROWS = 1024, 8192
+
+
+def glimmer_packs(length: int, grad_accum: int) -> bool:
+    """Whether a run's ``grad_accum`` one-row micro-batches of at most ``length`` tokens run as
+    one (poros.train.block_major._packs, from what the plan can read)."""
+    import os
+
+    return (grad_accum > 1 and length <= _PACK_MAX_LENGTH
+            and grad_accum * -(-length // _GRAPH_CHUNK) * _GRAPH_CHUNK <= _PACK_MAX_ROWS
+            and os.environ.get("POROS_PACK_MICRO_BATCHES", "0").strip() == "1")
+
+
+def glimmer_kept(s: _Sizes, rank: int, length: int) -> int:
+    """Bytes a layer keeps for a token (poros.core.fused.frozen_keep's marks): its linears' frozen
+    outputs in bf16, their LoRA A products, the last norm's scale, and in rows of LONG tokens or
+    more the attention's output and its log-sum-exps."""
+    q = s.heads * s.hd
+    kv = (s.per_rank // s.layers - 3 * (s.h + s.mid) - 3 * (s.h + q) - 2 * s.h) // 2  # k's width
+    pad = max(16, 1 << (rank - 1).bit_length())
+    kept = 2 * (2 * q + 2 * kv + 2 * s.h + 2 * s.mid) + 8 * pad * 4 + 4
+    return kept + (4 * (q + s.heads) if length >= _KEEP_LONG else 0)
+
+
+def glimmer_estimate(s: _Sizes, *, rows: int, length: int, grad_accum: int, rank: int,
+                     tables: bool, card: Optional[float], free: Optional[float],
+                     headroom: float, two_passes: bool = True) -> float:
+    """Bytes of Muse Glimmer's allocated peak (the comment above) for micro-batches of ``rows`` x
+    ``length`` on a ``card`` of that many bytes, ``free`` of them free (None, no card named: all
+    the run can use), of which what grows leaves the ``headroom``; ``tables``: the head on the GPU
+    for the run, else for the head's pass alone; ``two_passes``: poros.core.compute
+    .glimmer_two_passes (else the down linears' outputs alone are kept)."""
+    from poros.core.compute import graphs_room, head_pass_bytes
+
+    padded = -(-length // _GRAPH_CHUNK) * _GRAPH_CHUNK
+    act = (_ACT_HIDDEN * s.h + _ACT_MLP * s.mid) * 4  # one layer's, a token
+    head = s.vocab * s.h * 2
+    block = s.layer_bf16 / 4  # NF4, half a byte a weight; its scales stay on the GPU (below)
+    # the 4-bit scales of every layer; the adapters, their gradients and Adam's two moments
+    held = (head if tables else 0) + s.layers * s.layer_bf16 / 128 + rank * s.per_rank * 16
+    act *= _GRAPH_STATE
+    # every micro-batch's last hidden state and its gradient; the head's pass beside the last block
+    # (its upload in that block's place); a block's backward beside the two on their way, one MLP
+    # weight dequantized
+    held += 2 * grad_accum * rows * padded * s.h * 4
+    need = held + max(head_pass_bytes(s.vocab, rows * length) + (block if tables else head),
+                      3 * block + s.h * s.mid * 2 + act * rows * padded)
+    graphs = share = 0.0
+    if card is not None and free is not None:  # as the run sizes them (RunCompute.fit_graphs)
+        share = min(_GRAPH_SHARE * card, graphs_room(free, need, s.layer_bf16))
+    if rows == 1 and padded <= _GRAPH_TOKENS:  # their slab, a set of graphs a 64-token length
+        n = padded // _GRAPH_CHUNK
+        graphs = s.layer_bf16 + act * _GRAPH_CHUNK * n * (n + 1) / 2
+        if two_passes:  # one working memory for them all, and the longest's kept values and inputs
+            graphs = s.layer_bf16 + (act + glimmer_kept(s, rank, padded) + 8 * s.h) * padded
+        if card is not None:  # the capture that crosses their share still runs
+            graphs = min(graphs, share + act * padded) if share else 0.0
+    # what grows into the room update 1 left (poros.train.compute._keep_dense_blocks): one block's
+    # dequantized weights (a layer that replays reads the graphs' slab, not a second copy), the
+    # forward pass's frozen outputs, then whole blocks. With the two passes all of it leaves
+    # _KEEP_FREE of a large card, and the graphs theirs
+    kept = glimmer_kept(s, rank, padded) if two_passes else 2 * s.h
+    more = s.layers * kept * grad_accum * rows * padded
+    if not (graphs and two_passes):
+        more += s.layer_bf16
+    if card is not None and free is not None:
+        if two_passes:
+            headroom = max(headroom, _KEEP_FREE * card if card > _KEEP_CARD else 0.0)
+            share = min(share, _GLIMMER_GRAPHS) if graphs else 0.0
+        spare = free - headroom - share - need - _UPDATE_ONE_CACHED
+        more = min(more, max(0.0, spare)) + min(s.layers, max(0, (spare - more) // block)) * block
+    if graphs and not two_passes:
+        more = max(0.0, more - s.layer_bf16)
+    return max((need + graphs + more) * _GLIMMER_MARGIN, need + (_GLIMMER_SLACK if tables else 0))
 
 
 # A looped decoder (Inkling 2 Mini) through its sequential visit loop, from config.json: no

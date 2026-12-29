@@ -502,8 +502,8 @@ def test_scoring_with_an_offloaded_head_copies_the_table_once(tmp_path, monkeypa
 def test_a_run_with_the_long_row_settings_unset_saves_the_keys_it_saved_before(tmp_path):
     """A tiny dense run with every long-row setting unset saves the same poros_config.json keys
     (and so the same adapter manifest keys) as the release before them
-    (tests/data/poros_config_keys_dense_b7df188e1.json, taken at b7df188e1 the same way); a set
-    value is written."""
+    (tests/data/poros_config_keys_dense_b7df188e1.json, taken at b7df188e1 the same way), plus
+    template_date, the moment its text is rendered at (1.0.7); a set value is written."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("peft")
     from tests.test_train_loop_cpu import _make_trainer, _tiny_peft_qwen2
@@ -513,7 +513,7 @@ def test_a_run_with_the_long_row_settings_unset_saves_the_keys_it_saved_before(t
     model, _ = _tiny_peft_qwen2(torch, targets=("q_proj", "v_proj"))
     tr = _make_trainer(torch, model, str(tmp_path / "r"), max_steps=1)
     said = json.loads((Path(tr._save_checkpoint()) / "poros_config.json").read_text())
-    assert sorted(said) == before
+    assert sorted(said) == sorted(before + ["template_date"])
     tr.config.chunked_head, tr.config.memory_efficient_attention = True, False
     tr.config.chunked_softcap_loss = True
     dumped = tr.config.model_dump()

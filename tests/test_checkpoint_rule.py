@@ -32,8 +32,12 @@ def _bf16_qwen2_with_lm_head(torch):
     return model, cfg
 
 
-def test_a_dense_run_targeting_lm_head_resumes_its_own_checkpoint_bitwise():
+def test_a_dense_run_targeting_lm_head_resumes_its_own_checkpoint_bitwise(monkeypatch):
     torch = _require_ml()
+    from poros.train.trainer import PorosTrainer
+
+    # as a run of 1.0.6, which a new run no longer starts (tests/train/test_table_adapters_refused)
+    monkeypatch.setattr(PorosTrainer, "refuse_table_adapters", lambda self: None)
     from poros.core.checkpoints import RULE_FILE, TORCH_RULE, checkpoint_record
     from poros.core.errors import PorosCancelledError
 

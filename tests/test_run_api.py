@@ -17,6 +17,13 @@ from poros import data as pdata
 from poros.train.batch import Batch, Datum
 from tests.conftest import ROLE, Tok
 
+
+@pytest.fixture(autouse=True)
+def no_date_left(monkeypatch):
+    """A run in an earlier file leaves its chat template's date pinned: these tests pin none."""
+    monkeypatch.setattr("poros.core.template_guard._PINNED", None)
+
+
 CHAT = {"messages": [
     {"role": "user", "content": "hi"},
     {"role": "assistant", "content": "yo"},
@@ -290,6 +297,36 @@ def test_resume_is_bitwise(ml, tmp_path):
     for name, p in resumed._engine.model.named_parameters():
         if p.requires_grad:
             assert torch.equal(p, a[name]), name
+
+
+def test_a_checkpoint_loaded_drops_the_update_in_progress(ml, tmp_path):
+    def trained(pending):
+        run = _run(ml, tmp_path / str(pending), learning_rate=1e-2, save_steps=0)
+        run.save("start")
+        if pending:
+            run.forward_backward(_chats().batch(0))
+        run.load(run.dir / "start")
+        run.forward_backward(_chats().batch(1))
+        run.optim_step()
+        return [p for p in run._engine.model.parameters() if p.requires_grad]
+
+    assert all(ml.equal(a, b) for a, b in zip(trained(False), trained(True)))
+
+
+@pytest.mark.parametrize("text", ["# My project\n\nnotes\n", "---\nlicense: mit\n---\nmine\n", ""])
+def test_a_readme_poros_did_not_write_stays_as_it_is(ml, tmp_path, text):
+    from poros.cli import train_readme
+
+    run = _run(ml, tmp_path, save_steps=0)
+    cfg = SimpleNamespace(output_dir=str(tmp_path), dataset="x", model_name_or_path="m",
+                          lora_rank=2, lora_alpha=4, max_seq_length=8, quantization="nf4")
+    readme = tmp_path / "README.md"
+    for mine in (False, False, True):  # the run's own card is written again
+        if mine:
+            readme.write_text(text)
+        run._engine.save(str(tmp_path))  # PEFT's part of it
+        train_readme.write(cfg, "SFT", 2, "1")
+        assert (readme.read_text() == text) if mine else "trained with Poros" in readme.read_text()
 
 
 def test_dpo_starts_at_log2_and_learns(ml, tmp_path):

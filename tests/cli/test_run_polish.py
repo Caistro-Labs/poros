@@ -96,7 +96,7 @@ def test_the_compact_card_names_the_model_whole():
     assert agent_text._name("Qwen/Qwen2.5-0.5B") == "Qwen2.5-0.5B"
 
 
-def test_the_run_folders_readme_is_the_runs_own(tmp_path):
+def test_the_run_folders_readme_is_the_runs_own(tmp_path, monkeypatch):
     """Each run folder's README.md was PEFT's template: "# Model Card for Model ID"."""
     from poros.cli import train_readme
 
@@ -114,7 +114,17 @@ def test_the_run_folders_readme_is_the_runs_own(tmp_path):
     assert said.startswith("---\nbase_model: Qwen/Qwen2.5-0.5B-Instruct\nlibrary_name: peft\n---\n")
     assert "Model Card for Model ID" not in said and "More Information Needed" not in said
     assert "# 1117-1124-9889" in said and "A LoRA adapter for `Qwen/Qwen2.5-0.5B-Instruct`" in said
+    assert "TGI" not in said and "merged export keeps a small adapter" in said
     assert "| steps | 100 |" in said and "`chats.jsonl`" in said and "/data/" not in said
+    monkeypatch.setattr("sys.platform", "linux")
+    assert "NF4 (4-bit) base it trained on, prepared" in train_readme.card(cfg, "SFT", 1, "x")
+    monkeypatch.setattr("sys.platform", "darwin")  # no 4-bit base there for PEFT to prepare
+    mac = train_readme.card(cfg, "SFT", 1, "x")
+    assert "PeftModel" in mac and "prepare_model" not in mac and "`poros chat`" in mac
+    (out / "adapter_model.safetensors").rename(out / "adapter_weights.pt")  # Poros's own format
+    own = train_readme.card(cfg, "SFT", 1, "x")
+    assert "PEFT" not in own and "`poros chat`" in own
+    (out / "adapter_weights.pt").rename(out / "adapter_model.safetensors")
     # a folder with no adapter (a preview's) is left as it is, and a checkpoint is never touched
     bare = tmp_path / "bare"
     bare.mkdir()

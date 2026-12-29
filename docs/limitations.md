@@ -23,9 +23,11 @@ There is no multi-GPU or multi-node training.
 
 ## LoRA adapters on a frozen base
 
-No full fine-tuning and no pretraining. The embedding table and LM head don't train themselves
-(`freeze_embeddings: false` and `freeze_lm_head: false` are refused); add `embed_tokens` or
-`lm_head` to `lora_target_modules` to adapt them.
+No full fine-tuning and no pretraining. The embedding table and LM head don't train
+(`freeze_embeddings: false` and `freeze_lm_head: false` are refused), and neither does a LoRA on
+them: a new run with `embed_tokens` or `lm_head` in `lora_target_modules` is refused. Up to 1.0.6
+such a run trained its other targets and left that adapter at its starting values; its checkpoints
+still resume, score and export.
 
 ## A merged export is refused
 

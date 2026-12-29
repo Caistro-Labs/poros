@@ -43,7 +43,7 @@ def test_the_block_store_arenas_release_on_free():
     from poros.core import residency
 
     src = inspect.getsource(residency.BlockManager)
-    assert src.count("release_on_free=True") == 2  # offload_all_to_cpu and _offload_block
+    assert src.count("release_on_free=True") == 3  # offload_all_to_cpu, _offload_block, _repack
 
 
 def test_close_frees_the_store_and_a_with_block_closes(monkeypatch):

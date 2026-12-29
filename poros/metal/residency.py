@@ -23,6 +23,7 @@ class UnifiedBlockManager(BlockManager):
         ]
         self._order = [*range(self.num_layers), *reversed(range(self.num_layers))]
         self._at = -1
+        self.at_first_use = None  # what a run does once, before its first block (poros.metal.keep)
 
     def offload_all_to_cpu(self) -> None:
         pass
@@ -55,6 +56,9 @@ class UnifiedBlockManager(BlockManager):
         return keep(list(layers))
 
     def load_block_for_inference(self, block_id, device=None, stream=None) -> None:
+        if self.at_first_use is not None:
+            first, self.at_first_use = self.at_first_use, None
+            first()
         slab = self.source.acquire(block_id)
         for linear in self._linears[block_id]:
             linear.slab = slab

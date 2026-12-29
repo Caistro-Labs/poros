@@ -320,6 +320,16 @@ def _json_mode_ends_with_its_test():
         contract.reset()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _pinned_date_ends_with_its_file():
+    """A run pins the date its chat template reads for the rest of the process: the next file's
+    tests start with none."""
+    yield
+    guard = sys.modules.get("poros.core.template_guard")
+    if guard is not None:
+        guard.pin_date(None)
+
+
 @pytest.fixture(autouse=True)
 def _ctrl_hints(monkeypatch):
     """Key hints read the same on every test host: ctrl+s, as on Linux.

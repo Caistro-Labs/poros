@@ -222,6 +222,7 @@ def test_an_unset_27b_shaped_run_writes_what_the_head_writes(tmp_path, monkeypat
         ran = json.dumps(strip(tr.config.ran_compute), sort_keys=True)
         saved = json.loads((_save(tr, out) / "poros_config.json").read_bytes())
         saved["ran_compute"] = strip(saved.get("ran_compute"))
+        saved.pop("template_date")  # each run's own start, to the second
         return record, ran, json.dumps(saved, sort_keys=True)
 
     keys: set = set()

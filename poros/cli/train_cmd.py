@@ -383,7 +383,11 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     model = cfg.model_name_or_path
     from poros.core.compute import linear_attention_forced
     from poros.core.errors import PorosConfigError
+    from poros.preflight.start import named_tables, tables_refusal
 
+    if resume_from is None and not cfg.init_adapter and (tables := named_tables(cfg)):
+        friendly_error(tables_refusal(tables))
+        return None
     try:  # linear_attention and POROS_LINEAR_ATTENTION (both unset: nothing): a bad value, or the
         # two set to different modes on a new run, refused before any check or fetch (a resume
         # runs its checkpoint's recorded mode whatever either says)
@@ -435,6 +439,9 @@ def _before_the_load(cfg: Any, *, resume_from: Optional[str], trust_remote_code:
     by_recipe = recipes.apply(cfg, choice)  # the recipe's settings, wherever the config says none
     cfg._data_shape = choice.shape  # resolved once: a pair file passes two rows (pass_rows)
     _fill_as_this_mac(cfg)  # before the resume check reads them
+    from poros.core import template_guard
+
+    template_guard.run_date(cfg, resume_from)  # its text's moment, in its first record too
     _write_resolved(cfg, choice)
     from poros.preflight.resume import adopt_revision
 

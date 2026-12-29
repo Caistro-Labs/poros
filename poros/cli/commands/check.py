@@ -240,6 +240,7 @@ def check(
         contract.refused(r)
     mac = None
     if sys.platform == "darwin":
+        from poros.cli.verbs.mac import ESTIMATED_WORDS
         from poros.core.card import detect_gpu
         from poros.metal.table import class_of, pick
 
@@ -340,7 +341,9 @@ def check(
                       *uc.continue_with(after[1] if len(after) > 1 else "poros models", w)]
             out(lines)
             raise typer.Exit(code=code)
-        lines += [ln(S("● ", "tx"), S("Trains on this Mac", "a")), [],
+        row = pick(model, class_of(mac.name))
+        lines += [ln(S("● ", "tx"), S("Trains on this Mac", "a")),
+                  *([uc.rail(S(ESTIMATED_WORDS, "dm"))] if row and row.planned_from else []), [],
                   *uc.continue_with("poros recipes", w)]
         out(lines)
         return
