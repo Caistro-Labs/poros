@@ -14,6 +14,8 @@ import pytest
 
 from tests.conftest import checkout_env, hub_holding_configs
 
+pytest.importorskip("torch")  # the check stops at "training needs PyTorch" without it
+
 MODEL = "meta-models/Muse-Glimmer-1.5-30B"
 FIELDS = json.loads((Path(__file__).parents[1] / "metal" / "real_configs"
                      / "muse_glimmer_1_5_30b.json").read_text())

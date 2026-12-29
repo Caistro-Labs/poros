@@ -5,10 +5,11 @@ determinism, fallback paths, and CUDA-graph capture."""
 from __future__ import annotations
 
 import pytest
-import torch
-from torch import nn
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():
+    pytest.skip("CUDA only", allow_module_level=True)
+from torch import nn  # noqa: E402
 
 bnb = pytest.importorskip("bitsandbytes")
 peft = pytest.importorskip("peft")

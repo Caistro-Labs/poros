@@ -5,6 +5,7 @@ named wrongly from Python."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ from poros.cli.context import Context  # noqa: E402
 from poros.cli.words import models as names  # noqa: E402
 from poros.core.config import PorosConfig  # noqa: E402
 from tests.cli import test_unvalidated as run  # noqa: E402
+from tests.conftest import hub_holding_configs  # noqa: E402
 
 say = run.say
 
@@ -32,6 +34,9 @@ def typer_run(*argv):
 
 
 GLIMMER = "meta-models/Muse-Glimmer-1.5-30B"
+REAL = Path(__file__).parents[1] / "metal" / "real_configs"
+CONFIG = {"thinkingmachines/Inkling-2-Mini": "inkling_2_mini.json",
+          "Qwen/Qwen4-35B-A3B-FP8": "qwen4_35b_a3b.json"}
 CHAT = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]}
 
 
@@ -50,7 +55,10 @@ def home(tmp_path, monkeypatch):
 @pytest.mark.parametrize("said, model", [
     (["glimmer"], GLIMMER), (["muse"], GLIMMER), (["Glimmer", "30b"], GLIMMER),
     (["inkling"], "thinkingmachines/Inkling-2-Mini"), (["qwen4"], "Qwen/Qwen4-35B-A3B-FP8")])
-def test_one_match_or_an_alias_is_that_model(said, model, home, capsys):
+def test_one_match_or_an_alias_is_that_model(said, model, home, capsys, monkeypatch):
+    if model in CONFIG:  # its config.json is read from the Hub, or here from this stand-in
+        hub_holding_configs(monkeypatch, home / "hub", model, more={model: {
+            "revision": "a" * 40, "fields": json.loads((REAL / CONFIG[model]).read_text())}})
     code, obj = say(["train", *said, "--data", "chats.jsonl", "--steps", "3"], home, capsys)
     assert code == 0 and f" {model} " in obj["command"], obj
 

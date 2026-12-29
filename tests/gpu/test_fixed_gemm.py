@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+torch = pytest.importorskip("torch")
+if not torch.cuda.is_available():
+    pytest.skip("CUDA only", allow_module_level=True)
 
 from poros.core.fused import fixed_gemm  # noqa: E402
 

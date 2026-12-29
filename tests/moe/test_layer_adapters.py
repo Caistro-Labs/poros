@@ -268,6 +268,10 @@ def test_qwen4_export_folds_the_layers_adapters_in(tmp_path):
 
     ckpt, _, _ = write_tiny_checkpoint(tmp_path / "q4")
     _, adapters = _qwen4_steps(ckpt, streamed=False)
+    # three tiny steps leave lora_B near 1e-9, a change no bf16 weight can hold: one that it can
+    trained = "model.layers.0.attn_hyper_connection.input_mix_weight_down.lora_B"
+    adapters[trained] = 0.1 * torch.randn(adapters[trained].shape, dtype=adapters[trained].dtype,
+                                          generator=torch.Generator().manual_seed(5))
     export_merged(str(ckpt), adapters, str(tmp_path / "out"), scaling=2.0)
     from safetensors.torch import load_file
 
@@ -276,9 +280,9 @@ def test_qwen4_export_folds_the_layers_adapters_in(tmp_path):
     base = {k: v for f in ckpt.glob("*.safetensors") for k, v in load_file(f).items()}
     name = "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"
     a = adapters["model.layers.0.attn_hyper_connection.input_mix_weight_down.lora_A"]
-    b = adapters["model.layers.0.attn_hyper_connection.input_mix_weight_down.lora_B"]
+    b = adapters[trained]
     expected = (base[name].float() + 2.0 * (b.float() @ a.float())).to(base[name].dtype)
-    assert torch.equal(merged[name], expected)
+    assert torch.equal(merged[name], expected) and not torch.equal(expected, base[name])
     stray = dict(adapters, **{"model.layers.0.nowhere.lora_A": a,
                               "model.layers.0.nowhere.lora_B": b})
     with pytest.raises(ValueError, match="nowhere"):
