@@ -88,6 +88,7 @@ A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and r
 </p>
 
 <p align="center"><sub><code>poros runs</code> on a finished run: the built-in <code>big-72b</code> recipe's certified run on an RTX 4090.</sub></p>
+
 ## Media (speech, music, image, video)
 
 `poros media` trains LoRA adapters for audio, image, and video models with the same memory planner and JSON agent CLI (`poros agents media`).
