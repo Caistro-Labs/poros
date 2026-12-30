@@ -14,6 +14,7 @@ Poros fine-tunes models that don't fit in your GPU's memory. The frozen 4-bit ba
 </p>
 
 - **Bigger than your GPU.** On a 24 GB RTX 4090, train Qwen2.5-72B (41.4 GiB in 4-bit) at 13.5 GiB VRAM reserved, or Muse Glimmer 1.5 (26.5B text) with the card limited to 8 GB and the system RAM listed under Performance. On an 8 GB RTX 4060 Laptop, Qwen3-30B-A3B trains at 6.0 GiB.
+- **Speech, music, image, and video.** The same install trains LoRA adapters for Whisper, MusicGen Small, FLUX.1, Wan 2.1, and others. On a Colab L4, Wan 2.1 1.3B (49 frames, 480p) trains at 6.17 GiB peak.
 - **Apple silicon support.** On a 16 GB M4 Mac, Qwen2.5-72B trains from an external USB4 SSD at 11.4 GiB peak unified memory (187 GB of disk, 41.0 s on 128-token rows). Muse Glimmer 1.5 trains from an external SSD at 9.7 GiB and 13.8 s on 256-token rows.
 - **Same adapter, streamed or resident.** Streaming changes no results: on a supported family, a dense model trains to the same adapter streamed as when it fits whole on the GPU. If a run won't fit, Poros tells you in seconds before the weights download.
 
@@ -75,7 +76,7 @@ The full contract: [AGENTS.md](https://github.com/Caistro-Labs/poros/blob/main/A
 - **Qwen3-30B-A3B** on an RTX 4090: 9.1 GiB VRAM reserved, 4.6 s a step.
 - **Qwen3-30B-A3B** on an 8 GB RTX 4060 Laptop: 6.0 GiB VRAM reserved, 13.6 s a step (256-token rows, rank 8, experts on the SSD).
 - **Inkling 2 Mini** on an RTX 4090: 16.3 GiB VRAM allocated, 12.0 s a step. On a 16 GB M4 Mac (checked): 10.4 GiB peak, 30.0 s a step of one 128-token row.
-- **Qwen4-35B-A3B-FP8** on an RTX 4090: 5.63 s/update at 2,048 tokens (down from 9.96 s). Under a 12 GiB VRAM cap at 1,024 tokens, it trains at defaults with no `--force` (4.78 s at 1x4, 2.82 s at 4x1), keeping all routed experts, attention, Gated DeltaNet, hyper-connections, and shared expert trainable while spilling expert optimizer state to pinned host RAM.
+- **Qwen4-35B-A3B-FP8** on an RTX 4090: 5.63 s/update on 4 rows of 2,048 tokens (down from 9.96 s). Under a 12 GiB VRAM cap at 1,024 tokens, it trains 4 rows an update with no `--force` (4.78 s at 1x4, 2.82 s at 4x1), keeping all routed experts, attention, Gated DeltaNet, hyper-connections, and shared expert trainable while spilling expert optimizer state to pinned host RAM.
 - **Muse Glimmer 1.5** (26.5B text) on an RTX 4090, 8 rows an update: 19.5 GiB by nvidia-smi and 4.01 s on chats up to 1,024 tokens (16.1 GiB RAM), or 19.4 GiB and 17.9 s at 2,048 tokens (20.8 GiB RAM). In 8 GB of VRAM, measured on an RTX 4090 limited to 8 GB, rows of about 1,000 tokens use 7.5 GiB on the card, take 12.7 s and need about 30 GiB of system RAM. On a 16 GB M4 Mac from an external SSD, one 256-token row takes 13.8 s at 9.7 GiB peak.
 
 A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and run: [Benchmarks](https://github.com/Caistro-Labs/poros/blob/main/docs/bench.md).
@@ -91,7 +92,7 @@ A step is 8 rows of 512 tokens at LoRA rank 16 unless noted. Every setting and r
 
 ## Media (speech, music, image, video)
 
-`poros media` trains LoRA adapters for audio, image, and video models with the same memory planner and JSON agent CLI (`poros agents media`).
+`poros media` opens a picker, trains a LoRA adapter on your own recordings, images, or clips, and renders a sample with it.
 
 - **Speech and audio:** Whisper, wav2vec 2.0, F5-TTS, VoxCPM2, Dia, MusicGen Small, and AudioLDM. On FLEURS Swahili, `whisper-small` drops held-out WER from 0.858 to 0.324 on a Colab L4 (and 0.883 to 0.566 in 9 minutes on a 16 GB M4 Mac). MusicGen Small runs at 2.30 s/update in fp32 vs. 4.38 s for `musicgen-dreamboothing` in fp16.
 - **Image and video:** One Diffusers trainer covers SDXL, SD 3.5, FLUX.1, Chroma, PixArt-Sigma, Sana, Wan 2.1, LTX-Video, CogVideoX, HunyuanVideo, and Qwen-Image, plus recipes for SD 1.5, AnimateDiff, FLUX.2 Klein Base, Wan 2.2 TI2V, and LTX-2.
@@ -139,7 +140,7 @@ See [Training](https://github.com/Caistro-Labs/poros/blob/main/docs/training.md)
 
 ## Supported models and limits
 
-- **Dense:** Qwen2.5, Qwen3, Qwen3.5 / 3.6 / 3.8, Gemma 3, Gemma 4 (not E2B or E4B).
+- **Dense:** Qwen2.5, Qwen3, Qwen3.5 / 3.6 / 3.8, Gemma 3, Gemma 4 (not E2B or E4B), Muse Glimmer 1.5.
 - **MoE:** Qwen3 MoE, Qwen3.5 / 3.6 MoE, Gemma 4 MoE, OLMoE, Qwen2 MoE, DeepSeek-V2, Inkling 2, Qwen4 MoE (validated on Linux with an NVIDIA GPU; on a Mac, checked at 128-token rows).
 
 Any model of a listed architecture trains at any size; `poros check <model>` reads its `config.json` before you download. See [Architectures](https://github.com/Caistro-Labs/poros/blob/main/docs/architectures.md) and [Models](https://github.com/Caistro-Labs/poros/blob/main/docs/models.md).

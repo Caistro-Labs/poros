@@ -46,4 +46,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-poros
       - run: python -m pip install --quiet 'pip-audit==2.10.1'
-      - run: pip-audit --skip-editable --progress-spinner off
+      # Two advisories in code Poros never runs, skipped by their own ids alone; any other fails.
+      # Drop a line once its fixed release is inside pyproject.toml's range.
+      # GHSA-p9cj-vqc4-6qf6 (CVE-2026-145808): the `transformers serve` web server; fixed in 5.25.0.
+      # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): Pillow's ImageMath; no fixed release on 2026-12-30.
+      - run: >-
+          pip-audit --skip-editable --progress-spinner off
+          --ignore-vuln GHSA-p9cj-vqc4-6qf6
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9
