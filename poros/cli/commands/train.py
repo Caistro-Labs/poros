@@ -626,10 +626,10 @@ def _tell_fit(cfg: "PorosConfig", fit: Any, force: bool, notes: bool = True) -> 
     if getattr(fit, "note", None):  # quiet: a calibrated figure at a placement no run measured
         _ui()[0].print(views.note("estimate", plain(fit.note)))
     from poros.core.compute import LINEAR_ATTENTION_HINTS
-    from poros.plan.make import gpu_unmeasured
+    from poros.plan.make import gpu_unmeasured, unmeasured_head
 
-    if notes and (said := gpu_unmeasured(p)) and not force:
-        _ui()[0].print(views.note("not measured on this card", said))
+    if notes and (said := gpu_unmeasured(p)) and not fit.warning and not force:
+        _ui()[0].print(views.note(unmeasured_head(said), said))
     for said in (getattr(p, "warnings", None) or ()) if notes else ():  # the plan's
         # linear-attention note (once: the gate's, not again at the load's re-check)
         if said in LINEAR_ATTENTION_HINTS:

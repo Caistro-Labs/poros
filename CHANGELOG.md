@@ -7,18 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.8] - 2026-12-31
 
-This release fixes ShareGPT chats and `--overwrite` on bad data, and adds warnings and refusals for a `.parquet` file, a folder or a Hub dataset. Single `.jsonl`, `.json` and `.csv` training files train as before.
+For any run, this release fixes `--overwrite` on bad data, saves the finished run before its last score, and adds a card-memory note. It also fixes ShareGPT chats and adds warnings and refusals for `.parquet` files, folders and Hub datasets. What a run learns from a single `.jsonl`, `.json` or `.csv` training file is the same as before.
 
 ### Fixed
 - ShareGPT chats (rows with `conversations`, `from` and `value`) from a `.parquet` file, a folder or a Hub dataset did not train properly in 1.0.7. On some models, including all Qwen2.5 models we tried, Poros trained only the model's default system prompt and none of your text, with no warning. Their `human` and `gpt` turns now train with `user` and `assistant` roles; if you trained on such data in 1.0.7, start that run again instead of resuming it.
 - A held-out `--eval` file with ShareGPT chats, given beside a `.parquet` file, a folder or a Hub dataset, is now read with the same `user` and `assistant` roles.
 - In 1.0.7, `--overwrite` deleted the earlier run before reading the new data, so a bad row or an unreadable file could leave that run gone. `--overwrite` now clears the earlier run only after the new data has been read in full, leaving that run in place if the new data cannot train.
+- Scoring held-out rows or a held-out file after the last step could run out of memory and lose the training since the last checkpoint. Poros now saves the finished run before the last held-out score, for chats, preference pairs, `.parquet` files, folders and Hub datasets. If the last score fails, the error says where the adapter is.
+- One training row with a very long answer could run a card out of memory. This showed up on Qwen4-35B-A3B on a 24 GB card with 2 rows a batch. Poros now needs less memory for long answers and trains the same adapter.
 
 ### Changed
 - Preference pairs (rows with `chosen` and `rejected`) from a `.parquet` file, a folder or a Hub dataset trained as plain text in 1.0.7. They are now refused with a message that says why. Preference pairs train from a `.jsonl` file with `prompt`, `chosen` and `rejected`.
 - A chat with a turn that the model's chat template would leave out now stops the run and names the row, instead of training without that turn. Poros checks the first 100 rows of a `.parquet` file, a folder or a Hub dataset.
 - Chats from a `.parquet` file, a folder or a Hub dataset still train on every token, the questions too. The run now says so before it starts. It also prints the command to save the rows as a `.jsonl` file, which trains on the answers only.
 - In the models browser (`/models`), Muse Glimmer 1.5 now has its own Meta section with Meta's logo. That section showed the account name `meta-models` and no logo in 1.0.7.
+- Poros now prints a note before a run that comes close to the card's memory. That note appears only when Poros has not measured the run's full peak on that card. Nothing is refused because of it.
 
 ## [1.0.7] - 2026-12-29
 

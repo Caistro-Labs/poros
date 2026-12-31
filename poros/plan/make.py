@@ -1395,10 +1395,30 @@ GLIMMER_UNMEASURED = ("GPU memory {what} was measured only on a 24 GB card{rows}
                       "run may run out of it")
 
 
+#: A fit the plan does not know is spoken of where its figure leaves less than this share of the
+#: card.
+CLOSE_SHARE = 0.15
+GPU_CLOSE = ("the run comes close to this GPU's free memory, and its full peak is not measured on "
+             "this GPU")
+
+
 def gpu_unmeasured(p: PlanOutput) -> Optional[str]:
-    """The plan's GLIMMER_UNMEASURED warning, or None."""
+    """What a run is told of a GPU fit the plan does not know: GLIMMER_UNMEASURED, where the plan
+    warns of it, or GPU_CLOSE. None for any other plan, known to fit, far from the card's memory,
+    with no figure, or past the card (which has its own warning)."""
     start = GLIMMER_UNMEASURED.split("{")[0]
-    return next((w for w in getattr(p, "warnings", ()) if w.startswith(start)), None)
+    said = next((w for w in getattr(p, "warnings", ()) if w.startswith(start)), None)
+    if said or getattr(p, "fits", True) is not None or p.gpu is None or p.gpu.unified:
+        return said
+    free = p.gpu.free_gib if p.gpu.free_gib is not None else p.gpu.total_gib
+    peak = p.peak_vram_allocated.value
+    close = peak is not None and free - peak < CLOSE_SHARE * p.gpu.total_gib
+    return GPU_CLOSE if close and not over_card(p) else None
+
+
+def unmeasured_head(said: str) -> str:
+    """The heading of a ``gpu_unmeasured`` note."""
+    return "GPU memory" if said == GPU_CLOSE else "not measured on this card"
 
 
 def _glimmer(cfg: "PorosConfig", sizes, req, path: Optional[str], rows: int, length: int,

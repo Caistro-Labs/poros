@@ -45,7 +45,7 @@ from poros.cli.ui import term
 from poros.cli.ui.screens import Fix, TrainResult, TrainState, error_screen
 from poros.cli.ui.term import out
 from poros.cli.ui.text import Line, S
-from poros.core.errors import PorosCancelledError, PorosDiskError
+from poros.core.errors import PorosCancelledError, PorosDiskError, PorosError
 from poros.core.refusal import Refusal
 from poros.preflight import command
 from poros.preflight.disk import checkpoint_note as _checkpoint_note
@@ -264,12 +264,42 @@ def _steps_left_none(cfg: Any, resume_from: Optional[str]) -> Optional[int]:
     by epochs, whose length is known only once its data is read (``_train_and_save`` says it
     then)."""
     from poros.cli.ui.train_view import steps_in
-    from poros.core import checkpoints
 
     done = steps_in(resume_from)
     if done is None or cfg.max_steps <= 0 or done < cfg.max_steps:
         return None
-    return done if checkpoints.has_weights(Path(cfg.output_dir)) else None
+    return done if _adapter_saved(cfg, done) else None
+
+
+def _adapter_saved(cfg: Any, steps: int) -> bool:
+    """Whether the run's folder holds its finished adapter, of these ``steps`` or more: a run
+    stopped in its last score has its last checkpoint and no adapter there, or, continued, an
+    older one."""
+    from poros.core import checkpoints
+
+    out = Path(cfg.output_dir)
+    try:  # the marker holds the last step's index
+        held = int((out / checkpoints.COMPLETE_MARKER).read_text())
+    except FileNotFoundError:  # an older run's adapter, or one of your own
+        held = steps
+    except (OSError, ValueError):
+        return False
+    return checkpoints.has_weights(out) and held >= steps - 1
+
+
+def _measured_before(cfg: Any) -> dict:
+    """What a run's steps measured in the processes before this one, by its events, as a
+    trainer's metrics say it."""
+    from poros.cli.verbs.runs_report import _events
+
+    steps = [e["data"] for e in _events(Path(cfg.output_dir)) if e.get("event_type") == "step"]
+    losses, took = [d["loss"] for d in steps], sum(d["s_per_step"] for d in steps)
+    peak = {k: max((d.get(f"vram_{v}_mb", 0.0) for d in steps), default=0.0) / 1000
+            for k, v in (("allocated", "peak"), ("reserved", "reserved"))}
+    return {"total_steps": len(steps), "loss_history": losses,
+            "final_loss": losses[-1] if losses else float("nan"), "total_time_s": took,
+            "avg_step_time_ms": 1000 * took / max(len(steps), 1),
+            **{f"peak_vram_{k}_gb": v for k, v in peak.items()}}
 
 
 def _finished(cfg: Any, done: int, total: int, *, config_path: str, resume_cmd: Optional[str],
@@ -939,7 +969,12 @@ def _train_and_save(cfg: Any, ready: "_Ready", trainer: Any, st: TrainState, bui
     run's card, already up since the load (the session's)."""
     came_up = view is not None  # the session's card, up since the load
     try:  # an exit before the training starts takes that card off
-        from poros.cli.ui.train_view import TrainView, interrupt_lines, saved_checkpoint
+        from poros.cli.ui.train_view import (
+            TrainView,
+            interrupt_lines,
+            saved_checkpoint,
+            steps_in,
+        )
         from poros.core.errors import PorosOOMError, PorosStepCheckError
 
         model = cfg.model_name_or_path
@@ -979,7 +1014,8 @@ def _train_and_save(cfg: Any, ready: "_Ready", trainer: Any, st: TrainState, bui
                 resume_from=resume_from,
                 should_stop=should_stop,
             )
-            if not sim and hasattr(trainer, "_save_checkpoint"):
+            if (not sim and hasattr(trainer, "_save_checkpoint") and metrics.get("loss_history")
+                    and trainer._saved_at != trainer.global_step):
                 trainer._save_checkpoint()  # the last step, as a recipe saves it: train more
         else:
             metrics = train_recipe(trainer, cfg, choice, resume_from, should_stop, built)
@@ -1006,6 +1042,9 @@ def _train_and_save(cfg: Any, ready: "_Ready", trainer: Any, st: TrainState, bui
         raise typer.Exit(code=130)
     except PorosOOMError as exc:
         view.close()
+        if _last_score_failed(exc, trainer, choice.name, next_cmd, st.step):
+            friendly_error(exc)  # nothing to train again: no retry is offered
+            return None
         _oom(exc, cfg, config_path, st, friendly_error)
         return None
     except PorosStepCheckError as exc:
@@ -1018,14 +1057,20 @@ def _train_and_save(cfg: Any, ready: "_Ready", trainer: Any, st: TrainState, bui
         return None
     except Exception as exc:
         view.close()
+        _last_score_failed(exc, trainer, choice.name, next_cmd, st.step)
         friendly_error(disk_error(exc, cfg))
         return None
     wall = time.monotonic() - t0
     if resume_from and not (metrics.get("loss_history") or st.losses):
         # a resume that found no step left (a run by epochs: known once its data is read)
-        return _finished(cfg, st.step, st.total or st.step, config_path=config_path,
-                         resume_cmd=resume_cmd, next_cmd=next_cmd, emit_json=emit_json, w=w,
-                         view=view)
+        st.step = steps_in(resume_from) or st.step
+        if sim or _adapter_saved(cfg, st.step):  # a simulated run writes no adapter
+            return _finished(cfg, st.step, st.total or st.step, config_path=config_path,
+                             resume_cmd=resume_cmd, next_cmd=next_cmd, emit_json=emit_json, w=w,
+                             view=view)
+        # stopped in its last score: it ends here, by what its steps measured
+        metrics = {**metrics, **_measured_before(cfg)}
+        wall = metrics["total_time_s"]
 
     # ---- save + receipt ------------------------------------------------
     # The live view stays up while the adapter is written (its activity line
@@ -1370,6 +1415,27 @@ def _mac_receipt(cfg: Any, st: TrainState, trainer: Any) -> dict:
         "table_row": row.seq if row and row.seq == cfg.max_seq_length else None,
         "table_build": row.macos_build or None if row else None,
     }
+
+
+def _last_score_failed(exc: Exception, trainer: Any, recipe: str, next_cmd: Optional[str],
+                       steps: int) -> bool:
+    """Whether the run's last score failed, its adapter saved (``poros.train.evals.last_score``):
+    nothing is left to train. The error then says the command that takes that score, where `poros
+    eval` takes the same one: a run with an id, of the SFT recipe."""
+    from poros.cli.verbs.evaluate import ROWS
+
+    saved, again = getattr(exc, "poros_saved", None), ""
+    if saved is None:
+        return False
+    if next_cmd and recipe == "sft":
+        rows = (trainer._held_start or {}).get("rows") or 0
+        again = (f" To score it: {next_cmd} --checkpoint {steps}"
+                 + (f" --rows {rows}" if rows > ROWS else ""))
+    if isinstance(exc, PorosError):
+        exc.info.remediation += again
+    else:
+        print(saved + again, file=sys.stderr)
+    return True
 
 
 def _oom(exc: Any, cfg: Any, config_path: str, st: TrainState,

@@ -68,6 +68,7 @@ class _TrainerState:
     # is the run's own start
     _held_score: Optional[Tuple[int, Dict[str, Any]]]
     _held_start: Optional[Dict[str, Any]]
+    _saved_at: Optional[int] = None  # the step whose checkpoint this process saved last
     _held_changed: bool  # a resumed run's start dropped: its held-out rows changed
     # what the run trains on, taken when it reads it (poros.preflight.resume.trained_on: train,
     # Run.steps); None where a loop of the caller's own hands it its batches. Each checkpoint

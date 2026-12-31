@@ -138,7 +138,7 @@ def test_the_moe_cache_is_sized_for_the_longest_row_held_out_too():
 
     said = []
     run = types.SimpleNamespace(rows_at_most=said.append, step=1, steps=lambda n, stop: [],
-                                save=lambda: None, metrics={},
-                                evaluate=lambda data, ends=None: None)
+                                metrics={}, evaluate=lambda data, ends=None: None,
+                                _finish=lambda data, ends=None: None)
     sft.main(run, rows(100, 300), steps=1, eval_data=rows(900))
     assert said == [900]

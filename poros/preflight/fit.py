@@ -38,6 +38,7 @@ from poros.plan.make import (
     GLIMMER_RECEIPT,
     HOST_NEED,
     gpu_unmeasured,
+    unmeasured_head,
     _holds_less,
     headroom_gib,
     headroom_measured,
@@ -1372,8 +1373,8 @@ def tell(fit: Fit, cfg: "PorosConfig", say: Callable[..., None], *, check_fit: b
             logger.info("linear attention: %s", hint)
     if getattr(fit, "cap", None):  # said once, apart from the GPU's warning
         say("%s", fit.cap)
-    if (said := gpu_unmeasured(fit.p)) and check_fit:
-        say("not measured on this card: %s", said)
+    if (said := gpu_unmeasured(fit.p)) and check_fit and not fit.warning:
+        say("%s: %s", unmeasured_head(said), said)
     if getattr(fit, "host_warning", None) and check_host_ram:
         say("may run out of host RAM: %s", fit.host_warning)
     if cfg.offload_reason and cfg.offload_reason != tables_said:  # decided here: once

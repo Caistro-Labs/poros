@@ -33,6 +33,7 @@ from poros.train.datasets import (
 from poros.train.evals import (
     held_rows,
     kept_rng,
+    last_score,
     saves_at,
     scores_at,
     scoring_out_of_memory,
@@ -233,12 +234,19 @@ class _Loop(_TrainerState):
                     self._stop_watchdog()
                 # Scored before the save, so the checkpoint keeps the score of its own weights;
                 # once a step (poros.train.evals.scores_at), and after the last step always.
+                saved = None
                 if eval_dataloader is not None and (
                         last or scores_at(config, self.global_step, num_optimizer_steps)):
-                    self._score_held_out(eval_dataloader, self.global_step)
+                    # a command's last: saved first, so a score that fails costs no training (a
+                    # script's train() saves where it asks: its trainer still holds the run)
+                    if last and self.reporter is not None:
+                        saved = self._save_checkpoint()
+                    with last_score(self, saved) if saved else contextlib.nullcontext():
+                        self._score_held_out(eval_dataloader, self.global_step)
 
                 if saves_at(config, self.global_step):
-                    self._report("on_checkpoint", self.global_step, self._save_checkpoint())
+                    self._report("on_checkpoint", self.global_step,
+                                 saved or self._save_checkpoint())
 
                 # After this step's eval and save, so this checkpoint holds the state the run
                 # continues from. Not after the last step: that run is finished, not cancelled.
