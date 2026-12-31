@@ -192,7 +192,8 @@ def test_cross_entropy_matches_the_engine_loss(ml, tmp_path):
 @pytest.mark.parametrize("rows", [1, 2])
 def test_token_logprobs_a_chunk_at_a_time_are_the_whole_rows_bits(ml, monkeypatch, dtype, rows):
     """Chunks of positions give the row-at-a-time cross-entropy's values and logits' gradient
-    bit for bit (-0.0 included), padding too, keeping the logits and no float32 log-softmax."""
+    bit for bit (-0.0 included), padding too, keeping the logits and no float32 log-softmax; and
+    so do they with the gradient written over the logits (``spend``)."""
     torch = ml
     from poros.train import run as prun
 
@@ -212,14 +213,35 @@ def test_token_logprobs_a_chunk_at_a_time_are_the_whole_rows_bits(ml, monkeypatc
                             for i in range(rows)]) * mask
 
     got = []
-    for fn in (row_at_a_time, lambda x: prun.token_logprobs(x, batch)):
-        leaf = logits.clone().requires_grad_()
-        lp = fn(leaf * 1)
-        (lp * weight).sum().backward()
-        got.append((lp.detach(), leaf.grad))
+    for fn, spend in ((row_at_a_time, False), (lambda x: prun.token_logprobs(x, batch), False),
+                      (lambda x: prun.token_logprobs(x, batch, spend=True), True)):
+        held = logits.clone().requires_grad_() * 1
+        lp = fn(held)
+        grad, = torch.autograd.grad((lp * weight).sum(), held)
+        assert (grad.data_ptr() == held.data_ptr()) is spend  # no second [B, T, vocab] buffer
+        got.append((lp.detach(), grad))
     bits = torch.int16 if dtype == "bfloat16" else torch.int32
-    assert torch.equal(got[0][0], got[1][0])
-    assert torch.equal(got[0][1].view(bits), got[1][1].view(bits))
+    for lp, grad in got[1:]:
+        assert torch.equal(got[0][0], lp)
+        assert torch.equal(got[0][1].view(bits), grad.view(bits))
+
+
+def test_only_a_built_in_loss_spends_the_logits(ml, tmp_path, monkeypatch):
+    """A caller's own loss may go back through the log probabilities twice: its logits stay. A
+    score's stay too: ``ends`` reads them."""
+    from poros import losses
+    from poros.train import run as prun
+
+    run, batch, spent = _run(ml, tmp_path), _chats().batch(0), []
+    real = prun.token_logprobs
+    monkeypatch.setattr(prun, "token_logprobs", lambda logits, sub, spend=False:
+                        spent.append(spend) or real(logits, sub, spend))
+    for loss in ("cross_entropy", lambda lp, sub: losses.get("cross_entropy")(lp, sub)):
+        run.forward_backward(batch, loss=loss)
+        run.discard()
+    run.forward(batch)
+    slices = len(spent) // 3
+    assert spent == [True] * slices + [False] * 2 * slices
 
 
 def test_sft_learns_writes_events_and_a_checkpoint(ml, tmp_path):

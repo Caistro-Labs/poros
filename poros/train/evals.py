@@ -192,6 +192,23 @@ def scoring_out_of_memory(engine: Any, rows: int, length: int,
         raise
 
 
+@contextlib.contextmanager
+def last_score(engine: Any, saved: str) -> Iterator[None]:
+    """Around a finished run's last score, its checkpoint ``saved`` just before it: the score goes
+    into it, and an error that stops the score says where the adapter is (``poros_saved``)."""
+    from poros.core.errors import PorosError
+
+    try:
+        yield
+    except Exception as exc:
+        exc.poros_saved = f"Every step is trained and the adapter is saved in {saved}."
+        if isinstance(exc, PorosError):  # and offers no setting that would train it again
+            exc.info.remediation = f"{exc.poros_saved} {exc.info.remediation}"
+            exc.info.fix = {}
+        raise
+    engine._keep_score(saved)
+
+
 def with_eval(metrics: dict, history: List[Dict[str, Any]],
               start: Optional[Dict[str, Any]] = None, changed: bool = False) -> dict:
     """The held-out loss first (the model it started from) and last; and last, on chats, how many

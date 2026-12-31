@@ -47,6 +47,7 @@ from poros.core.events import PorosEvent
 from poros.train.batch import Batch, Output
 from poros.train.evals import (
     held_rows,
+    last_score,
     read_start,
     saves_at,
     scores_at,
@@ -66,15 +67,22 @@ UPDATE_BROKEN = ("A forward_backward() call in this update ended early after gra
 UPDATE_BROKEN_FIX = "Repeat all forward_backward() calls for this update, then call optim_step()."
 
 
-def token_logprobs(logits: torch.Tensor, batch: Batch) -> torch.Tensor:
+def token_logprobs(logits: torch.Tensor, batch: Batch, spend: bool = False) -> torch.Tensor:
     """``[B, T]`` log p(target_token), computed in float32 a chunk of positions at a time
-    (``_TokenLogprobs``), so no ``[T, vocab]`` float buffer exists at once. 0 on padding."""
+    (``_TokenLogprobs``, and its ``spend``), so no ``[T, vocab]`` float buffer exists at once. 0
+    on padding."""
     t = batch.tensors(logits.device)
-    return _TokenLogprobs.apply(logits, t["target"]) * t["mask"]
+    return _TokenLogprobs.apply(logits, t["target"], spend) * t["mask"]
 
 
-#: Bytes of one chunk's float32 log-softmax in ``_TokenLogprobs`` (256 positions at a 256K vocab).
-LOGPROB_CHUNK_BYTES = 256 * 2**20
+def _own_loss(fn: Any) -> bool:
+    """One of ``poros.losses``: it draws nothing random and goes back once."""
+    return getattr(fn, "__module__", "") == "poros.losses"
+
+
+#: Bytes of one chunk's float32 log-softmax in ``_TokenLogprobs`` (64 positions at a 256K vocab);
+#: its backward holds three such.
+LOGPROB_CHUNK_BYTES = 64 * 2**20
 
 
 def _logprob_chunks(logits: torch.Tensor) -> Iterator[Tuple[int, slice]]:
@@ -121,32 +129,37 @@ class _TokenLogprobs(torch.autograd.Function):
     its backward takes each chunk's gradient through the same ops again, cast to the logits' dtype
     as the float copy's backward casts it. A row of T positions held 3 float32 [T, vocab] buffers
     at once (2,048 positions at a 248K vocab: 5.7 GiB); now the logits' gradient, in their dtype,
-    and a chunk's float32 ones."""
+    and a chunk's float32 ones. ``spend``: off a Mac, the gradient is written over the logits, for
+    a caller that reads them nowhere else and goes back once."""
 
     @staticmethod
-    def forward(ctx, logits, target):
+    def forward(ctx, logits, target, spend=False):
         out = torch.empty(logits.shape[:2], dtype=torch.float32, device=logits.device)
         for i, c in _logprob_chunks(logits):
             out[i, c] = _chunk_logprobs(logits[i, c], target[i, c])
         ctx.save_for_backward(logits, target)
+        ctx.spend = spend and logits.device.type != "mps"
         return out
 
     @staticmethod
     def backward(ctx, g):
         logits, target = ctx.saved_tensors
         rows = logits.shape[0]
-        # several rows: each row's gradient was added to the others' zeros (a -0.0 became 0.0)
-        grad = torch.zeros_like(logits) if rows > 1 else torch.empty_like(logits)
+        if ctx.spend:
+            grad = logits.detach()
+        else:
+            grad = torch.zeros_like(logits) if rows > 1 else torch.empty_like(logits)
         if logits.device.type == "mps":
             for i in range(rows):
                 _metal_row_grad(logits[i], target[i], g[i], grad[i])
-            return grad, None
+            return grad, None, None
         for i, c in _logprob_chunks(logits):
             with torch.enable_grad():
                 x = logits[i, c].detach().requires_grad_()
                 (gx,) = torch.autograd.grad(_chunk_logprobs(x, target[i, c]), x, g[i, c])
-            grad[i, c] = gx if rows == 1 else grad[i, c] + gx
-        return grad, None
+            # several rows: each row's gradient was added to the others' zeros (a -0.0 became 0.0)
+            grad[i, c] = gx if rows == 1 else gx + 0.0
+        return grad, None, None
 
 
 def chunked_head(engine: Any) -> bool:
@@ -292,10 +305,10 @@ class _Head:
                  loss_args: Dict[str, Any], parts: List[Any]) -> None:
         self.engine, self.sub, self.rows, self.share = engine, sub, rows, share
         self.fn, self.loss_args, self.parts = fn, loss_args, parts
-        self.own_loss = getattr(fn, "__module__", "") == "poros.losses"  # draws nothing random
+        self.own_loss = _own_loss(fn)
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
-        return self._finish(token_logprobs(logits, self.sub))
+        return self._finish(token_logprobs(logits, self.sub, spend=self.own_loss))
 
     def from_hidden(self, hidden: torch.Tensor, *, normed: bool) -> torch.Tensor:
         return self._finish(hidden_logprobs(self.engine, hidden, self.sub, normed=normed))
@@ -634,7 +647,7 @@ class Run:
                     logits, _ = engine._forward_train_logits(
                         {"input_ids": feed["input_ids"], "attention_mask": feed["attention_mask"]}
                     )
-                    lp = token_logprobs(logits, sub)
+                    lp = token_logprobs(logits, sub, spend=_own_loss(fn))
                     del logits
                 out = fn(lp, sub, **loss_args)
                 share = len(rows) / len(batch)
@@ -923,6 +936,14 @@ class Run:
         return scores_at(self._engine.config, step, self._total)
 
     # ── Built on the verbs ─────────────────────────────────────────────
+
+    def _finish(self, eval_data: Any, **how: Any) -> None:
+        """A recipe's end: the finished run saved, then scored on its held-out rows, where it has
+        any (``evaluate``): a last score that fails costs no training."""
+        saved = self.save()
+        if eval_data is not None:
+            with last_score(self._engine, saved):
+                self.evaluate(eval_data, **how)
 
     @_guarded
     def evaluate(

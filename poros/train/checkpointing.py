@@ -197,6 +197,7 @@ class _Checkpointing(_TrainerState):
                 "%s and will be recovered on the next run.", final_ckpt, exc, staging,
             )
         self._prune_checkpoints()
+        self._saved_at = self.global_step
         return final_ckpt
 
     def _keep_score(self, folder: str) -> None:

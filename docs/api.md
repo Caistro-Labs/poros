@@ -224,8 +224,9 @@ Each built-in objective is a short loop on the verbs above.
 | `poros.recipes.simpo.main` | the same as `dpo`, with `beta=2.0` |
 | `poros.recipes.copy(name, dest=None)` | writes a loop's file into your folder to change, and returns its path |
 
-Each loop scores `eval_data` before, at `evals_at` steps and after training, then saves and returns
-`run.metrics`. [Objectives](training.md#objectives) lists `poros train`'s settings for each.
+Each loop scores `eval_data` before, at `evals_at` steps and after training, once the finished
+run is saved, and returns `run.metrics`. [Objectives](training.md#objectives) lists
+`poros train`'s settings for each.
 
 ## PorosTrainer and PorosModel
 

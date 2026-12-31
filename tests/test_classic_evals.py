@@ -182,3 +182,41 @@ def test_evaluate_leaves_the_generators_as_they_were(ml, tmp_path):
     said = tr.evaluate(_held(torch))
     assert torch.equal(torch.get_rng_state(), before)
     assert set(said) == {"eval_loss", "eval_perplexity"}
+
+
+@pytest.mark.parametrize("at", [4, 6])
+def test_a_commands_finished_run_is_saved_before_its_last_score(ml, tmp_path, monkeypatch, at):
+    """The last score (6) comes after its checkpoint, one on the way (4) before: no checkpoint is
+    left without the score it would have had."""
+    from types import SimpleNamespace
+
+    from poros.core import checkpoints
+
+    tr = _trainer(ml, tmp_path, save_steps=4)
+    tr.reporter = SimpleNamespace(**{f"on_{name}": lambda *a: None for name in (
+        "start", "step", "eval", "checkpoint", "done", "interrupt")})  # as a command's run has
+    score, found = tr._score_held_out, []
+
+    def fails(loader, step):
+        if step < at:
+            return score(loader, step)
+        found.append(checkpoints.is_complete(tmp_path / f"checkpoint-{at}"))
+        raise MemoryError("the score")
+
+    monkeypatch.setattr(tr, "_score_held_out", fails)
+    with pytest.raises(MemoryError) as caught:
+        tr.train(_rows(ml), steps=7, eval_dataset=_held(ml))
+    assert found == [at == 6] and hasattr(caught.value, "poros_saved") is (at == 6)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_scripts_train_saves_only_at_save_steps(ml, tmp_path, held):
+    """No checkpoint it did not ask for: at the default save_steps the same script runs again
+    into the same folder."""
+    rows = {"eval_dataset": _held(ml)} if held else {}
+    tr = _trainer(ml, tmp_path / "a", save_steps=4)
+    tr.train(_rows(ml), steps=7, **rows)
+    assert [d.name for d in (tmp_path / "a").glob("checkpoint-*")] == ["checkpoint-4"]
+    for _ in range(2):
+        _trainer(ml, tmp_path / "b", save_steps=500).train(_rows(ml), steps=7, **rows)
+    assert not list((tmp_path / "b").glob("checkpoint-*"))

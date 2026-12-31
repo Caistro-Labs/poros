@@ -213,3 +213,84 @@ def test_a_chat_runs_held_out_pass_reads_whether_its_answers_end(ml, tmp_path):
     read = run.evaluate(held, ends=Ends(1, at))
     assert read["eval_loss"] == plain["eval_loss"]
     assert read["answer_rows"] == 3 and 0 <= read["ends"] <= 3
+
+
+@pytest.mark.parametrize("recipe", ["sft", "dpo", "ipo", "kto", "orpo", "simpo"])
+def test_the_finished_run_is_saved_before_its_last_score(ml, tmp_path, monkeypatch, recipe):
+    """A last score that fails leaves the whole checkpoint of the last step and says where it is;
+    one that ends is kept in it."""
+    import importlib
+
+    from poros.core import checkpoints
+    from poros.core.errors import PorosOOMError
+
+    main = importlib.import_module(f"poros.recipes.{recipe}").main
+    data, held = _rows() if recipe == "sft" else _pairs()
+    run = _run(ml, tmp_path / "failed", save_steps=0)
+    last, evaluate, found = run.dir / "checkpoint-6", run.evaluate, []
+
+    def fails(*args, **kw):
+        if run.step < 7:
+            return evaluate(*args, **kw)
+        found.append(checkpoints.is_complete(last))
+        raise PorosOOMError(seq_len=1024, remediation="Free some memory.")
+
+    monkeypatch.setattr(run, "evaluate", fails)
+    with pytest.raises(PorosOOMError) as caught:
+        main(run, data, steps=7, eval_data=held)
+    assert found == [True] and (last / "adapter_config.json").exists()
+    said = caught.value.info
+    assert said.remediation == (f"Every step is trained and the adapter is saved in {last}. "
+                                "Free some memory.") and not said.fix
+    ends = _run(ml, tmp_path / "ends", save_steps=0)
+    main(ends, data, steps=7, eval_data=held)
+    said = ends._engine.history.evals[-1]
+    assert said["step"] == 6 and _scores(ends)["checkpoint-6"]["eval_loss"] == said["eval_loss"]
+
+
+def test_a_score_stopped_on_the_way_leaves_no_checkpoint_without_one(ml, tmp_path, monkeypatch):
+    """Stopped in the score after update 5 and resumed: each checkpoint has the score an unbroken
+    run gives it, so best is the same one."""
+    from poros.core import checkpoints
+    from poros.recipes import sft
+
+    data, held = _rows()
+    whole = _run(ml, tmp_path / "whole")
+    sft.main(whole, data, steps=7, eval_data=held)
+    run = _run(ml, tmp_path / "stopped")
+    evaluate = run.evaluate
+
+    def stops(*args, **kw):
+        if run.step == 5:
+            raise KeyboardInterrupt
+        return evaluate(*args, **kw)
+
+    monkeypatch.setattr(run, "evaluate", stops)
+    with pytest.raises(KeyboardInterrupt):
+        sft.main(run, data, steps=7, eval_data=held)
+    again = _run(ml, tmp_path / "stopped")
+    again.load(checkpoints.list_checkpoints(again.dir)[-1][1])
+    sft.main(again, data, steps=7, eval_data=held)
+    assert _scores(again) == _scores(whole) and len(_scores(whole)) == 3
+
+
+def test_a_failed_last_score_can_be_taken_again(ml, tmp_path, monkeypatch):
+    """The checkpoint a failed last score leaves is the finished run's, bit for bit, and going on
+    from it takes the score that was missed."""
+    from poros.recipes import sft
+
+    data, held = _rows()
+    whole = _run(ml, tmp_path / "whole", save_steps=0)
+    sft.main(whole, data, steps=7, eval_data=held)
+    failed = _run(ml, tmp_path / "failed", save_steps=0)
+    evaluate = failed.evaluate
+    monkeypatch.setattr(failed, "evaluate", lambda *a, **k: evaluate(*a, **k)
+                        if failed.step < 7 else 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        sft.main(failed, data, steps=7, eval_data=held)
+    assert _trained(failed)["files"] == _trained(whole)["files"] != {} and not _scores(failed)
+    again = _run(ml, tmp_path / "failed", save_steps=0)
+    again.load(tmp_path / "failed" / "checkpoint-6")
+    sft.main(again, data, steps=7, eval_data=held)
+    assert _scores(again) == _scores(whole) != {}
+    assert _trained(again)["files"] == _trained(whole)["files"]

@@ -38,7 +38,5 @@ def main(
         run.optim_step()
         if eval_data is not None and run.evals_at(step):
             run.evaluate(eval_data, ends=ends)
-    if eval_data is not None:
-        run.evaluate(eval_data, ends=ends)
-    run.save()
+    run._finish(eval_data, ends=ends)
     return run.metrics
