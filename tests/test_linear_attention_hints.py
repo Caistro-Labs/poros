@@ -146,10 +146,11 @@ def test_poros_trains_check_says_the_note(monkeypatch):
     printed.clear()
     p, _ = _notes(seq=1024)
     cli_commands_train._tell_fit(cfg, types.SimpleNamespace(**{**vars(fit), "p": p}), False)
-    from poros.plan.make import GPU_CLOSE
+    from poros.plan.make import gpu_unmeasured
 
     text = "".join(seg[0] for lines in printed for line in lines for seg in line)
-    assert "linear attention" not in text and GPU_CLOSE[:30] in text  # 20.3 GiB of 23.1
+    said = gpu_unmeasured(p) or ""  # close to the card or not, by the kernels this machine has
+    assert "linear attention" not in text and said in text and bool(said) == bool(text)
 
 
 @pytest.mark.parametrize("mode", ["kernel", "reference", "windowed", ""])
