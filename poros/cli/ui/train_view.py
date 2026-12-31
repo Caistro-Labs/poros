@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import secrets
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from poros.cli.ui import components as c
 from poros.cli.ui import curve, gpu_image
 from poros.cli.ui import run_card as rc
-from poros.cli.ui.live import Live
+from poros.cli.ui.live import Live, columns
 from poros.cli.ui.screens import (
     TrainResult,
     TrainState,
@@ -202,6 +203,11 @@ class TrainView(Reporter):
     def print(self, lines: List[Line]) -> None:
         self._under_blank = False
         self.live.print(lines)
+
+    def notice(self, said: str) -> None:
+        room = max(8, min(72, columns(self.stream) - len(c.RAIL)))  # a longer word is broken
+        rows = textwrap.wrap(said, room, break_on_hyphens=False)
+        self.print([c.event("Data", mark="○"), *(c.rail(S(row, "dm")) for row in rows)])
 
     # reporter hooks ------------------------------------------------------------
 

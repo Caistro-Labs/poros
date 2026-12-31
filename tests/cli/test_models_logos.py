@@ -29,6 +29,10 @@ def test_every_catalog_lab_has_a_name_and_a_mark_that_exists():
         assert name and (not mark or mark in logos.names()), e.id
 
 
+def test_muse_glimmer_has_metas_section():
+    assert logos.lab("meta-models/Muse-Glimmer-1.5-30B") == ("Meta", "meta")
+
+
 def test_on_mac_is_a_subset_of_the_catalog():
     assert on_mac() <= {e.id for e in catalog()}
 

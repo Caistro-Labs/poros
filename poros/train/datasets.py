@@ -252,15 +252,18 @@ def _load_hf_dataset_as_dataloader(**how: Any) -> DataLoader:
         return _load_and_tokenize(**how)
 
 
-def format_chat(turns: Any, tokenizer: Any) -> Optional[str]:
-    """Render a chat/messages list into a single training string."""
+def format_chat(turns: Any, tokenizer: Any, row: int = 0) -> Optional[str]:
+    """Render a chat/messages list into a single training string. ``row``: its number in a
+    .parquet, a folder, a Hub set or a held-out file. There ShareGPT's human and gpt are the user
+    and the assistant of the model's template, as a .jsonl's are, and a template that cannot write
+    them, or leaves a turn of the first 100 rows out, is refused."""
     from poros.core.template_guard import TemplateBound, run_clock, template_bound
     from poros.data import decoded
 
     if not isinstance(turns, list) or not turns:
         return None
     # Normalise {role, content} or {from, value} turn dicts.
-    norm = []
+    norm, sharegpt = [], False
     for t in turns:
         if not isinstance(t, dict):
             return None
@@ -268,29 +271,47 @@ def format_chat(turns: Any, tokenizer: Any) -> Optional[str]:
             raise PorosDataError("A chat has tool_calls, which do not train yet.",
                                  remediation="Write each call into its message's content.")
         role = t.get("role") or t.get("from") or "user"
+        if row and role in ("human", "gpt"):
+            role, sharegpt = "user" if role == "human" else "assistant", True
         content = t.get("content") or t.get("value") or ""
         norm.append({"role": str(role), "content": str(content)})
     chat_template = getattr(tokenizer, "chat_template", None)
     if chat_template:
         try:
             with template_bound(), run_clock():
-                return tokenizer.apply_chat_template(norm, tokenize=False)
+                text = tokenizer.apply_chat_template(norm, tokenize=False)
+            # by its longest word, as often as the chat has it: marks may be escaped, thoughts cut
+            said = [t["content"].rpartition("</think>")[2].strip() for t in norm]
+            words = [max(re.findall(r"\w+", s), key=len, default=s) for s in said if 0 < row <= 100]
+            lost = [t["role"] for t, w in zip(norm, words) if w
+                    and text.count(w) < sum(s.count(w) for s in said)]
+            if not lost:
+                return text
         except (TemplateBound, MemoryError):
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            lost = [type(exc).__name__] if sharegpt else []
+        if lost:
+            raise PorosDataError(f"row {row}: this model's chat template cannot write this chat "
+                                 f"({lost[0]})", remediation="Leave the row out, or give its turns "
+                                 "roles the model's template has.")
     return "\n".join(f"{t['role']}: {t['content']}" for t in norm)
 
 
-def format_example(example: Dict[str, Any], tokenizer: Any) -> str:
+def format_example(example: Dict[str, Any], tokenizer: Any, row: int = 0) -> str:
     """Format a training example into a single string, as the classic loop trains it (and
     poros train proves a length with: poros.cli.verbs.train_data.proven_length)."""
     # Chat / messages format (ultrachat, OpenAssistant, ShareGPT, ...)
     for key in ("messages", "conversations", "conversation"):
         if key in example:
-            rendered = format_chat(example[key], tokenizer)
+            rendered = format_chat(example[key], tokenizer, row)
             if rendered is not None:
                 return rendered
+    # after its chat, on purpose: a preference set's own messages are its good answers, for SFT
+    if row and example.get("chosen") and example.get("rejected"):
+        raise PorosDataError(f"row {row} is a preference pair: pairs train in a run of their own, "
+                             "from a .jsonl file with prompt, chosen and rejected",
+                             remediation="Save the rows so, or give this run chats or text.")
     # Instruction-tuning format
     if "instruction" in example:
         parts = [example["instruction"]]
@@ -326,6 +347,7 @@ def _load_and_tokenize(
     pad_to_longest: bool = True,
     for_eval: bool = False,
     say: Any = None,
+    notice: Any = None,
 ) -> DataLoader:
     """Load a HuggingFace dataset, tokenize, and wrap in a DataLoader.
 
@@ -334,6 +356,7 @@ def _load_and_tokenize(
     chat template when available). ``pad_to_longest``: each batch padded to its
     longest row; False pads every row to ``max_seq_length``. ``say`` (a line's printer):
     where a Hub dataset has to be downloaded first, that is said and its progress shown.
+    ``notice``: a front end's way to show what a run should know (None: a warning).
     """
     from datasets import load_dataset
 
@@ -344,6 +367,7 @@ def _load_and_tokenize(
     )
     from poros.core.template_guard import TemplateBound, template_bound  # noqa: F401
     from poros.core.tokenizer import load_tokenizer
+    from poros.preflight.resume import warn_once
 
     # Resolve the dataset spec BEFORE the tokenizer fetch so a bad spec fails
     # without any network work (the CLI preflights this too; API callers get
@@ -393,11 +417,18 @@ def _load_and_tokenize(
                 doc_url="docs/training.md#data",
             ) from exc
 
-    def _format_example(example: Dict[str, Any]) -> str:
-        return format_example(example, tokenizer)
+    # a .parquet, a folder or a Hub set: any other file is as its recipe reads it
+    table = kind != "local" or builder == "parquet" or os.path.isdir(data_path)
+    if table and not for_eval and {"messages", "conversations", "conversation"} & set(
+            dataset.column_names):
+        (notice or warn_once)(
+            "Every token of these chats trains, the questions too. To train on the answers alone, "
+            "train on the same rows as one .jsonl file, which datasets writes: "
+            "load_dataset(..., split='train').to_json('rows.jsonl')")
 
-    def tokenize_fn(examples: Dict[str, Any]) -> Dict[str, Any]:
-        texts = [_format_example(ex) for ex in _dict_to_list_of_dicts(examples)]
+    def tokenize_fn(examples: Dict[str, Any], at: List[int]) -> Dict[str, Any]:
+        texts = [format_example(ex, tokenizer, n + 1 if table or for_eval else 0)
+                 for n, ex in zip(at, _dict_to_list_of_dicts(examples))]
         if pad_to_longest:
             # No padding here: each batch is padded to its own longest row by
             # _PadToLongest below (as the SFT recipe's Batch does), so a short
@@ -421,6 +452,7 @@ def _load_and_tokenize(
     dataset = dataset.map(
         tokenize_fn,
         batched=True,
+        with_indices=True,
         remove_columns=dataset.column_names,
     )
     # Drop rows with fewer than two real tokens: the label shift consumes

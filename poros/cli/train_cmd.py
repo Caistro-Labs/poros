@@ -32,6 +32,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, List, Optional, Tuple
 
 import typer
@@ -244,11 +245,9 @@ def run(
                          resume_cmd=resume_cmd, next_cmd=next_cmd, emit_json=emit_json, w=w)
     _show_settings(cfg, ready, config_path=config_path, checked=checked, resume_from=resume_from,
                    trust_remote_code=trust_remote_code, force=force, wc=wc)
-    if began is not None:
-        began()
     loaded = _load(cfg, ready, shown_run=shown_run, resume_from=resume_from,
                    friendly_error=friendly_error,
-                   plan_gate=plan_gate)
+                   plan_gate=plan_gate, began=began)
     if loaded is None:
         return None
     run_id, st, built, trainer, view = loaded
@@ -750,7 +749,8 @@ def unscored_hint(cfg: Any, choice: Any) -> str:
 
 def _load(cfg: Any, ready: "_Ready", *, shown_run: str, resume_from: Optional[str],
           friendly_error: Callable[[Exception], None],
-          plan_gate: Optional[Callable[[Any, Optional[str]], None]]) -> Optional[tuple]:
+          plan_gate: Optional[Callable[[Any, Optional[str]], None]],
+          began: Optional[Callable[[], None]] = None) -> Optional[tuple]:
     """A recipe's data, read before the load (a row's fault is said in seconds), then the model
     loaded: (run id, the screen's state, the recipe's data, the trainer, the live view already
     up or None), or None where an error was reported. In the session the run's card is up from
@@ -766,18 +766,32 @@ def _load(cfg: Any, ready: "_Ready", *, shown_run: str, resume_from: Optional[st
     st = TrainState(model=model, gpu=ready.gpu, card_gb=ready.card, output_dir=cfg.output_dir,
                     run=shown_run or run_id, one_row=cfg.gradient_accumulation_steps == 1)
 
-    # ---- a recipe's data, read before the load: a row's fault is said in seconds -------------
+    # ---- the data, read whole before began() clears a run this one replaces, and before the
+    # load where it is kept for it: a row's fault is said in seconds
     built = None
-    if not sim and not mac and choice.name != "classic":  # a Mac's run keeps its own tokenizer
+    if not sim and (ready.replaces or not mac and choice.name != "classic"):
         try:
-            from poros.train.run import _load_tokenizer
+            if choice.name != "classic":
+                from poros.train.run import _load_tokenizer
 
-            tok = _load_tokenizer(cfg)
-            built = (tok, *recipe_data(cfg, choice, tok))
+                tok = _load_tokenizer(cfg)
+                built = (tok, *recipe_data(cfg, choice, tok))
+            else:  # its trainer reads them again, from the datasets cache
+                from poros.train.loop import _Loop
+
+                as_trained = SimpleNamespace(config=cfg, _metal=mac, _progress_enabled=bool,
+                                             reporter=SimpleNamespace(notice=bool))  # said then
+                for read, held in ((cfg.dataset, False), (cfg.eval_dataset, True)):
+                    if read:
+                        _Loop._prepare_dataloader(as_trained, read, cfg.max_seq_length, held)
         except Exception as exc:
             friendly_error(exc)
             return None
-        _refuse_if(command.data_resume_refusal(resume_from, built[1]))  # the same rows, or none
+        if built:  # the same rows, or none
+            _refuse_if(command.data_resume_refusal(resume_from, built[1]))
+        built = None if mac else built  # a Mac's run reads them with its own tokenizer
+    if began is not None:
+        began()
 
     # ---- load ----------------------------------------------------------
     from poros.cli.ui import simulate

@@ -30,6 +30,7 @@ LABS: Dict[str, Tuple[str, str]] = {
     "deepseek-ai": ("DeepSeek", "deepseek"),
     "allenai": ("Ai2", "ai2"),
     "meta-llama": ("Llama", "meta"),
+    "meta-models": ("Meta", "meta"),
     "mistralai": ("Mistral", "mistral"),
     "microsoft": ("Phi", "microsoft"),
     "thinkingmachines": ("Inkling", "thinkingmachines"),

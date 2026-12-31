@@ -81,7 +81,7 @@ def test_a_scripts_trainer_passes_its_printer_and_a_front_ends_does_not(monkeypa
     trainer = SimpleNamespace(
         config=SimpleNamespace(model_name_or_path="m", per_device_batch_size=1, seed=0,
                                trust_remote_code=False, model_revision=None),
-        _metal=False, _progress_print=print, _progress_enabled=lambda: True)
+        _metal=False, reporter=None, _progress_print=print, _progress_enabled=lambda: True)
     assert loop._Loop._prepare_dataloader(trainer, "org/name", 16) == "loader"
     trainer._progress_enabled = lambda: False
     loop._Loop._prepare_dataloader(trainer, "org/name", 16)

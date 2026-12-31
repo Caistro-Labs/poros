@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.8] - 2026-12-31
+
+This release fixes ShareGPT chats and `--overwrite` on bad data, and adds warnings and refusals for a `.parquet` file, a folder or a Hub dataset. Single `.jsonl`, `.json` and `.csv` training files train as before.
+
+### Fixed
+- ShareGPT chats (rows with `conversations`, `from` and `value`) from a `.parquet` file, a folder or a Hub dataset did not train properly in 1.0.7. On some models, including all Qwen2.5 models we tried, Poros trained only the model's default system prompt and none of your text, with no warning. Their `human` and `gpt` turns now train with `user` and `assistant` roles; if you trained on such data in 1.0.7, start that run again instead of resuming it.
+- A held-out `--eval` file with ShareGPT chats, given beside a `.parquet` file, a folder or a Hub dataset, is now read with the same `user` and `assistant` roles.
+- In 1.0.7, `--overwrite` deleted the earlier run before reading the new data, so a bad row or an unreadable file could leave that run gone. `--overwrite` now clears the earlier run only after the new data has been read in full, leaving that run in place if the new data cannot train.
+
+### Changed
+- Preference pairs (rows with `chosen` and `rejected`) from a `.parquet` file, a folder or a Hub dataset trained as plain text in 1.0.7. They are now refused with a message that says why. Preference pairs train from a `.jsonl` file with `prompt`, `chosen` and `rejected`.
+- A chat with a turn that the model's chat template would leave out now stops the run and names the row, instead of training without that turn. Poros checks the first 100 rows of a `.parquet` file, a folder or a Hub dataset.
+- Chats from a `.parquet` file, a folder or a Hub dataset still train on every token, the questions too. The run now says so before it starts. It also prints the command to save the rows as a `.jsonl` file, which trains on the answers only.
+- In the models browser (`/models`), Muse Glimmer 1.5 now has its own Meta section with Meta's logo. That section showed the account name `meta-models` and no logo in 1.0.7.
+
 ## [1.0.7] - 2026-12-29
 
 Poros 1.0.7 adds LoRA training for Muse Glimmer 1.5 (a dense 26.5B text model) on an NVIDIA GPU and on a 16 GB Apple silicon Mac. It also adds command-line `.parquet` training, lowers loading and output-head memory, and fixes bugs in merged exports, target checks, Python sessions, sequential runs and Mac runs.
