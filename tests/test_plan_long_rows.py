@@ -71,6 +71,22 @@ def loaders_snapshot(monkeypatch, tmp_path_factory):
     return held
 
 
+@pytest.fixture(autouse=True)
+def no_tokenizer_by_name(monkeypatch):
+    """No tokenizer is on this machine by a model's name, whatever its Hub cache holds (a folder's
+    files are read as they are), and none that another test read is kept."""
+    from poros.cli.commands import train as cli_train
+
+    real, kept = cli_train._tokenizer_files, (cli_train._proven_for, cli_train._tokenizer_kept)
+    monkeypatch.setattr(cli_train, "_tokenizer_files", lambda name, revision: (
+        real(name, revision) if Path(str(name)).is_dir() else None))
+    for cache in kept:
+        cache.cache_clear()
+    yield real
+    for cache in kept:
+        cache.cache_clear()
+
+
 def _in_a_folder(tokenizer):
     """A stand-in for _tokenizer_here: ``tokenizer`` from a folder's files (the snapshot the
     loader fetched), none from the Hub cache (the gate's, before the download)."""
@@ -3268,7 +3284,7 @@ def test_a_loader_that_goes_native_after_the_gate_drops_the_coverage(fresh_probe
     assert f.p.peak_vram_allocated.value >= here(rel).peak_vram_allocated.value - 1e-9
 
 
-def _gate_hook(monkeypatch, cfg, *, force, proven, proof=None):
+def _gate_hook(monkeypatch, cfg, *, force, proven, proof=None, files=None):
     """poros train's gate on ``cfg`` (this machine's 4090, the 27B's config.json): the hook it
     hands the load. ``proven``: the gate proved the length itself."""
     from types import SimpleNamespace
@@ -3286,7 +3302,7 @@ def _gate_hook(monkeypatch, cfg, *, force, proven, proof=None):
     monkeypatch.setattr(cli_train, "_proven",
                         lambda c, n, tokens_from=None: (True if proven else proof))
     monkeypatch.setattr(cli_train, "_proof",
-                        lambda c, n, tokens_from=None: ((True if proven else proof), None))
+                        lambda c, n, tokens_from=None: ((True if proven else proof), files))
     hook = cli_train._plan_gate(cfg, "qwen3_5", force=force)
     return hook, said
 
@@ -3710,7 +3726,7 @@ def test_a_covered_run_planned_at_its_datas_length_keeps_its_coverage_at_the_loa
     assert cfg.max_seq_length == 8192
 
 
-def _granted_then_loaded(monkeypatch, fetched_config, *, model="Qwen/Qwen3.8-27B"):
+def _granted_then_loaded(monkeypatch, fetched_config, *, model="Qwen/Qwen3.8-27B", proof=None):
     """The 27B at 4,096 on a 4090 (a measured run's length), proven at the gate, the
     gate's planner reading the 27B's config.json and the gate granting the measured placement;
     the snapshot the load takes holding ``fetched_config``. (hook, what was said, the config)."""
@@ -3719,7 +3735,7 @@ def _granted_then_loaded(monkeypatch, fetched_config, *, model="Qwen/Qwen3.8-27B
     monkeypatch.setattr(compute, "_PEFT_IMPORTS", True)
     monkeypatch.setattr(cli_train, "_not_the_measured_compute", lambda c, mc=None: None)
     cfg = _told(_cfg(4096, model=model, loop=None), loop="classic")
-    hook, said = _gate_hook(monkeypatch, cfg, force=True, proven=True)
+    hook, said = _gate_hook(monkeypatch, cfg, force=True, proven=True, files=proof)
     return hook, said, cfg
 
 
@@ -3793,6 +3809,35 @@ def test_the_same_snapshot_at_the_load_keeps_the_gates_coverage(fresh_probe, mon
     assert (cfg.path, cfg.block_size, cfg.offload_embeddings_and_head) == placed
     assert not any(cli_train.COVERAGE_SHAPE in line for line in said)
     assert loaders_snapshot["fetches"] == 1
+
+
+def test_a_downloaded_model_keeps_the_gates_coverage(fresh_probe, monkeypatch, tmp_path,
+                                                     no_tokenizer_by_name):
+    """The model is on this machine already, as after a first run: the gate reads its tokenizer
+    from the Hub cache, the load takes that same snapshot, and the coverage and its placement
+    stand. (Nothing about tokenizer files is stood in for but where the cache is.)"""
+    pytest.importorskip("torch")
+    from poros.cli.commands import train as cli_train
+    from poros.train import streamed_load
+    from tests.conftest import hub_holding_configs
+
+    model = "Qwen/Qwen3.8-27B"
+    here = hub_holding_configs(monkeypatch, tmp_path / "hub", model, more={
+        model: {"revision": "a" * 40, "fields": Q27}})
+    snapshot = next(here.glob("models--*/snapshots/*"))
+    (snapshot / "tokenizer.json").write_text("{}")
+    monkeypatch.setattr(streamed_load, "_fetched", lambda name, revision=None: str(snapshot))
+    monkeypatch.setattr(cli_train, "_tokenizer_files", no_tokenizer_by_name)
+    held = cli_train._tokenizer_files(model, None)
+    assert held is not None and held == cli_train._tokenizer_files(str(snapshot), None)
+
+    hook, said, cfg = _granted_then_loaded(monkeypatch, Q27, proof=held)
+    granted = cfg._measured_placement
+    placed = (cfg.path, cfg.block_size, cfg.offload_embeddings_and_head)
+    with streamed_load.load_attempt(model):
+        assert granted is not None and hook() is False
+    assert cfg._measured_placement == granted
+    assert (cfg.path, cfg.block_size, cfg.offload_embeddings_and_head) == placed
 
 
 def test_a_local_folder_is_read_where_it_is_and_fetches_nothing(fresh_probe, monkeypatch,

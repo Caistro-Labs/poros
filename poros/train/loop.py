@@ -1000,6 +1000,7 @@ class _Loop(_TrainerState):
                 pad_to_longest=not self._metal,
                 # a script's own screen: a Hub dataset's download is said and shown there
                 say=self._progress_print if self._progress_enabled() else None,
+                notice=getattr(self.reporter, "notice", None),
                 for_eval=for_eval,
             )
 

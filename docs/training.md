@@ -50,6 +50,10 @@ CSV question and answer columns, Alpaca and prompt/completion rows train as chat
 `.txt` file, a folder, a Hub dataset id, or `synthetic` (random tokens, no download) trains on the
 engine's own loop.
 
+Chats from a `.parquet` file, a folder or a Hub dataset train on every token, the questions too. To
+train on the answers only, save the rows as one `.jsonl` file; the run prints the command for that.
+Preference pairs need a `.jsonl` file with `prompt`, `chosen` and `rejected`.
+
 ```bash
 poros data chats.jsonl             # what it holds and trains
 poros data tickets.csv --convert   # as chats
